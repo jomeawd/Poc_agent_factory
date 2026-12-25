@@ -3894,6 +3894,21 @@ test('Agent Father smart chat titles: sanitization, greeting guards, and set_cha
     assert_true(in_array('set_chat_title', array_column(af_mcp_tools(), 'name'), true), 'set_chat_title exposed to Agent Father');
     assert_true(str_contains(af_soul_md(), 'set_chat_title'), 'SOUL.md guides concise AI chat titles');
     assert_true(str_contains(af_soul_md(), 'Fast Conversational Mode'), 'SOUL.md enables fast zero-tool replies for greetings and general chat');
+    assert_true(str_contains(af_soul_md(), 'Language, Dialect & Tone Mirroring'), 'SOUL.md mirrors any user language, dialect, and tone');
+
+    // Multilingual greetings & polite openers across Arabic dialects, French, Spanish, German, Turkish.
+    foreach (['Bonsoir', 'Coucou', 'Hola !', 'Buenas', 'Hallo', 'Merhaba', 'ازيك', 'عامل ايه', 'شلونك', 'كيف حالك'] as $greet) {
+        assert_true(af_is_placeholder_chat_title($greet), "greeting recognized as placeholder: $greet");
+        assert_eq('New chat', af_chat_title_from_text($greet), "greeting yields placeholder title: $greet");
+    }
+    assert_eq('créez un agent parisien', af_chat_title_from_text('S’il vous plaît, créez un agent parisien'));
+    assert_eq('te présenter', af_chat_title_from_text('Peux-tu te présenter ?'));
+    assert_eq('un agente de reservas', af_chat_title_from_text('Por favor, un agente de reservas'));
+    assert_eq('einen Support-Agenten', af_chat_title_from_text('Bitte einen Support-Agenten'));
+    foreach (['Créer un agent à Paris', 'Équipe créative — œuvre d’art', 'Español ¿cómo estás?', 'Überblick für Kunden'] as $ml) {
+        $mlTitle = af_chat_title_from_text($ml);
+        assert_true(mb_check_encoding($mlTitle, 'UTF-8') && $mlTitle !== '', "valid multilingual title for: $ml");
+    }
 
     // Regression: byte-based ltrim() with Arabic comma previously corrupted all 25 Arabic letters starting with 0xD8.
     assert_eq('اهلا ممكن تعرفنى بنفسك', af_chat_title_from_text('اهلا ممكن تعرفنى بنفسك '));

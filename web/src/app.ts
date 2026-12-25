@@ -1808,7 +1808,722 @@ async function renderAgentSide(): Promise<void> {
 }
 
 // ---------------------------------------------------------------- Hermes Agent Father workspace
+type AfUiLang = 'en' | 'ar' | 'fr' | 'es' | 'de';
+
+interface AfUiCopy {
+  recommended: string;
+  back: string;
+  next: string;
+  sendProgress: (answered: number, total: number) => string;
+  cont: string;
+  customAnswer: string;
+  questionN: (n: number) => string;
+  questionsAria: string;
+  answeredSuffix: string;
+  approveApply: string;
+  approveSend: string;
+  applying: string;
+  dismiss: string;
+  applied: string;
+  dismissed: string;
+  edit: string;
+  editManual: string;
+  editWithAf: string;
+  cancel: string;
+  saveChanges: string;
+  viewInstructions: (chars: string) => string;
+  waChat: string;
+  waShare: string;
+  waNeedLinkTitle: string;
+  waCodeLabel: string;
+  waHintPendingReady: string;
+  waHintPendingLink: string;
+  waHintAppliedReady: string;
+  waHintAppliedLink: string;
+  shareAgent: (name: string) => string;
+  copy: string;
+  copied: string;
+  copyReply: string;
+  clickFullReply: string;
+  stopResponse: string;
+  sendMessage: string;
+  phBusy: string;
+  phQuestion: string;
+  phIdle: string;
+  stopped: string;
+  netInterrupted: string;
+  noChatsYet: string;
+  none: string;
+  on: string;
+  off: string;
+  actionType: Record<string, string>;
+  fields: Record<string, string>;
+  formName: string;
+  formJob: string;
+  formInstructions: string;
+  formRedLines: string;
+  editPromptApplied: (name: string) => string;
+  editPromptPending: (name: string) => string;
+  status: Record<string, string>;
+  titleCreate: (name: string) => string;
+  titleEdit: (name: string) => string;
+  titleSkills: (name: string) => string;
+  titleFeatures: (name: string) => string;
+  titleSwitch: (name: string, enabled: boolean) => string;
+  titleRedeploy: (name: string) => string;
+  titleDelete: (name: string) => string;
+  titleEmail: (to: string) => string;
+  summaryCreate: (name: string, model: string, skillCount: number) => string;
+  summaryEdit: (name: string, fields: string, redeploy: boolean) => string;
+  summarySkills: (name: string, op: string) => string;
+  summaryFeatures: (name: string) => string;
+  summarySwitch: (name: string, enabled: boolean) => string;
+  summaryRedeploy: (name: string) => string;
+  summaryDelete: (name: string) => string;
+  noteCreated: (name: string, detail: string) => string;
+  noteUpdated: (name: string) => string;
+  noteSkills: (name: string) => string;
+  noteFeatures: (name: string) => string;
+  noteSwitched: (name: string, enabled: boolean) => string;
+  noteRedeploy: (name: string) => string;
+  noteDeleted: (name: string) => string;
+  noteEmail: (to: string, from: string) => string;
+}
+
+const AF_UI_COPY: Record<AfUiLang, AfUiCopy> = {
+  en: {
+    recommended: 'Recommended',
+    back: '← Back',
+    next: 'Next →',
+    sendProgress: (a, t) => `Send (${a}/${t})`,
+    cont: 'Continue',
+    customAnswer: 'Write custom answer',
+    questionN: (n) => `Question ${n}`,
+    questionsAria: 'Questions',
+    answeredSuffix: ' (answered)',
+    approveApply: 'Approve & Apply',
+    approveSend: 'Approve & Send',
+    applying: 'Applying…',
+    dismiss: 'Dismiss',
+    applied: 'Applied',
+    dismissed: 'Dismissed',
+    edit: 'Edit ▾',
+    editManual: '✏️ Edit manually',
+    editWithAf: '🤖 Edit with Agent Father',
+    cancel: 'Cancel',
+    saveChanges: 'Save changes',
+    viewInstructions: (c) => `View instructions (${c} chars)`,
+    waChat: 'Chat on WhatsApp',
+    waShare: 'Share on WhatsApp',
+    waNeedLinkTitle: 'Link WhatsApp in Model providers first',
+    waCodeLabel: 'WhatsApp code:',
+    waHintPendingReady: 'Click Approve & Apply to start immediately — no Telegram token needed.',
+    waHintPendingLink: 'Link your WhatsApp number in <a href="#providers">Model providers</a> to enable direct WhatsApp chat.',
+    waHintAppliedReady: 'Send this code on WhatsApp to talk directly to this agent.',
+    waHintAppliedLink: 'Link WhatsApp in <a href="#providers">Model providers</a>.',
+    shareAgent: (n) => `Share ${n}`,
+    copy: 'Copy',
+    copied: 'Copied',
+    copyReply: 'Copy reply',
+    clickFullReply: 'Click to show full reply',
+    stopResponse: 'Stop response',
+    sendMessage: 'Send message',
+    phBusy: 'Agent Father is working… click ■ to stop',
+    phQuestion: 'Or write your own answer…',
+    phIdle: 'Ask Agent Father or type / for commands…',
+    stopped: 'Stopped — you can send a new message whenever you’re ready.',
+    netInterrupted: 'Connection was interrupted while waiting for Agent Father. Your message was sent — please refresh the chat in a moment or send it again.',
+    noChatsYet: 'No chats yet',
+    none: 'None',
+    on: 'on',
+    off: 'off',
+    actionType: {
+      create: 'create', edit: 'edit', skills: 'skills', features: 'features',
+      switch: 'switch', redeploy: 'redeploy', delete: 'delete', email_send: 'email',
+    },
+    fields: {
+      name: 'Name', job: 'Role', runtime: 'Runtime', model: 'Model', skills: 'Skills',
+      features: 'Features', prohibited_tasks: 'Red lines', instructions: 'Instructions',
+      allowed_users: 'Allowed users', operation: 'Operation', to: 'To', subject: 'Subject', body: 'Message',
+    },
+    formName: 'Name',
+    formJob: 'Job',
+    formInstructions: 'Instructions',
+    formRedLines: 'Red lines (one per line)',
+    editPromptApplied: (n) => `Edit agent "${n}": `,
+    editPromptPending: (n) => `Edit the proposed agent "${n}": `,
+    status: {
+      Working: 'Working',
+      Thinking: 'Thinking',
+      'Checking your agents': 'Checking your agents',
+      'Reading agent details': 'Reading agent details',
+      'Checking providers': 'Checking providers',
+      'Checking skills': 'Checking skills',
+      'Reading company profile': 'Reading company profile',
+      'Drafting new agent': 'Drafting new agent',
+      'Drafting agent updates': 'Drafting agent updates',
+      'Preparing skills update': 'Preparing skills update',
+      'Preparing feature changes': 'Preparing feature changes',
+      'Preparing status change': 'Preparing status change',
+      'Preparing redeploy': 'Preparing redeploy',
+      'Preparing removal': 'Preparing removal',
+      'Drafting email': 'Drafting email',
+      'Preparing questions': 'Preparing questions',
+      'Naming conversation': 'Naming conversation',
+    },
+    titleCreate: (n) => `Create agent: ${n}`,
+    titleEdit: (n) => `Edit agent: ${n}`,
+    titleSkills: (n) => `Update skills: ${n}`,
+    titleFeatures: (n) => `Update features: ${n}`,
+    titleSwitch: (n, en) => `${en ? 'Switch on' : 'Switch off'}: ${n}`,
+    titleRedeploy: (n) => `Redeploy agent: ${n}`,
+    titleDelete: (n) => `Delete agent: ${n}`,
+    titleEmail: (to) => `Send email: ${to}`,
+    summaryCreate: (n, m, sk) => `Create ${n} (${m})${sk ? ` with ${sk} skill(s)` : ''}.`,
+    summaryEdit: (n, f, rd) => `Update ${f} on ${n}${rd ? ' and redeploy container.' : '.'}`,
+    summarySkills: (n, op) => `Apply skills update (${op}) on ${n}.`,
+    summaryFeatures: (n) => `Update features on ${n}.`,
+    summarySwitch: (n, en) => `${en ? 'Enable' : 'Disable'} ${n}.`,
+    summaryRedeploy: (n) => `Restart and redeploy ${n}.`,
+    summaryDelete: (n) => `Permanently delete ${n}.`,
+    noteCreated: (n, d) => `Created agent ${n} (${d}). Deployment started.`,
+    noteUpdated: (n) => `Updated ${n}.`,
+    noteSkills: (n) => `Updated skills for ${n}.`,
+    noteFeatures: (n) => `Updated features for ${n}.`,
+    noteSwitched: (n, en) => `${en ? 'Switched On' : 'Switched Off'} ${n}.`,
+    noteRedeploy: (n) => `Redeploy queued for ${n}.`,
+    noteDeleted: (n) => `Deletion queued for ${n}.`,
+    noteEmail: (to, from) => `Email sent to ${to} from ${from}.`,
+  },
+  ar: {
+    recommended: 'موصى به',
+    back: '→ رجوع',
+    next: 'التالي ←',
+    sendProgress: (a, t) => `إرسال (${a}/${t})`,
+    cont: 'متابعة',
+    customAnswer: 'اكتب إجابة مخصصة',
+    questionN: (n) => `سؤال ${n}`,
+    questionsAria: 'الأسئلة',
+    answeredSuffix: ' (تمت الإجابة)',
+    approveApply: 'موافقة وتطبيق',
+    approveSend: 'موافقة وإرسال',
+    applying: 'جارٍ التطبيق…',
+    dismiss: 'تجاهل',
+    applied: 'تم التطبيق',
+    dismissed: 'تم التجاهل',
+    edit: 'تعديل ▾',
+    editManual: '✏️ تعديل يدوي',
+    editWithAf: '🤖 تعديل مع Agent Father',
+    cancel: 'إلغاء',
+    saveChanges: 'حفظ التعديلات',
+    viewInstructions: (c) => `عرض التعليمات (${c} حرف)`,
+    waChat: 'محادثة على واتساب',
+    waShare: 'مشاركة على واتساب',
+    waNeedLinkTitle: 'اربط واتساب أولاً من إعدادات مزوّدي الموديل',
+    waCodeLabel: 'كود واتساب:',
+    waHintPendingReady: 'اضغط موافقة وتطبيق للبدء فوراً — بدون الحاجة لتوكن تليجرام.',
+    waHintPendingLink: 'اربط رقم واتساب في <a href="#providers">مزوّدي الموديل</a> لتفعيل المحادثة المباشرة.',
+    waHintAppliedReady: 'أرسل هذا الكود على واتساب للتحدث مباشرة مع الوكيل.',
+    waHintAppliedLink: 'اربط واتساب في <a href="#providers">مزوّدي الموديل</a>.',
+    shareAgent: (n) => `مشاركة ${n}`,
+    copy: 'نسخ',
+    copied: 'تم النسخ',
+    copyReply: 'نسخ الرد',
+    clickFullReply: 'اضغط لعرض الرد كاملاً',
+    stopResponse: 'إيقاف الرد',
+    sendMessage: 'إرسال الرسالة',
+    phBusy: 'Agent Father يعمل الآن… اضغط ■ للإيقاف',
+    phQuestion: 'أو اكتب إجابتك بنفسك…',
+    phIdle: 'اسأل Agent Father أو اكتب / للأوامر…',
+    stopped: 'تم الإيقاف — يمكنك إرسال رسالة جديدة متى شئت.',
+    netInterrupted: 'انقطع الاتصال أثناء انتظار Agent Father. تم إرسال رسالتك — حدّث المحادثة بعد لحظات أو أرسلها مجدداً.',
+    noChatsYet: 'لا توجد محادثات بعد',
+    none: 'لا يوجد',
+    on: 'مفعّل',
+    off: 'متوقف',
+    actionType: {
+      create: 'إنشاء', edit: 'تعديل', skills: 'مهارات', features: 'مميزات',
+      switch: 'تشغيل/إيقاف', redeploy: 'إعادة نشر', delete: 'حذف', email_send: 'بريد',
+    },
+    fields: {
+      name: 'الاسم', job: 'الدور', runtime: 'بيئة التشغيل', model: 'الموديل', skills: 'المهارات',
+      features: 'المميزات', prohibited_tasks: 'الخطوط الحمراء', instructions: 'التعليمات',
+      allowed_users: 'المستخدمون المسموحون', operation: 'العملية', to: 'إلى', subject: 'الموضوع', body: 'الرسالة',
+    },
+    formName: 'الاسم',
+    formJob: 'الدور',
+    formInstructions: 'التعليمات',
+    formRedLines: 'الخطوط الحمراء (سطر لكل بند)',
+    editPromptApplied: (n) => `عدّل الوكيل "${n}": `,
+    editPromptPending: (n) => `عدّل الوكيل المقترح "${n}": `,
+    status: {
+      Working: 'جارٍ العمل',
+      Thinking: 'جارٍ التفكير',
+      'Checking your agents': 'جارٍ فحص الوكلاء',
+      'Reading agent details': 'جارٍ قراءة تفاصيل الوكيل',
+      'Checking providers': 'جارٍ فحص المزوّدين',
+      'Checking skills': 'جارٍ فحص المهارات',
+      'Reading company profile': 'جارٍ قراءة ملف الشركة',
+      'Drafting new agent': 'جارٍ إعداد الوكيل الجديد',
+      'Drafting agent updates': 'جارٍ إعداد التعديلات',
+      'Preparing skills update': 'جارٍ تجهيز تحديث المهارات',
+      'Preparing feature changes': 'جارٍ تجهيز تعديل المميزات',
+      'Preparing status change': 'جارٍ تجهيز تغيير الحالة',
+      'Preparing redeploy': 'جارٍ تجهيز إعادة النشر',
+      'Preparing removal': 'جارٍ تجهيز الحذف',
+      'Drafting email': 'جارٍ صياغة البريد',
+      'Preparing questions': 'جارٍ تجهيز الأسئلة',
+      'Naming conversation': 'جارٍ تسمية المحادثة',
+    },
+    titleCreate: (n) => `إنشاء وكيل: ${n}`,
+    titleEdit: (n) => `تعديل وكيل: ${n}`,
+    titleSkills: (n) => `تحديث مهارات: ${n}`,
+    titleFeatures: (n) => `تحديث مميزات: ${n}`,
+    titleSwitch: (n, en) => `${en ? 'تشغيل' : 'إيقاف'} الوكيل: ${n}`,
+    titleRedeploy: (n) => `إعادة نشر الوكيل: ${n}`,
+    titleDelete: (n) => `حذف الوكيل: ${n}`,
+    titleEmail: (to) => `إرسال بريد: ${to}`,
+    summaryCreate: (n, m, sk) => `إنشاء ${n} (${m})${sk ? ` مع ${sk} مهارة` : ''}.`,
+    summaryEdit: (n, f, rd) => `تحديث ${f} للوكيل ${n}${rd ? ' وإعادة نشر الحاوية.' : '.'}`,
+    summarySkills: (n, op) => `تطبيق تحديث المهارات (${op}) على ${n}.`,
+    summaryFeatures: (n) => `تحديث مميزات ${n}.`,
+    summarySwitch: (n, en) => `${en ? 'تشغيل' : 'إيقاف'} ${n}.`,
+    summaryRedeploy: (n) => `إعادة تشغيل ونشر ${n}.`,
+    summaryDelete: (n) => `حذف ${n} نهائياً.`,
+    noteCreated: (n, d) => `تم إنشاء الوكيل ${n} (${d}). بدأ النشر.`,
+    noteUpdated: (n) => `تم تحديث ${n}.`,
+    noteSkills: (n) => `تم تحديث مهارات ${n}.`,
+    noteFeatures: (n) => `تم تحديث مميزات ${n}.`,
+    noteSwitched: (n, en) => `تم ${en ? 'تشغيل' : 'إيقاف'} ${n}.`,
+    noteRedeploy: (n) => `تمت جدولة إعادة نشر ${n}.`,
+    noteDeleted: (n) => `تمت جدولة حذف ${n}.`,
+    noteEmail: (to, from) => `تم إرسال البريد إلى ${to} من ${from}.`,
+  },
+  fr: {
+    recommended: 'Recommandé',
+    back: '← Retour',
+    next: 'Suivant →',
+    sendProgress: (a, t) => `Envoyer (${a}/${t})`,
+    cont: 'Continuer',
+    customAnswer: 'Écrire une réponse personnalisée',
+    questionN: (n) => `Question ${n}`,
+    questionsAria: 'Questions',
+    answeredSuffix: ' (répondu)',
+    approveApply: 'Approuver et appliquer',
+    approveSend: 'Approuver et envoyer',
+    applying: 'Application…',
+    dismiss: 'Ignorer',
+    applied: 'Appliqué',
+    dismissed: 'Ignoré',
+    edit: 'Modifier ▾',
+    editManual: '✏️ Modifier manuellement',
+    editWithAf: '🤖 Modifier avec Agent Father',
+    cancel: 'Annuler',
+    saveChanges: 'Enregistrer',
+    viewInstructions: (c) => `Voir les instructions (${c} car.)`,
+    waChat: 'Discuter sur WhatsApp',
+    waShare: 'Partager sur WhatsApp',
+    waNeedLinkTitle: 'Connectez d’abord WhatsApp dans Fournisseurs de modèles',
+    waCodeLabel: 'Code WhatsApp :',
+    waHintPendingReady: 'Cliquez sur Approuver et appliquer pour démarrer immédiatement — sans token Telegram.',
+    waHintPendingLink: 'Associez votre numéro WhatsApp dans <a href="#providers">Fournisseurs de modèles</a> pour activer le chat direct.',
+    waHintAppliedReady: 'Envoyez ce code sur WhatsApp pour parler directement à cet agent.',
+    waHintAppliedLink: 'Connectez WhatsApp dans <a href="#providers">Fournisseurs de modèles</a>.',
+    shareAgent: (n) => `Partager ${n}`,
+    copy: 'Copier',
+    copied: 'Copié',
+    copyReply: 'Copier la réponse',
+    clickFullReply: 'Cliquer pour afficher toute la réponse',
+    stopResponse: 'Arrêter la réponse',
+    sendMessage: 'Envoyer le message',
+    phBusy: 'Agent Father travaille… cliquez sur ■ pour arrêter',
+    phQuestion: 'Ou écrivez votre propre réponse…',
+    phIdle: 'Demandez à Agent Father ou tapez / pour les commandes…',
+    stopped: 'Arrêté — vous pouvez envoyer un nouveau message quand vous voulez.',
+    netInterrupted: 'La connexion a été interrompue pendant la réponse. Votre message a été envoyé — actualisez dans un instant ou renvoyez-le.',
+    noChatsYet: 'Aucune conversation',
+    none: 'Aucun',
+    on: 'activé',
+    off: 'désactivé',
+    actionType: {
+      create: 'créer', edit: 'modifier', skills: 'compétences', features: 'options',
+      switch: 'statut', redeploy: 'redéployer', delete: 'supprimer', email_send: 'e-mail',
+    },
+    fields: {
+      name: 'Nom', job: 'Rôle', runtime: 'Moteur', model: 'Modèle', skills: 'Compétences',
+      features: 'Options', prohibited_tasks: 'Limites strictes', instructions: 'Instructions',
+      allowed_users: 'Utilisateurs autorisés', operation: 'Opération', to: 'À', subject: 'Objet', body: 'Message',
+    },
+    formName: 'Nom',
+    formJob: 'Rôle',
+    formInstructions: 'Instructions',
+    formRedLines: 'Limites strictes (une par ligne)',
+    editPromptApplied: (n) => `Modifie l’agent « ${n} » : `,
+    editPromptPending: (n) => `Modifie l’agent proposé « ${n} » : `,
+    status: {
+      Working: 'En cours',
+      Thinking: 'Réflexion',
+      'Checking your agents': 'Vérification de vos agents',
+      'Reading agent details': 'Lecture des détails',
+      'Checking providers': 'Vérification des fournisseurs',
+      'Checking skills': 'Vérification des compétences',
+      'Reading company profile': 'Lecture du profil entreprise',
+      'Drafting new agent': 'Préparation du nouvel agent',
+      'Drafting agent updates': 'Préparation des modifications',
+      'Preparing skills update': 'Préparation des compétences',
+      'Preparing feature changes': 'Préparation des options',
+      'Preparing status change': 'Préparation du changement',
+      'Preparing redeploy': 'Préparation du redéploiement',
+      'Preparing removal': 'Préparation de la suppression',
+      'Drafting email': 'Rédaction de l’e-mail',
+      'Preparing questions': 'Préparation des questions',
+      'Naming conversation': 'Titre de la conversation',
+    },
+    titleCreate: (n) => `Créer l’agent : ${n}`,
+    titleEdit: (n) => `Modifier l’agent : ${n}`,
+    titleSkills: (n) => `Compétences : ${n}`,
+    titleFeatures: (n) => `Options : ${n}`,
+    titleSwitch: (n, en) => `${en ? 'Activer' : 'Désactiver'} : ${n}`,
+    titleRedeploy: (n) => `Redéployer : ${n}`,
+    titleDelete: (n) => `Supprimer : ${n}`,
+    titleEmail: (to) => `Envoyer un e-mail : ${to}`,
+    summaryCreate: (n, m, sk) => `Créer ${n} (${m})${sk ? ` avec ${sk} compétence(s)` : ''}.`,
+    summaryEdit: (n, f, rd) => `Mettre à jour ${f} sur ${n}${rd ? ' et redéployer le conteneur.' : '.'}`,
+    summarySkills: (n, op) => `Appliquer la mise à jour des compétences (${op}) sur ${n}.`,
+    summaryFeatures: (n) => `Mettre à jour les options de ${n}.`,
+    summarySwitch: (n, en) => `${en ? 'Activer' : 'Désactiver'} ${n}.`,
+    summaryRedeploy: (n) => `Redémarrer et redéployer ${n}.`,
+    summaryDelete: (n) => `Supprimer définitivement ${n}.`,
+    noteCreated: (n, d) => `Agent ${n} créé (${d}). Déploiement démarré.`,
+    noteUpdated: (n) => `${n} mis à jour.`,
+    noteSkills: (n) => `Compétences de ${n} mises à jour.`,
+    noteFeatures: (n) => `Options de ${n} mises à jour.`,
+    noteSwitched: (n, en) => `${n} ${en ? 'activé' : 'désactivé'}.`,
+    noteRedeploy: (n) => `Redéploiement planifié pour ${n}.`,
+    noteDeleted: (n) => `Suppression planifiée pour ${n}.`,
+    noteEmail: (to, from) => `E-mail envoyé à ${to} depuis ${from}.`,
+  },
+  es: {
+    recommended: 'Recomendado',
+    back: '← Atrás',
+    next: 'Siguiente →',
+    sendProgress: (a, t) => `Enviar (${a}/${t})`,
+    cont: 'Continuar',
+    customAnswer: 'Escribir respuesta personalizada',
+    questionN: (n) => `Pregunta ${n}`,
+    questionsAria: 'Preguntas',
+    answeredSuffix: ' (respondida)',
+    approveApply: 'Aprobar y aplicar',
+    approveSend: 'Aprobar y enviar',
+    applying: 'Aplicando…',
+    dismiss: 'Descartar',
+    applied: 'Aplicado',
+    dismissed: 'Descartado',
+    edit: 'Editar ▾',
+    editManual: '✏️ Editar manualmente',
+    editWithAf: '🤖 Editar con Agent Father',
+    cancel: 'Cancelar',
+    saveChanges: 'Guardar cambios',
+    viewInstructions: (c) => `Ver instrucciones (${c} car.)`,
+    waChat: 'Chatear en WhatsApp',
+    waShare: 'Compartir en WhatsApp',
+    waNeedLinkTitle: 'Vincula WhatsApp primero en Proveedores de modelos',
+    waCodeLabel: 'Código de WhatsApp:',
+    waHintPendingReady: 'Pulsa Aprobar y aplicar para iniciar al instante — sin token de Telegram.',
+    waHintPendingLink: 'Vincula tu número de WhatsApp en <a href="#providers">Proveedores de modelos</a> para habilitar el chat directo.',
+    waHintAppliedReady: 'Envía este código en WhatsApp para hablar directamente con este agente.',
+    waHintAppliedLink: 'Vincula WhatsApp en <a href="#providers">Proveedores de modelos</a>.',
+    shareAgent: (n) => `Compartir ${n}`,
+    copy: 'Copiar',
+    copied: 'Copiado',
+    copyReply: 'Copiar respuesta',
+    clickFullReply: 'Haz clic para ver la respuesta completa',
+    stopResponse: 'Detener respuesta',
+    sendMessage: 'Enviar mensaje',
+    phBusy: 'Agent Father está trabajando… pulsa ■ para detener',
+    phQuestion: 'O escribe tu propia respuesta…',
+    phIdle: 'Pregunta a Agent Father o escribe / para comandos…',
+    stopped: 'Detenido — puedes enviar un nuevo mensaje cuando quieras.',
+    netInterrupted: 'Se interrumpió la conexión esperando a Agent Father. Tu mensaje se envió — actualiza el chat en un momento o vuelve a enviarlo.',
+    noChatsYet: 'Aún no hay chats',
+    none: 'Ninguno',
+    on: 'activo',
+    off: 'apagado',
+    actionType: {
+      create: 'crear', edit: 'editar', skills: 'habilidades', features: 'funciones',
+      switch: 'estado', redeploy: 'redesplegar', delete: 'eliminar', email_send: 'correo',
+    },
+    fields: {
+      name: 'Nombre', job: 'Rol', runtime: 'Entorno', model: 'Modelo', skills: 'Habilidades',
+      features: 'Funciones', prohibited_tasks: 'Límites', instructions: 'Instrucciones',
+      allowed_users: 'Usuarios permitidos', operation: 'Operación', to: 'Para', subject: 'Asunto', body: 'Mensaje',
+    },
+    formName: 'Nombre',
+    formJob: 'Rol',
+    formInstructions: 'Instrucciones',
+    formRedLines: 'Límites (uno por línea)',
+    editPromptApplied: (n) => `Edita el agente "${n}": `,
+    editPromptPending: (n) => `Edita el agente propuesto "${n}": `,
+    status: {
+      Working: 'Trabajando',
+      Thinking: 'Pensando',
+      'Checking your agents': 'Revisando tus agentes',
+      'Reading agent details': 'Leyendo detalles del agente',
+      'Checking providers': 'Revisando proveedores',
+      'Checking skills': 'Revisando habilidades',
+      'Reading company profile': 'Leyendo perfil de empresa',
+      'Drafting new agent': 'Preparando nuevo agente',
+      'Drafting agent updates': 'Preparando cambios',
+      'Preparing skills update': 'Preparando habilidades',
+      'Preparing feature changes': 'Preparando funciones',
+      'Preparing status change': 'Preparando cambio de estado',
+      'Preparing redeploy': 'Preparando redespliegue',
+      'Preparing removal': 'Preparando eliminación',
+      'Drafting email': 'Redactando correo',
+      'Preparing questions': 'Preparando preguntas',
+      'Naming conversation': 'Nombrando conversación',
+    },
+    titleCreate: (n) => `Crear agente: ${n}`,
+    titleEdit: (n) => `Editar agente: ${n}`,
+    titleSkills: (n) => `Habilidades: ${n}`,
+    titleFeatures: (n) => `Funciones: ${n}`,
+    titleSwitch: (n, en) => `${en ? 'Activar' : 'Desactivar'}: ${n}`,
+    titleRedeploy: (n) => `Redesplegar: ${n}`,
+    titleDelete: (n) => `Eliminar: ${n}`,
+    titleEmail: (to) => `Enviar correo: ${to}`,
+    summaryCreate: (n, m, sk) => `Crear ${n} (${m})${sk ? ` con ${sk} habilidad(es)` : ''}.`,
+    summaryEdit: (n, f, rd) => `Actualizar ${f} en ${n}${rd ? ' y redesplegar contenedor.' : '.'}`,
+    summarySkills: (n, op) => `Aplicar cambio de habilidades (${op}) en ${n}.`,
+    summaryFeatures: (n) => `Actualizar funciones de ${n}.`,
+    summarySwitch: (n, en) => `${en ? 'Activar' : 'Desactivar'} ${n}.`,
+    summaryRedeploy: (n) => `Reiniciar y redesplegar ${n}.`,
+    summaryDelete: (n) => `Eliminar permanentemente ${n}.`,
+    noteCreated: (n, d) => `Agente ${n} creado (${d}). Despliegue iniciado.`,
+    noteUpdated: (n) => `${n} actualizado.`,
+    noteSkills: (n) => `Habilidades de ${n} actualizadas.`,
+    noteFeatures: (n) => `Funciones de ${n} actualizadas.`,
+    noteSwitched: (n, en) => `${n} ${en ? 'activado' : 'desactivado'}.`,
+    noteRedeploy: (n) => `Redespliegue en cola para ${n}.`,
+    noteDeleted: (n) => `Eliminación en cola para ${n}.`,
+    noteEmail: (to, from) => `Correo enviado a ${to} desde ${from}.`,
+  },
+  de: {
+    recommended: 'Empfohlen',
+    back: '← Zurück',
+    next: 'Weiter →',
+    sendProgress: (a, t) => `Senden (${a}/${t})`,
+    cont: 'Weiter',
+    customAnswer: 'Eigene Antwort schreiben',
+    questionN: (n) => `Frage ${n}`,
+    questionsAria: 'Fragen',
+    answeredSuffix: ' (beantwortet)',
+    approveApply: 'Genehmigen & anwenden',
+    approveSend: 'Genehmigen & senden',
+    applying: 'Wird angewendet…',
+    dismiss: 'Verwerfen',
+    applied: 'Angewendet',
+    dismissed: 'Verworfen',
+    edit: 'Bearbeiten ▾',
+    editManual: '✏️ Manuell bearbeiten',
+    editWithAf: '🤖 Mit Agent Father bearbeiten',
+    cancel: 'Abbrechen',
+    saveChanges: 'Änderungen speichern',
+    viewInstructions: (c) => `Anweisungen anzeigen (${c} Zeichen)`,
+    waChat: 'Auf WhatsApp chatten',
+    waShare: 'Auf WhatsApp teilen',
+    waNeedLinkTitle: 'Verbinde WhatsApp zuerst unter Modellanbieter',
+    waCodeLabel: 'WhatsApp-Code:',
+    waHintPendingReady: 'Klicke Genehmigen & anwenden zum sofortigen Start — kein Telegram-Token nötig.',
+    waHintPendingLink: 'Verbinde deine WhatsApp-Nummer unter <a href="#providers">Modellanbieter</a> für direkten Chat.',
+    waHintAppliedReady: 'Sende diesen Code auf WhatsApp, um direkt mit diesem Agenten zu chatten.',
+    waHintAppliedLink: 'Verbinde WhatsApp unter <a href="#providers">Modellanbieter</a>.',
+    shareAgent: (n) => `${n} teilen`,
+    copy: 'Kopieren',
+    copied: 'Kopiert',
+    copyReply: 'Antwort kopieren',
+    clickFullReply: 'Klicken für die vollständige Antwort',
+    stopResponse: 'Antwort stoppen',
+    sendMessage: 'Nachricht senden',
+    phBusy: 'Agent Father arbeitet… ■ klicken zum Stoppen',
+    phQuestion: 'Oder eigene Antwort schreiben…',
+    phIdle: 'Agent Father fragen oder / für Befehle…',
+    stopped: 'Gestoppt — du kannst jederzeit eine neue Nachricht senden.',
+    netInterrupted: 'Verbindung unterbrochen. Deine Nachricht wurde gesendet — aktualisiere den Chat gleich oder sende sie erneut.',
+    noChatsYet: 'Noch keine Chats',
+    none: 'Keine',
+    on: 'an',
+    off: 'aus',
+    actionType: {
+      create: 'erstellen', edit: 'bearbeiten', skills: 'skills', features: 'funktionen',
+      switch: 'status', redeploy: 'neu starten', delete: 'löschen', email_send: 'e-mail',
+    },
+    fields: {
+      name: 'Name', job: 'Rolle', runtime: 'Laufzeit', model: 'Modell', skills: 'Skills',
+      features: 'Funktionen', prohibited_tasks: 'Grenzen', instructions: 'Anweisungen',
+      allowed_users: 'Erlaubte Nutzer', operation: 'Aktion', to: 'An', subject: 'Betreff', body: 'Nachricht',
+    },
+    formName: 'Name',
+    formJob: 'Rolle',
+    formInstructions: 'Anweisungen',
+    formRedLines: 'Grenzen (eine pro Zeile)',
+    editPromptApplied: (n) => `Bearbeite Agent „${n}“: `,
+    editPromptPending: (n) => `Bearbeite vorgeschlagenen Agenten „${n}“: `,
+    status: {
+      Working: 'Arbeitet',
+      Thinking: 'Denkt nach',
+      'Checking your agents': 'Prüft deine Agenten',
+      'Reading agent details': 'Liest Agentendetails',
+      'Checking providers': 'Prüft Anbieter',
+      'Checking skills': 'Prüft Skills',
+      'Reading company profile': 'Liest Firmenprofil',
+      'Drafting new agent': 'Entwirft neuen Agenten',
+      'Drafting agent updates': 'Entwirft Änderungen',
+      'Preparing skills update': 'Bereitet Skills vor',
+      'Preparing feature changes': 'Bereitet Funktionen vor',
+      'Preparing status change': 'Bereitet Statuswechsel vor',
+      'Preparing redeploy': 'Bereitet Neustart vor',
+      'Preparing removal': 'Bereitet Löschung vor',
+      'Drafting email': 'Verfasst E-Mail',
+      'Preparing questions': 'Bereitet Fragen vor',
+      'Naming conversation': 'Benennt Chat',
+    },
+    titleCreate: (n) => `Agent erstellen: ${n}`,
+    titleEdit: (n) => `Agent bearbeiten: ${n}`,
+    titleSkills: (n) => `Skills aktualisieren: ${n}`,
+    titleFeatures: (n) => `Funktionen aktualisieren: ${n}`,
+    titleSwitch: (n, en) => `${en ? 'Aktivieren' : 'Deaktivieren'}: ${n}`,
+    titleRedeploy: (n) => `Neu starten: ${n}`,
+    titleDelete: (n) => `Löschen: ${n}`,
+    titleEmail: (to) => `E-Mail senden: ${to}`,
+    summaryCreate: (n, m, sk) => `${n} (${m}) erstellen${sk ? ` mit ${sk} Skill(s)` : ''}.`,
+    summaryEdit: (n, f, rd) => `${f} bei ${n} aktualisieren${rd ? ' und neu starten.' : '.'}`,
+    summarySkills: (n, op) => `Skills-Änderung (${op}) auf ${n} anwenden.`,
+    summaryFeatures: (n) => `Funktionen von ${n} aktualisieren.`,
+    summarySwitch: (n, en) => `${n} ${en ? 'aktivieren' : 'deaktivieren'}.`,
+    summaryRedeploy: (n) => `${n} neu starten.`,
+    summaryDelete: (n) => `${n} dauerhaft löschen.`,
+    noteCreated: (n, d) => `Agent ${n} erstellt (${d}). Deployment gestartet.`,
+    noteUpdated: (n) => `${n} aktualisiert.`,
+    noteSkills: (n) => `Skills für ${n} aktualisiert.`,
+    noteFeatures: (n) => `Funktionen für ${n} aktualisiert.`,
+    noteSwitched: (n, en) => `${n} ${en ? 'aktiviert' : 'deaktiviert'}.`,
+    noteRedeploy: (n) => `Neustart für ${n} eingereiht.`,
+    noteDeleted: (n) => `Löschung für ${n} eingereiht.`,
+    noteEmail: (to, from) => `E-Mail an ${to} von ${from} gesendet.`,
+  },
+};
+
+function detectAfTextLang(text: string): AfUiLang | null {
+  const s = text.trim();
+  if (!s) return null;
+  if (/[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]/.test(s)) return 'ar';
+  const low = s.toLowerCase();
+  if (/(?:\b(?:bonjour|salut|bonsoir|coucou|merci|créer|créez|modifie|modifier|agent\s+pour|je\s+veux|j['’]aimerais|peux-tu|pouvez-vous|s['’]il\s+(?:vous|te)\s+pla[îi]t|pour\s+notre|comment|avec|nous|vous|est-ce|oui|non|présenter)\b|[àâçéèêëîïôùûüœ«»])/i.test(low)) {
+    return 'fr';
+  }
+  if (/(?:\b(?:hola|buenas|buenos\s+d[íi]as|gracias|por\s+favor|quiero|puedes|podr[íi]as|crear\s+un|para\s+nuestr[oa]|como|cómo|qué|sobre|ayuda|necesito)\b|[¿¡ñáíóú])/i.test(low)) {
+    return 'es';
+  }
+  if (/(?:\b(?:hallo|guten\s+(?:tag|morgen|abend)|danke|bitte|kannst\s+du|könnten\s+sie|erstelle|erstellen|möchte|für\s+unser|wie|nicht|auch|und)\b|[äöüß])/i.test(low)) {
+    return 'de';
+  }
+  return 'en';
+}
+
+function activeAfLang(): AfUiLang {
+  if (afChat?.messages?.length) {
+    for (let i = afChat.messages.length - 1; i >= 0; i--) {
+      const m = afChat.messages[i];
+      if (m.role === 'user') {
+        const lang = detectAfTextLang(m.content);
+        if (lang) return lang;
+      }
+    }
+  }
+  const draft = document.getElementById('af-input') as HTMLTextAreaElement | null;
+  if (draft?.value.trim()) {
+    const lang = detectAfTextLang(draft.value);
+    if (lang) return lang;
+  }
+  return 'en';
+}
+
+function afCopy(): AfUiCopy {
+  return AF_UI_COPY[activeAfLang()];
+}
+
+function afLocalizeStatusLabel(label: string): string {
+  const c = afCopy();
+  return c.status[label] ?? label;
+}
+
+function afLocalizeProposalTitle(p: AfProposal, c: AfUiCopy): string {
+  const pay = p.payload ?? {};
+  const cfg = (pay.config ?? {}) as Partial<AgentConfig>;
+  const name = String(cfg.name ?? pay.agent_name ?? '').trim();
+  if (activeAfLang() === 'en') return p.title;
+  switch (p.action_type) {
+    case 'create': return name ? c.titleCreate(name) : p.title;
+    case 'edit': return name ? c.titleEdit(name) : p.title;
+    case 'skills': return name ? c.titleSkills(name) : p.title;
+    case 'features': return name ? c.titleFeatures(name) : p.title;
+    case 'switch': return name ? c.titleSwitch(name, Boolean(pay.enabled)) : p.title;
+    case 'redeploy': return name ? c.titleRedeploy(name) : p.title;
+    case 'delete': return name ? c.titleDelete(name) : p.title;
+    case 'email_send': return pay.to ? c.titleEmail(String(pay.to)) : p.title;
+    default: return p.title;
+  }
+}
+
+function afLocalizeProposalSummary(p: AfProposal, c: AfUiCopy): string {
+  if (activeAfLang() === 'en') return p.summary;
+  const pay = p.payload ?? {};
+  const cfg = (pay.config ?? {}) as Partial<AgentConfig>;
+  const name = String(cfg.name ?? pay.agent_name ?? '').trim();
+  switch (p.action_type) {
+    case 'create': {
+      const model = cfg.model ? (MODEL_LABEL[cfg.model] ?? cfg.model) : (cfg.runtime ?? 'hermes');
+      const skCount = Array.isArray(pay.skills) ? pay.skills.length : 0;
+      return name ? c.summaryCreate(name, model, skCount) : p.summary;
+    }
+    case 'edit': {
+      const patch = (pay.patch ?? {}) as Record<string, unknown>;
+      const fields = Object.keys(patch).map((k) => c.fields[k] ?? k.replace(/_/g, ' ')).join(', ');
+      return name && fields ? c.summaryEdit(name, fields, p.summary.includes('redeploy')) : p.summary;
+    }
+    case 'skills':
+      return name ? c.summarySkills(name, String(pay.operation ?? 'update')) : p.summary;
+    case 'features':
+      return name ? c.summaryFeatures(name) : p.summary;
+    case 'switch':
+      return name ? c.summarySwitch(name, Boolean(pay.enabled)) : p.summary;
+    case 'redeploy':
+      return name ? c.summaryRedeploy(name) : p.summary;
+    case 'delete':
+      return name ? c.summaryDelete(name) : p.summary;
+    default:
+      return p.summary;
+  }
+}
+
+function afLocalizeResultNote(p: AfProposal, c: AfUiCopy): string {
+  const note = p.result_note ?? '';
+  if (!note || activeAfLang() === 'en') return note;
+  let m: RegExpMatchArray | null;
+  if ((m = /^Created agent (.+?) \(([^)]+)\)\. Deployment started\.$/.exec(note))) return c.noteCreated(m[1], m[2]);
+  if ((m = /^Updated skills for (.+)\.$/.exec(note))) return c.noteSkills(m[1]);
+  if ((m = /^Updated features for (.+)\.$/.exec(note))) return c.noteFeatures(m[1]);
+  if ((m = /^Updated (.+)\.$/.exec(note))) return c.noteUpdated(m[1]);
+  if ((m = /^Switched On (.+)\.$/.exec(note))) return c.noteSwitched(m[1], true);
+  if ((m = /^Switched Off (.+)\.$/.exec(note))) return c.noteSwitched(m[1], false);
+  if ((m = /^Redeploy queued for (.+)\.$/.exec(note))) return c.noteRedeploy(m[1]);
+  if ((m = /^Deletion queued for (.+)\.$/.exec(note))) return c.noteDeleted(m[1]);
+  if ((m = /^Email sent to (.+?) from (.+)\.$/.exec(note))) return c.noteEmail(m[1], m[2]);
+  return note;
+}
+
 function renderProposalDetails(p: AfProposal): string {
+  const c = afCopy();
   const pay = p.payload;
   const rows: Array<[string, string]> = [];
   let longInstructions = '';
@@ -1816,17 +2531,17 @@ function renderProposalDetails(p: AfProposal): string {
     const cfg = (pay.config ?? {}) as Partial<AgentConfig>;
     const sks = (pay.skills ?? []) as SkillEntry[];
     const feats = (pay.features ?? {}) as AgentFeatures;
-    if (cfg.name) rows.push(['Name', cfg.name]);
-    if (cfg.job) rows.push(['Role', cfg.job]);
-    if (cfg.runtime) rows.push(['Runtime', RUNTIME_LABEL[cfg.runtime] ?? cfg.runtime]);
-    if (cfg.model) rows.push(['Model', MODEL_LABEL[cfg.model] ?? cfg.model]);
-    if (sks.length) rows.push(['Skills', sks.map((s) => s.name).join(', ')]);
+    if (cfg.name) rows.push([c.fields.name, cfg.name]);
+    if (cfg.job) rows.push([c.fields.job, cfg.job]);
+    if (cfg.runtime) rows.push([c.fields.runtime, RUNTIME_LABEL[cfg.runtime] ?? cfg.runtime]);
+    if (cfg.model) rows.push([c.fields.model, MODEL_LABEL[cfg.model] ?? cfg.model]);
+    if (sks.length) rows.push([c.fields.skills, sks.map((s) => s.name).join(', ')]);
     const fList = featureTags(feats);
-    if (fList.length) rows.push(['Features', fList.join(', ')]);
-    if (cfg.prohibited_tasks?.length) rows.push(['Red lines', cfg.prohibited_tasks.join(' · ')]);
+    if (fList.length) rows.push([c.fields.features, fList.join(', ')]);
+    if (cfg.prohibited_tasks?.length) rows.push([c.fields.prohibited_tasks, cfg.prohibited_tasks.join(' · ')]);
     if (cfg.instructions) {
       if (cfg.instructions.length > 220) longInstructions = cfg.instructions;
-      else rows.push(['Instructions', cfg.instructions]);
+      else rows.push([c.fields.instructions, cfg.instructions]);
     }
   } else if (p.action_type === 'edit') {
     const patch = (pay.patch ?? {}) as Record<string, unknown>;
@@ -1835,29 +2550,29 @@ function renderProposalDetails(p: AfProposal): string {
       if (k === 'instructions' && val.length > 220) {
         longInstructions = val;
       } else {
-        rows.push([k.replace(/_/g, ' '), val]);
+        rows.push([c.fields[k] ?? k.replace(/_/g, ' '), val]);
       }
     }
   } else if (p.action_type === 'skills') {
     const sks = (pay.skills ?? []) as SkillEntry[];
-    rows.push(['Operation', String(pay.operation ?? 'update')]);
-    rows.push(['Skills', sks.length ? sks.map((s) => `${s.name} (${s.enabled ? 'on' : 'off'})`).join(', ') : 'None']);
+    rows.push([c.fields.operation, String(pay.operation ?? 'update')]);
+    rows.push([c.fields.skills, sks.length ? sks.map((s) => `${s.name} (${s.enabled ? c.on : c.off})`).join(', ') : c.none]);
   } else if (p.action_type === 'features') {
     const feats = (pay.features ?? {}) as Record<string, unknown>;
     for (const [k, v] of Object.entries(feats)) {
-      rows.push([k.replace(/_/g, ' '), String(v)]);
+      rows.push([c.fields[k] ?? k.replace(/_/g, ' '), String(v)]);
     }
   } else if (p.action_type === 'email_send') {
-    if (pay.to) rows.push(['To', String(pay.to)]);
-    if (pay.subject) rows.push(['Subject', String(pay.subject)]);
-    if (pay.body) rows.push(['Message', String(pay.body)]);
+    if (pay.to) rows.push([c.fields.to, String(pay.to)]);
+    if (pay.subject) rows.push([c.fields.subject, String(pay.subject)]);
+    if (pay.body) rows.push([c.fields.body, String(pay.body)]);
   }
   if (!rows.length && !longInstructions) return '';
   const dlHtml = rows.length
     ? `<dl class="af-prop-details">${rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd dir="auto">${esc(v)}</dd>`).join('')}</dl>`
     : '';
   const instHtml = longInstructions
-    ? `<details class="af-prop-inst"><summary>View instructions (${longInstructions.length.toLocaleString()} chars)</summary><pre dir="auto">${esc(longInstructions)}</pre></details>`
+    ? `<details class="af-prop-inst"><summary>${esc(c.viewInstructions(longInstructions.length.toLocaleString()))}</summary><pre dir="auto">${esc(longInstructions)}</pre></details>`
     : '';
   return dlHtml + instHtml;
 }
@@ -1887,48 +2602,48 @@ let afEditMenuProposal: string | null = null;
 let afEditingProposal: string | null = null;
 
 function renderProposalCard(p: AfProposal): string {
+  const lang = activeAfLang();
+  const c = AF_UI_COPY[lang];
   const applying = afApplyingProposal.has(p.id);
   const typeCls = p.action_type === 'delete' ? 'delete' : '';
   const statusBadge = p.status === 'applied'
-    ? '<span class="badge active">Applied</span>'
+    ? `<span class="badge active">${esc(c.applied)}</span>`
     : p.status === 'rejected'
-      ? '<span class="badge inactive">Dismissed</span>'
+      ? `<span class="badge inactive">${esc(c.dismissed)}</span>`
       : '';
   const cfg = ((p.payload?.config ?? {}) as Partial<AgentConfig>);
   const wa = p.action_type === 'create' && p.status !== 'rejected' ? proposalWhatsappLinks(p) : null;
   const waBtns = wa
     ? `${wa.chatUrl
-        ? `<a class="btn small af-wa-btn" href="${esc(wa.chatUrl)}" target="_blank" rel="noopener" title="Open WhatsApp with code #${esc(wa.code)}">Chat on WhatsApp</a>`
-        : `<button class="btn small af-wa-btn" type="button" disabled title="Link WhatsApp in Model providers first">Chat on WhatsApp</button>`}
-       <a class="btn small af-wa-share-btn" href="${esc(wa.shareUrl)}" target="_blank" rel="noopener" title="Share ${esc(wa.name)} (#${esc(wa.code)}) on WhatsApp">Share on WhatsApp</a>`
+        ? `<a class="btn small af-wa-btn" href="${esc(wa.chatUrl)}" target="_blank" rel="noopener" title="${esc(c.waChat)} (#${esc(wa.code)})">${esc(c.waChat)}</a>`
+        : `<button class="btn small af-wa-btn" type="button" disabled title="${esc(c.waNeedLinkTitle)}">${esc(c.waChat)}</button>`}
+       <a class="btn small af-wa-share-btn" href="${esc(wa.shareUrl)}" target="_blank" rel="noopener" title="${esc(c.waShare)}">${esc(c.waShare)}</a>`
     : '';
   const waHint = wa
-    ? `<p class="af-wa-note muted small">WhatsApp code: <code>#${esc(wa.code)}</code>${p.status === 'pending'
-        ? (whatsappNumber
-            ? ' · Click Approve & Apply to start immediately — no Telegram token needed.'
-            : ' · Link your WhatsApp number in <a href="#providers">Model providers</a> to enable direct WhatsApp chat.')
-        : (whatsappNumber ? ' · Send this code on WhatsApp to talk directly to this agent.' : ' · Link WhatsApp in <a href="#providers">Model providers</a>.')}</p>`
+    ? `<p class="af-wa-note muted small">${esc(c.waCodeLabel)} <code>#${esc(wa.code)}</code> · ${p.status === 'pending'
+        ? (whatsappNumber ? c.waHintPendingReady : c.waHintPendingLink)
+        : (whatsappNumber ? c.waHintAppliedReady : c.waHintAppliedLink)}</p>`
     : '';
   const editMenuOpen = afEditMenuProposal === p.id;
   const editBtn = p.action_type === 'create' && p.status !== 'rejected'
     ? `<div class="af-prop-edit-wrap">
-        <button class="btn small" type="button" data-prop-edit-menu="${esc(p.id)}" aria-haspopup="menu" aria-expanded="${editMenuOpen ? 'true' : 'false'}" ${applying ? 'disabled' : ''}>Edit ▾</button>
+        <button class="btn small" type="button" data-prop-edit-menu="${esc(p.id)}" aria-haspopup="menu" aria-expanded="${editMenuOpen ? 'true' : 'false'}" ${applying ? 'disabled' : ''}>${esc(c.edit)}</button>
         ${editMenuOpen ? `<div class="af-prop-edit-menu" role="menu">
-          <button type="button" role="menuitem" data-prop-edit-manual="${esc(p.id)}">✏️ Edit manually</button>
-          <button type="button" role="menuitem" data-prop-edit-af="${esc(p.id)}">🤖 Edit with Agent Father</button>
+          <button type="button" role="menuitem" data-prop-edit-manual="${esc(p.id)}">${esc(c.editManual)}</button>
+          <button type="button" role="menuitem" data-prop-edit-af="${esc(p.id)}">${esc(c.editWithAf)}</button>
         </div>` : ''}
       </div>`
     : '';
   const isManualEdit = p.status === 'pending' && p.action_type === 'create' && afEditingProposal === p.id;
   const editForm = isManualEdit
     ? `<form class="af-prop-edit-form" data-prop-edit-form="${esc(p.id)}">
-        <label>Name<input name="name" required minlength="2" maxlength="60" value="${esc(cfg.name ?? '')}"></label>
-        <label>Job<input name="job" required maxlength="200" value="${esc(cfg.job ?? '')}"></label>
-        <label>Instructions<textarea name="instructions" required rows="5" maxlength="8000">${esc(cfg.instructions ?? '')}</textarea></label>
-        <label>Red lines (one per line)<textarea name="prohibited_tasks" rows="2">${esc((cfg.prohibited_tasks ?? []).join('\n'))}</textarea></label>
+        <label>${esc(c.formName)}<input name="name" required minlength="2" maxlength="60" dir="auto" value="${esc(cfg.name ?? '')}"></label>
+        <label>${esc(c.formJob)}<input name="job" required maxlength="200" dir="auto" value="${esc(cfg.job ?? '')}"></label>
+        <label>${esc(c.formInstructions)}<textarea name="instructions" required rows="5" maxlength="8000" dir="auto">${esc(cfg.instructions ?? '')}</textarea></label>
+        <label>${esc(c.formRedLines)}<textarea name="prohibited_tasks" rows="2" dir="auto">${esc((cfg.prohibited_tasks ?? []).join('\n'))}</textarea></label>
         <div class="row-btns">
-          <button class="btn small" type="button" data-prop-edit-cancel>Cancel</button>
-          <button class="btn small primary" type="submit" ${applying ? 'disabled' : ''}>Save changes</button>
+          <button class="btn small" type="button" data-prop-edit-cancel>${esc(c.cancel)}</button>
+          <button class="btn small primary" type="submit" ${applying ? 'disabled' : ''}>${esc(c.saveChanges)}</button>
         </div>
       </form>`
     : '';
@@ -1937,7 +2652,7 @@ function renderProposalCard(p: AfProposal): string {
     : undefined;
   const shareAction = createdAgent || waBtns
     ? `<div class="af-prop-applied-actions">
-        ${createdAgent ? `<button class="btn small" type="button" data-share-agent="${esc(createdAgent.id)}" aria-haspopup="menu" aria-expanded="false">Share ${esc(createdAgent.name)}</button>` : ''}
+        ${createdAgent ? `<button class="btn small" type="button" data-share-agent="${esc(createdAgent.id)}" aria-haspopup="menu" aria-expanded="false">${esc(c.shareAgent(createdAgent.name))}</button>` : ''}
         ${waBtns}
         ${editBtn}
       </div>`
@@ -1946,17 +2661,18 @@ function renderProposalCard(p: AfProposal): string {
     ? (isManualEdit ? '' : `<div class="row-btns af-prop-actions">
         ${waBtns}
         ${editBtn}
-        <button class="btn small" type="button" data-prop-reject="${p.id}" ${applying ? 'disabled' : ''}>Dismiss</button>
-        <button class="btn small ${p.action_type === 'delete' ? 'danger' : 'primary'}" type="button" data-prop-apply="${p.id}" ${applying ? 'disabled' : ''}>${applying ? 'Applying…' : p.action_type === 'email_send' ? 'Approve & Send' : 'Approve & Apply'}</button>
+        <button class="btn small" type="button" data-prop-reject="${p.id}" ${applying ? 'disabled' : ''}>${esc(c.dismiss)}</button>
+        <button class="btn small ${p.action_type === 'delete' ? 'danger' : 'primary'}" type="button" data-prop-apply="${p.id}" ${applying ? 'disabled' : ''}>${esc(applying ? c.applying : p.action_type === 'email_send' ? c.approveSend : c.approveApply)}</button>
       </div>`)
-    : `${p.result_note ? `<p class="muted small">${esc(p.result_note)}</p>` : ''}${shareAction}`;
-  return `<div class="af-proposal-card ${p.status}">
+    : `${p.result_note ? `<p class="muted small" dir="auto">${esc(afLocalizeResultNote(p, c))}</p>` : ''}${shareAction}`;
+  const cardDir = lang === 'ar' ? 'rtl' : 'ltr';
+  return `<div class="af-proposal-card ${p.status}" dir="${cardDir}">
     <div class="af-prop-top">
-      <span class="af-prop-type ${typeCls}">${esc(p.action_type)}</span>
+      <span class="af-prop-type ${typeCls}">${esc(c.actionType[p.action_type] ?? p.action_type)}</span>
       ${statusBadge}
     </div>
-    <div class="af-prop-title" dir="auto">${esc(p.title)}</div>
-    <p class="af-prop-summary" dir="auto">${esc(p.summary)}</p>
+    <div class="af-prop-title" dir="auto">${esc(afLocalizeProposalTitle(p, c))}</div>
+    <p class="af-prop-summary" dir="auto">${esc(afLocalizeProposalSummary(p, c))}</p>
     ${isManualEdit ? editForm : renderProposalDetails(p)}
     ${waHint}
     ${buttons}
@@ -2032,11 +2748,13 @@ function renderAfQuestionDock(): void {
   const allAnswered = answeredCount === total;
   const progressPct = total > 1 ? Math.round(((answeredCount || (afQStep > 0 ? afQStep : 0.15)) / total) * 100) : 0;
 
+  const lang = activeAfLang();
+  const c = AF_UI_COPY[lang];
   const stepDots = total > 1
-    ? `<div class="af-q-steps" role="tablist" aria-label="Questions">
+    ? `<div class="af-q-steps" role="tablist" aria-label="${esc(c.questionsAria)}">
         ${pq.questions.map((_, idx) => {
           const ans = (afQPicked.get(idx)?.size ?? 0) > 0;
-          return `<button type="button" class="af-q-dot${idx === afQStep ? ' active' : ''}${ans ? ' answered' : ''}" data-q-tab="${idx}" role="tab" aria-selected="${idx === afQStep ? 'true' : 'false'}" aria-label="Question ${idx + 1}${ans ? ' (answered)' : ''}">${idx + 1}</button>`;
+          return `<button type="button" class="af-q-dot${idx === afQStep ? ' active' : ''}${ans ? ' answered' : ''}" data-q-tab="${idx}" role="tab" aria-selected="${idx === afQStep ? 'true' : 'false'}" aria-label="${esc(c.questionN(idx + 1) + (ans ? c.answeredSuffix : ''))}">${idx + 1}</button>`;
         }).join('')}
         <span class="af-q-counter">${afQStep + 1} / ${total}</span>
       </div>`
@@ -2049,7 +2767,7 @@ function renderAfQuestionDock(): void {
       <span class="af-q-main">
         <span class="af-q-label-row">
           <span class="af-q-label" dir="auto">${esc(opt.label)}</span>
-          ${opt.recommended ? '<span class="af-q-rec">Recommended</span>' : ''}
+          ${opt.recommended ? `<span class="af-q-rec">${esc(c.recommended)}</span>` : ''}
         </span>
         ${opt.description ? `<span class="af-q-desc" dir="auto">${esc(opt.description)}</span>` : ''}
       </span>
@@ -2057,16 +2775,17 @@ function renderAfQuestionDock(): void {
   }).join('');
 
   const backBtn = total > 1 && afQStep > 0
-    ? '<button type="button" class="af-q-link" id="af-q-back">← Back</button>'
+    ? `<button type="button" class="af-q-link" id="af-q-back">${esc(c.back)}</button>`
     : '';
   const nextBtn = total > 1 && !allAnswered && afQStep < total - 1 && picked.size > 0
-    ? '<button type="button" class="af-q-cta" id="af-q-next">Next →</button>'
+    ? `<button type="button" class="af-q-cta" id="af-q-next">${esc(c.next)}</button>`
     : '';
   const submitBtn = multiMode
-    ? `<button type="button" class="af-q-cta" id="af-q-submit" ${allAnswered ? '' : 'disabled'}>${total > 1 ? `Send (${answeredCount}/${total})` : 'Continue'}</button>`
+    ? `<button type="button" class="af-q-cta" id="af-q-submit" ${allAnswered ? '' : 'disabled'}>${esc(total > 1 ? c.sendProgress(answeredCount, total) : c.cont)}</button>`
     : '';
 
   dock.hidden = false;
+  dock.setAttribute('dir', lang === 'ar' ? 'rtl' : 'ltr');
   dock.innerHTML = `
     ${total > 1 ? `<div class="af-q-progress" aria-hidden="true"><i style="width:${Math.max(8, Math.min(100, progressPct))}%"></i></div>` : ''}
     <div class="af-q-head">
@@ -2077,7 +2796,7 @@ function renderAfQuestionDock(): void {
     <div class="af-q-foot">
       <div class="af-q-foot-left">
         ${backBtn}
-        <button type="button" class="af-q-link is-custom" id="af-q-other">Write custom answer</button>
+        <button type="button" class="af-q-link is-custom" id="af-q-other">${esc(c.customAnswer)}</button>
       </div>
       <div class="af-q-actions">
         ${nextBtn}
@@ -2463,14 +3182,15 @@ function syncComposerState(): void {
   const inp = $<HTMLTextAreaElement>('#af-input');
   const send = $<HTMLButtonElement>('#af-send');
   const plus = document.getElementById('af-plus-btn') as HTMLButtonElement | null;
+  const c = afCopy();
   const hasContent = Boolean(inp.value.trim()) || afAttachments.length > 0;
   inp.disabled = afBusy;
   if (afBusy) {
     send.type = 'button';
     send.disabled = false;
     send.classList.add('is-stop');
-    send.title = 'Stop response';
-    send.setAttribute('aria-label', 'Stop response');
+    send.title = c.stopResponse;
+    send.setAttribute('aria-label', c.stopResponse);
     if (send.dataset.mode !== 'stop') {
       send.innerHTML = AF_STOP_SQUARE_SVG;
       send.dataset.mode = 'stop';
@@ -2479,8 +3199,8 @@ function syncComposerState(): void {
     send.type = 'submit';
     send.disabled = afAttachingCount > 0 || !hasContent;
     send.classList.remove('is-stop');
-    send.title = 'Send message';
-    send.setAttribute('aria-label', 'Send message');
+    send.title = c.sendMessage;
+    send.setAttribute('aria-label', c.sendMessage);
     if (send.dataset.mode !== 'send') {
       send.innerHTML = AF_SEND_ARROW_SVG;
       send.dataset.mode = 'send';
@@ -2488,10 +3208,10 @@ function syncComposerState(): void {
   }
   if (plus) plus.disabled = afBusy;
   inp.placeholder = afBusy
-    ? 'Agent Father is working… click ■ to stop'
+    ? c.phBusy
     : afChat?.pending_question
-      ? 'Or write your own answer…'
-      : 'Ask Agent Father or type / for commands…';
+      ? c.phQuestion
+      : c.phIdle;
   inp.style.height = 'auto';
   inp.style.height = `${Math.min(Math.max(inp.scrollHeight, 50), 190)}px`;
 }
@@ -2509,7 +3229,7 @@ function stopActiveAfTurn(): void {
   }
   stopAfReveal();
   afBusy = false;
-  afChatNotice = 'Stopped — you can send a new message whenever you’re ready.';
+  afChatNotice = afCopy().stopped;
   renderAfChat();
   $<HTMLTextAreaElement>('#af-input').focus();
 }
@@ -2576,7 +3296,7 @@ function updateAfLiveDom(partial: string, showTypingRow: boolean): void {
     wrap.className = 'af-msg assistant';
     wrap.setAttribute('data-af-streaming', '1');
     if (afStreamServerDone || afStreamMode === 'reveal') {
-      wrap.title = 'Click to show full reply';
+      wrap.title = afCopy().clickFullReply;
     }
     const md = document.createElement('div');
     md.className = 'af-md is-streaming';
@@ -2588,7 +3308,7 @@ function updateAfLiveDom(partial: string, showTypingRow: boolean): void {
       body.appendChild(wrap);
     }
   } else if (afStreamServerDone || afStreamMode === 'reveal') {
-    wrap.title = 'Click to show full reply';
+    wrap.title = afCopy().clickFullReply;
   }
   const mdEl = wrap.querySelector<HTMLElement>('.af-md');
   if (mdEl) {
@@ -2736,6 +3456,7 @@ function renderAfChat(): void {
   $('#af-head-controls').hidden = currentView !== 'agentfather' || (!active && window.innerWidth > 900);
 
   if (active) {
+    const c = afCopy();
     const nearBottom = threadWrap.scrollHeight - threadWrap.scrollTop - threadWrap.clientHeight < 140;
     const msgs = visibleAfMessages(afChat);
     const streamingNow = afRevealKey !== null && afRevealKey.startsWith(`${afChat.id}:`);
@@ -2746,23 +3467,23 @@ function renderAfChat(): void {
       const isThisStreaming = afStreamMode === 'reveal' && afRevealKey === `${afChat!.id}:${i}` && afRevealFull === m.content;
       if (isThisStreaming) {
         const partial = afStreamTokens.slice(0, afRevealPos).join('');
-        return `<div class="af-msg assistant" data-af-streaming="1" title="Click to show full reply">
+        return `<div class="af-msg assistant" data-af-streaming="1" title="${esc(c.clickFullReply)}">
           <div class="af-md is-streaming" dir="auto">${formatStreamingChatText(partial)}</div>
         </div>`;
       }
       return `<div class="af-msg assistant">
         <div class="af-md" dir="auto">${formatChatText(m.content)}</div>
         <div class="af-msg-actions">
-          <button type="button" class="af-msg-act" data-af-copy-idx="${i}" title="Copy reply" aria-label="Copy reply">
+          <button type="button" class="af-msg-act" data-af-copy-idx="${i}" title="${esc(c.copyReply)}" aria-label="${esc(c.copyReply)}">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-            <span>Copy</span>
+            <span>${esc(c.copy)}</span>
           </button>
         </div>
       </div>`;
     }).join('');
     if (afStreamMode === 'live' && afRevealKey === `${afChat.id}:live` && afStreamTokens.length > 0) {
       const partial = afStreamTokens.slice(0, afRevealPos).join('');
-      const doneAttr = afStreamServerDone ? ' title="Click to show full reply"' : '';
+      const doneAttr = afStreamServerDone ? ` title="${esc(c.clickFullReply)}"` : '';
       html += `<div class="af-msg assistant" data-af-streaming="1"${doneAttr}>
         <div class="af-md is-streaming" dir="auto">${formatStreamingChatText(partial)}</div>
       </div>`;
@@ -2773,15 +3494,16 @@ function renderAfChat(): void {
     if (afBusy) {
       const hideTyping = afStreamMode === 'live' && afRevealKey === `${afChat.id}:live` && afRevealPos > 0;
       const elapsedSec = afTurnStartedAt ? Math.max(0, Math.floor((Date.now() - afTurnStartedAt) / 1000)) : 0;
-      const stepLabel = afThinkingText && afThinkingText !== AF_DEFAULT_THINKING ? afThinkingText : 'Working';
-      html += `<div class="af-thinking-row"${hideTyping ? ' hidden' : ''} title="${esc(afThinkingText)}" aria-label="${esc(stepLabel)}">
+      const rawStep = afThinkingText && afThinkingText !== AF_DEFAULT_THINKING ? afThinkingText : 'Working';
+      const stepLabel = afLocalizeStatusLabel(rawStep);
+      html += `<div class="af-thinking-row"${hideTyping ? ' hidden' : ''} dir="${activeAfLang() === 'ar' ? 'rtl' : 'ltr'}" title="${esc(stepLabel)}" aria-label="${esc(stepLabel)}">
         <span class="af-think-orb" aria-hidden="true"></span>
         <span class="af-think-label">${esc(stepLabel)}</span>
         <span class="af-think-elapsed" id="af-think-elapsed">${elapsedSec > 0 ? `${elapsedSec}s` : ''}</span>
       </div>`;
     }
     if (afChatNotice && !afBusy) {
-      html += `<p class="af-chat-notice">${esc(afChatNotice)}</p>`;
+      html += `<p class="af-chat-notice" dir="auto">${esc(afChatNotice)}</p>`;
     }
     if (afChatError) {
       html += `<p class="error">${esc(afChatError)}</p>`;
@@ -3561,9 +4283,10 @@ async function sendAfMessage(text: string, images: Array<{name: string; mime_typ
           afThinkingText = next;
           const row = document.querySelector<HTMLElement>('.af-thinking-row');
           if (row) {
-            row.title = next;
+            const loc = afLocalizeStatusLabel(next !== AF_DEFAULT_THINKING ? next : 'Working');
+            row.title = loc;
             const lbl = row.querySelector<HTMLElement>('.af-think-label');
-            if (lbl) lbl.textContent = next !== AF_DEFAULT_THINKING ? next : 'Working';
+            if (lbl) lbl.textContent = loc;
           }
         }
       })
@@ -3575,9 +4298,10 @@ async function sendAfMessage(text: string, images: Array<{name: string; mime_typ
       afThinkingText = cleanLbl;
       const row = document.querySelector<HTMLElement>('.af-thinking-row');
       if (row) {
-        row.title = cleanLbl;
+        const loc = afLocalizeStatusLabel(cleanLbl);
+        row.title = loc;
         const lbl = row.querySelector<HTMLElement>('.af-think-label');
-        if (lbl) lbl.textContent = cleanLbl;
+        if (lbl) lbl.textContent = loc;
       }
     }
   };
@@ -3763,7 +4487,7 @@ async function sendAfMessage(text: string, images: Array<{name: string; mime_typ
     if (!recovered && !afTurnCancelled) {
       stopAfReveal();
       afChatError = recoverReply
-        ? 'Connection was interrupted while waiting for Agent Father. Your message was sent — please refresh the chat in a moment or send it again.'
+        ? afCopy().netInterrupted
         : (e as Error).message;
       try {
         setAfChat(await api<AfChat>(`/agent-father/chats/${chatId}`));
@@ -5072,10 +5796,10 @@ $('#af-chat-body').addEventListener('click', (e) => {
       void navigator.clipboard?.writeText(msg.content).then(() => {
         const lbl = copyBtn.querySelector('span');
         if (lbl) {
-          lbl.textContent = 'Copied';
+          lbl.textContent = afCopy().copied;
           copyBtn.classList.add('is-copied');
           setTimeout(() => {
-            lbl.textContent = 'Copy';
+            lbl.textContent = afCopy().copy;
             copyBtn.classList.remove('is-copied');
           }, 1500);
         }
@@ -5121,8 +5845,8 @@ $('#af-chat-body').addEventListener('click', (e) => {
     const name = String(((prop?.payload?.config ?? {}) as Partial<AgentConfig>).name ?? prop?.title ?? 'agent').trim();
     const input = $<HTMLTextAreaElement>('#af-input');
     input.value = prop?.status === 'applied'
-      ? `Edit agent "${name}": `
-      : `Edit the proposed agent "${name}": `;
+      ? afCopy().editPromptApplied(name)
+      : afCopy().editPromptPending(name);
     input.focus();
     input.setSelectionRange(input.value.length, input.value.length);
     renderAfChat();

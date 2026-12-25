@@ -565,7 +565,10 @@ function af_is_placeholder_chat_title(string $title): bool
     if ($norm === '' || $norm === 'agent father' || $norm === 'new chat' || $norm === 'untitled') {
         return true;
     }
-    return (bool)preg_match('/^(hi|hello|hey|yo|hola|salut|bonjour|مرحبا|اهلا|أهلا|هلا|سلام|السلام عليكم|ازيك|إزيك|صباح الخير|مساء الخير)[!.\s]*$/u', $norm);
+    return (bool)preg_match(
+        '/^(hi|hello|hey|yo|sup|good morning|good afternoon|good evening|hola|buenas|buenos d[ií]as|buenas tardes|buenas noches|salut|bonjour|bonsoir|coucou|hallo|guten tag|guten morgen|guten abend|ciao|buongiorno|buonasera|ol[aá]|oi|merhaba|selam|привет|مرحبا|مرحباً|اهلا|أهلا|أهلاً|هلا|يا هلا|هلو|سلام|السلام عليكم|ازيك|إزيك|عامل ايه|عامل إيه|اخبارك|أخبارك|صباح الخير|مساء الخير|شلونك|كيفك|كيف حالك)[!.؟?,\s]*$/u',
+        $norm
+    );
 }
 
 /** Builds a clean, ChatGPT/Claude-style concise fallback title (100% UTF-8-safe for Arabic & multilingual text). */
@@ -578,9 +581,13 @@ function af_chat_title_from_text(string $text): string
     if ($line === '' || af_is_placeholder_chat_title($line)) {
         return 'New chat';
     }
-    // Strip attachment markers and verbose prompt openers so titles stay short and natural.
+    // Strip attachment markers and verbose polite openers while keeping the user's own language and dialect intact.
     $clean = preg_replace('/\[(?:Attached file|Pasted text|Attached image)s?:[^\]]*\]/iu', '', $line) ?? $line;
-    $clean = preg_replace('/^(please\s+|can you\s+|could you\s+|i want you to\s+|help me\s+|من فضلك\s+|لو سمحت\s+|ممكن\s+|عاوزك\s+|عايزك\s+|أريد\s+|اريد\s+)/iu', '', trim($clean)) ?? $clean;
+    $clean = preg_replace(
+        "/^(?:please\\s+|can you\\s+|could you\\s+|i want you to\\s+|help me\\s+|s['’]il vous pla[iî]t\\s*,?\\s*|s['’]il te pla[iî]t\\s*,?\\s*|peux[- ]tu\\s+|pouvez[- ]vous\\s+|j['’]aimerais\\s+|je veux\\s+|aide[- ]moi [àa]\\s+|por favor\\s*,?\\s*|puedes\\s+|podr[ií]as\\s+|quiero\\s+|bitte\\s*,?\\s*|kannst du\\s+|k[öo]nnten sie\\s+|من فضلك\\s+|لو سمحت\\s+|ممكن\\s+|عاوزك\\s+|عايزك\\s+|أريد\\s+|اريد\\s+)/iu",
+        '',
+        trim($clean)
+    ) ?? $clean;
     $withoutBoilerplate = preg_replace('/^(design a new ai agent( for our company)?|create a new ai agent( for)?|show all my current agents[^.]*|in \d+ (short |brief )?paragraphs?)/iu', '', trim($clean)) ?? $clean;
     // Use Unicode regex instead of byte-based ltrim() — non-ASCII chars like '،' share lead byte 0xD8 with 25 Arabic letters.
     $withoutBoilerplate = trim(preg_replace('/^[\s:\-—·,،.]+|[\s.،,;؛:!؟?…]+$/u', '', $withoutBoilerplate) ?? $withoutBoilerplate);
@@ -1233,13 +1240,13 @@ function af_mcp_tools(): array
         ],
         [
             'name' => 'propose_create_agent',
-            'description' => 'Stage a validated proposal to create a new Telegram AI agent. Never ask for or pass a Telegram bot token here; the confirmation Action Card asks the owner securely.',
+            'description' => 'Stage a validated proposal to create a new Telegram AI agent. Write job, instructions, and prohibited_tasks in the user\'s exact language and dialect/register unless the user asks for another language. Never ask for or pass a Telegram bot token here; the confirmation Action Card asks the owner securely.',
             'inputSchema' => [
                 'type' => 'object',
                 'properties' => [
                     'name' => ['type' => 'string', 'description' => '2-40 characters'],
-                    'job' => ['type' => 'string', 'description' => 'Short 3-160 char role summary'],
-                    'instructions' => ['type' => 'string', 'description' => 'System instructions (5-4000 chars)'],
+                    'job' => ['type' => 'string', 'description' => 'Short 3-160 char role summary in the user\'s language/dialect'],
+                    'instructions' => ['type' => 'string', 'description' => 'System instructions (5-4000 chars) in the user\'s language/dialect'],
                     'prohibited_tasks' => ['type' => 'array', 'items' => ['type' => 'string']],
                     'runtime' => ['type' => 'string', 'enum' => ['hermes'], 'description' => 'Only hermes is allowed (openclaw is disabled to keep server memory low).'],
                     'model' => ['type' => 'string', 'description' => 'Model ID from list_connected_providers'],
@@ -1321,18 +1328,18 @@ function af_mcp_tools(): array
         ],
         [
             'name' => 'set_chat_title',
-            'description' => 'Set a crisp, ChatGPT/Claude-style title (2-5 words, plain text, no quotes or trailing ellipsis, in the user language) for the current conversation in History. Call once on the first substantive user request (skip pure greetings like hi/hello).',
+            'description' => 'Set a crisp, ChatGPT/Claude-style title (2-5 words, plain text, no quotes or trailing ellipsis) strictly matching the user\'s exact language, dialect, and phrasing style for the current conversation in History. Call once on the first substantive Agent Factory request (skip greetings or quick general chat).',
             'inputSchema' => [
                 'type' => 'object',
                 'properties' => [
-                    'title' => ['type' => 'string', 'description' => 'Short 2-5 word conversation title in the user language'],
+                    'title' => ['type' => 'string', 'description' => 'Short 2-5 word conversation title in the user\'s exact language, dialect, and style'],
                 ],
                 'required' => ['title'],
             ],
         ],
         [
             'name' => 'ask_user_question',
-            'description' => 'Show 1-2 (max 3) crisp, domain-specific clarification questions with short clickable options (best Recommended choice first) in the UI dock above the input. Keep labels 2-5 words and descriptions a single short line (<= 12 words). Skip questioning and call propose_* directly when the request is already clear.',
+            'description' => 'Show 1-2 (max 3) crisp, domain-specific clarification questions with short clickable options (best Recommended choice first) in the UI dock above the input. Write question, label, and description strictly in the user\'s exact language, dialect, and register. Keep labels 2-5 words and descriptions a single short line (<= 12 words). Skip questioning and call propose_* directly when the request is already clear.',
             'inputSchema' => [
                 'type' => 'object',
                 'properties' => [
@@ -1343,7 +1350,7 @@ function af_mcp_tools(): array
                         'items' => [
                             'type' => 'object',
                             'properties' => [
-                                'question' => ['type' => 'string', 'description' => 'Clear question in the user language'],
+                                'question' => ['type' => 'string', 'description' => 'Clear question in the user\'s exact language, dialect, and register'],
                                 'multi_select' => ['type' => 'boolean', 'description' => 'True to allow selecting multiple choices'],
                                 'options' => [
                                     'type' => 'array',
@@ -1352,8 +1359,8 @@ function af_mcp_tools(): array
                                     'items' => [
                                         'type' => 'object',
                                         'properties' => [
-                                            'label' => ['type' => 'string', 'description' => 'Short 2-5 word option label'],
-                                            'description' => ['type' => 'string', 'description' => 'One concise line (<= 12 words) on the trade-off'],
+                                            'label' => ['type' => 'string', 'description' => 'Short 2-5 word option label in the user\'s language/dialect'],
+                                            'description' => ['type' => 'string', 'description' => 'One concise line (<= 12 words) in the user\'s language/dialect'],
                                             'recommended' => ['type' => 'boolean', 'description' => 'True on the best recommended choice'],
                                         ],
                                         'required' => ['label'],
