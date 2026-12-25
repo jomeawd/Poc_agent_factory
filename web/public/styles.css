@@ -1107,19 +1107,18 @@ code {
 .af-md.is-streaming:empty::after {
   content: "";
   display: inline-block;
-  width: 7px;
-  height: 1.05em;
+  width: 6px;
+  height: 1em;
   margin-inline-start: 4px;
-  vertical-align: -0.18em;
-  border-radius: 3px;
-  background: linear-gradient(180deg, #a78bfa, #60a5fa);
-  box-shadow: 0 0 10px rgba(139, 92, 246, 0.75);
-  animation: afCursorPulse 0.9s ease-in-out infinite;
+  vertical-align: -0.16em;
+  border-radius: 2px;
+  background: #d4d4d8;
+  animation: afCursorPulse 0.95s ease-in-out infinite;
 }
 
 @keyframes afCursorPulse {
-  0%, 100% { opacity: 1; transform: scaleY(1); }
-  50% { opacity: 0.25; transform: scaleY(0.86); }
+  0%, 100% { opacity: 0.9; }
+  50% { opacity: 0.18; }
 }
 
 .af-msg.assistant {

@@ -33,6 +33,21 @@ function hermes_handler(?callable $override = null, bool $replace = false): ?cal
     return $handler;
 }
 
+/** @internal Allows unit/contract tests to mock the Hermes SSE streaming endpoint. */
+function set_hermes_stream_handler(?callable $handler): void
+{
+    hermes_stream_handler($handler, true);
+}
+
+function hermes_stream_handler(?callable $override = null, bool $replace = false): ?callable
+{
+    static $handler = null;
+    if ($replace) {
+        $handler = $override;
+    }
+    return $handler;
+}
+
 /**
  * Each account's Agent Father gets its own MCP token, naming the account: "<tenant id>.<hmac>".
  * Its tool calls can then only read or change that account's agents.
@@ -208,6 +223,268 @@ function send_hermes_chat_turn(array $runtime, string $hermesSessionId, string $
         throw new StepError('Agent Father could not complete this turn' . $suffix, 502);
     }
     return $content !== '' ? $content : 'Done.';
+}
+
+function af_tool_status_label(string $toolName): string
+{
+    $clean = strtolower(trim($toolName));
+    $clean = (string)preg_replace('/^mcp__.+?__/', '', $clean);
+    return match ($clean) {
+        '_thinking', 'thinking', 'reasoning' => 'Thinking',
+        'list_agents' => 'Checking your agents',
+        'get_agent' => 'Reading agent details',
+        'list_providers' => 'Checking providers',
+        'list_skills', 'get_skills_catalog' => 'Checking skills',
+        'get_company_profile' => 'Reading company profile',
+        'propose_create_agent' => 'Drafting new agent',
+        'propose_edit_agent' => 'Drafting agent updates',
+        'propose_update_skills' => 'Preparing skills update',
+        'propose_update_features' => 'Preparing feature changes',
+        'propose_switch_agent' => 'Preparing status change',
+        'propose_redeploy_agent' => 'Preparing redeploy',
+        'propose_delete_agent' => 'Preparing removal',
+        'propose_send_email' => 'Drafting email',
+        'ask_user_question' => 'Preparing questions',
+        'set_chat_title' => 'Naming conversation',
+        default => 'Working',
+    };
+}
+
+/**
+ * Feeds one decoded Hermes SSE event into the streaming turn accumulator and forwards
+ * live deltas / human tool statuses to $onEvent.
+ */
+function af_handle_hermes_sse_event(string $event, array $data, array &$state, callable $onEvent): void
+{
+    if ($event === 'assistant.delta') {
+        $delta = is_string($data['delta'] ?? null) ? $data['delta'] : '';
+        if ($delta !== '') {
+            $state['streamed'] .= $delta;
+            $onEvent(['event' => 'delta', 'delta' => $delta]);
+        }
+        return;
+    }
+    if ($event === 'tool.started' || $event === 'tool.progress') {
+        $tool = is_string($data['tool_name'] ?? null) ? $data['tool_name'] : '';
+        if ($tool !== '') {
+            $onEvent(['event' => 'status', 'label' => af_tool_status_label($tool)]);
+        }
+        return;
+    }
+    if ($event === 'tool.completed' || $event === 'tool.failed') {
+        $onEvent(['event' => 'status', 'label' => 'Thinking']);
+        return;
+    }
+    if ($event === 'assistant.completed') {
+        $content = is_string($data['content'] ?? null) ? trim($data['content']) : '';
+        if ($content !== '') {
+            $state['final'] = $content;
+        }
+        return;
+    }
+    if ($event === 'run.cancelled') {
+        $state['cancelled'] = true;
+        return;
+    }
+    if ($event === 'run.failed' || $event === 'error') {
+        $msg = $data['message'] ?? $data['error']['message'] ?? $data['error'] ?? '';
+        if (is_string($msg) && trim($msg) !== '') {
+            $state['error'] = trim($msg);
+        }
+    }
+}
+
+/**
+ * Parses complete SSE blocks (separated by blank lines) out of $buffer and calls $onFrame($event, $data).
+ * Keeps any incomplete trailing block in $buffer so multi-byte UTF-8 characters split across TCP packets stay intact.
+ */
+function af_consume_sse_buffer(string &$buffer, callable $onFrame): void
+{
+    $buffer = str_replace("\r\n", "\n", $buffer);
+    while (($sep = strpos($buffer, "\n\n")) !== false) {
+        $block = substr($buffer, 0, $sep);
+        $buffer = substr($buffer, $sep + 2);
+        $event = 'message';
+        $dataLines = [];
+        foreach (explode("\n", $block) as $line) {
+            if ($line === '' || str_starts_with($line, ':')) {
+                continue;
+            }
+            if (str_starts_with($line, 'event:')) {
+                $event = trim(substr($line, 6));
+            } elseif (str_starts_with($line, 'data:')) {
+                $dataLines[] = ltrim(substr($line, 5), ' ');
+            }
+        }
+        if ($dataLines === []) {
+            continue;
+        }
+        $raw = implode("\n", $dataLines);
+        $decoded = json_decode($raw, true);
+        if (is_array($decoded)) {
+            $onFrame($event, $decoded);
+        }
+    }
+}
+
+/**
+ * Streams one Agent Father turn via Hermes's native POST /api/sessions/{id}/chat/stream SSE endpoint.
+ * Returning non-zero from $shouldAbort immediately closes the upstream socket so Hermes interrupts the LLM run.
+ *
+ * @return array{content: string, cancelled: bool}
+ */
+function send_hermes_chat_stream(
+    array $runtime,
+    string $hermesSessionId,
+    string $message,
+    array $images,
+    bool $assumeSessionExists,
+    callable $onEvent,
+    ?callable $shouldAbort = null
+): array {
+    if (!$assumeSessionExists) {
+        ensure_hermes_session($runtime, $hermesSessionId);
+    }
+    $payload = ['message' => $message];
+    if ($images !== []) {
+        $payload['images'] = array_map(fn(array $img): array => [
+            'name' => $img['name'],
+            'mime_type' => $img['mime_type'],
+            'data' => $img['data_base64'],
+            'url' => 'data:' . $img['mime_type'] . ';base64,' . $img['data_base64'],
+        ], $images);
+    }
+
+    $custom = hermes_stream_handler();
+    $attempt = function (array $reqPayload) use ($runtime, $hermesSessionId, $onEvent, $shouldAbort, $custom): array {
+        $state = ['streamed' => '', 'final' => '', 'error' => '', 'cancelled' => false];
+        if ($custom !== null) {
+            [$code, $errBody] = $custom(
+                $runtime,
+                '/api/sessions/' . rawurlencode($hermesSessionId) . '/chat/stream',
+                $reqPayload,
+                function (string $event, array $data) use (&$state, $onEvent): void {
+                    af_handle_hermes_sse_event($event, $data, $state, $onEvent);
+                },
+                $shouldAbort
+            );
+            return [$code, is_string($errBody) ? $errBody : '', $state, false];
+        }
+
+        $url = rtrim((string)$runtime['url'], '/') . '/api/sessions/' . rawurlencode($hermesSessionId) . '/chat/stream';
+        $ch = curl_init($url);
+        $statusCode = 0;
+        $sseBuffer = '';
+        $errBody = '';
+        $aborted = false;
+
+        curl_setopt_array($ch, [
+            CURLOPT_POST => true,
+            CURLOPT_RETURNTRANSFER => false,
+            CURLOPT_TIMEOUT => 200,
+            CURLOPT_CONNECTTIMEOUT => 5,
+            CURLOPT_HTTPHEADER => [
+                'Authorization: Bearer ' . (string)$runtime['api_key'],
+                'Content-Type: application/json',
+                'Accept: text/event-stream',
+            ],
+            CURLOPT_POSTFIELDS => json_encode($reqPayload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE),
+            CURLOPT_NOPROGRESS => false,
+            CURLOPT_XFERINFOFUNCTION => function () use ($shouldAbort, &$aborted): int {
+                if ($shouldAbort !== null && $shouldAbort()) {
+                    $aborted = true;
+                    return 1;
+                }
+                return 0;
+            },
+            CURLOPT_HEADERFUNCTION => function ($curl, string $header) use (&$statusCode): int {
+                if (preg_match('/^HTTP\/\S+\s+(\d{3})/', $header, $hm)) {
+                    $statusCode = (int)$hm[1];
+                }
+                return strlen($header);
+            },
+            CURLOPT_WRITEFUNCTION => function ($curl, string $chunk) use (&$statusCode, &$sseBuffer, &$errBody, &$state, $onEvent, $shouldAbort, &$aborted): int {
+                if ($shouldAbort !== null && $shouldAbort()) {
+                    $aborted = true;
+                    return 0;
+                }
+                if ($statusCode >= 400) {
+                    if (strlen($errBody) < 16384) {
+                        $errBody .= $chunk;
+                    }
+                    return strlen($chunk);
+                }
+                $sseBuffer .= $chunk;
+                af_consume_sse_buffer($sseBuffer, function (string $event, array $data) use (&$state, $onEvent): void {
+                    af_handle_hermes_sse_event($event, $data, $state, $onEvent);
+                });
+                return strlen($chunk);
+            },
+        ]);
+        $ok = curl_exec($ch);
+        $errno = curl_errno($ch);
+        $httpCode = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+        curl_close($ch);
+        if ($httpCode > 0) {
+            $statusCode = $httpCode;
+        }
+        if ($sseBuffer !== '' && $statusCode < 400) {
+            $sseBuffer .= "\n\n";
+            af_consume_sse_buffer($sseBuffer, function (string $event, array $data) use (&$state, $onEvent): void {
+                af_handle_hermes_sse_event($event, $data, $state, $onEvent);
+            });
+        }
+        if ($aborted || $errno === 42) { // CURLE_ABORTED_BY_CALLBACK
+            return [0, '', $state, true];
+        }
+        if ($ok === false && $statusCode === 0) {
+            throw new StepError('Agent Father runtime is unreachable', 502);
+        }
+        return [$statusCode, $errBody, $state, false];
+    };
+
+    [$code, $errBody, $state, $aborted] = $attempt($payload);
+    if ($aborted || $state['cancelled']) {
+        return ['content' => '', 'cancelled' => true];
+    }
+
+    if ($images !== [] && in_array($code, [400, 422], true)) {
+        $note = implode(', ', array_map(fn(array $img): string => $img['name'], $images));
+        $payload = ['message' => $message . "\n\n[User attached image(s): {$note}]"];
+        [$code, $errBody, $state, $aborted] = $attempt($payload);
+        if ($aborted || $state['cancelled']) {
+            return ['content' => '', 'cancelled' => true];
+        }
+    }
+
+    if ($code === 404) {
+        ensure_hermes_session($runtime, $hermesSessionId);
+        [$code, $errBody, $state, $aborted] = $attempt($payload);
+        if ($aborted || $state['cancelled']) {
+            return ['content' => '', 'cancelled' => true];
+        }
+    }
+
+    // Older Hermes images without /chat/stream fall back cleanly to the synchronous endpoint.
+    if (in_array($code, [404, 405, 501], true)) {
+        $fallback = send_hermes_chat_turn($runtime, $hermesSessionId, $message, $images, true);
+        if ($fallback !== '') {
+            $onEvent(['event' => 'delta', 'delta' => $fallback]);
+        }
+        return ['content' => $fallback, 'cancelled' => false];
+    }
+
+    if ($code >= 400) {
+        $decoded = json_decode($errBody, true);
+        $msg = is_array($decoded) ? ($decoded['error']['message'] ?? $decoded['detail'] ?? "Hermes returned HTTP $code") : "Hermes returned HTTP $code";
+        throw new StepError("Agent Father failed: $msg", 502);
+    }
+
+    $content = $state['final'] !== '' ? $state['final'] : trim($state['streamed']);
+    if ($content === '' && $state['error'] !== '') {
+        throw new StepError('Agent Father could not complete this turn (' . $state['error'] . ')', 502);
+    }
+    return ['content' => $content !== '' ? $content : 'Done.', 'cancelled' => false];
 }
 
 // ---------------------------------------------------------------- Chat + Proposal Persistence
@@ -430,12 +707,9 @@ function af_chat_stop(string $chatId, array $u): array
     return ['stopped' => true];
 }
 
-function af_chat_send_message(string $chatId, array $u, string $rawText, array $rawImages = []): array
+/** @return array{chat: array, text: string, images: array, msgs: array, title: string, titleBeforeTurn: string, proposalsBefore: int, assumeSessionExists: bool, runtime: array} */
+function af_chat_prepare_turn(string $chatId, array $u, string $rawText, array $rawImages = []): array
 {
-    // If the browser connection drops mid-turn, still finish saving Agent Father's reply so the UI recovers it cleanly.
-    if (function_exists('ignore_user_abort')) {
-        ignore_user_abort(true);
-    }
     $images = af_sanitize_chat_images($rawImages);
     $text = trim(redact($rawText));
     if ($text === '' && $images === []) {
@@ -485,34 +759,22 @@ function af_chat_send_message(string $chatId, array $u, string $rawText, array $
         api_fail($code >= 400 && $code < 500 ? $code : 502, $e->getMessage());
     }
 
-    // One turn at a time per account (the tool calls of a turn find it by account), accounts in parallel.
-    q('SELECT pg_advisory_lock(' . AF_TURN_LOCK_CLASS . ', hashtext(?))', $u['tenant_id']);
-    $turnId = uuid4();
-    $turnStopped = false;
-    try {
-        q(
-            "UPDATE agentfather_chats SET active_turn_id=?, active_turn_expires_at = now() + interval '180 seconds', updated_at=now() WHERE id=? AND tenant_id=? AND user_id=?",
-            $turnId,
-            $chat['id'],
-            $u['tenant_id'],
-            $u['id']
-        );
-        $reply = redact(send_hermes_chat_turn($runtime, $chat['hermes_session_id'], $text, $images, $assumeSessionExists));
-    } finally {
-        // If /stop cleared active_turn_id while this turn was in flight, discard its stale reply cleanly.
-        $cleared = q1(
-            'UPDATE agentfather_chats SET active_turn_id=NULL, active_turn_expires_at=NULL WHERE id=? AND active_turn_id=? RETURNING id',
-            $chat['id'],
-            $turnId
-        );
-        $turnStopped = ($cleared === null);
-        q('SELECT pg_advisory_unlock(' . AF_TURN_LOCK_CLASS . ', hashtext(?))', $u['tenant_id']);
-    }
+    return [
+        'chat' => $chat,
+        'text' => $text,
+        'images' => $images,
+        'msgs' => $msgs,
+        'title' => $nextTitle,
+        'titleBeforeTurn' => $titleBeforeTurn,
+        'proposalsBefore' => $proposalsBefore,
+        'assumeSessionExists' => $assumeSessionExists,
+        'runtime' => $runtime,
+    ];
+}
 
+function af_chat_finalize_turn(array $chat, array $u, array $msgs, string $titleBeforeTurn, int $proposalsBefore, string $reply): array
+{
     $fresh = af_chat_row($chat['id'], $u);
-    if ($turnStopped) {
-        return af_chat_out($fresh);
-    }
     $freshMsgs = is_string($fresh['messages']) ? json_decode($fresh['messages'], true) : $fresh['messages'];
     if (!is_array($freshMsgs)) {
         $freshMsgs = $msgs;
@@ -548,6 +810,190 @@ function af_chat_send_message(string $chatId, array $u, string $rawText, array $
         $u['id']
     );
     return af_chat_out(af_chat_row($chat['id'], $u));
+}
+
+function af_chat_send_message(string $chatId, array $u, string $rawText, array $rawImages = []): array
+{
+    // If the browser connection drops mid-turn, still finish saving Agent Father's reply so the UI recovers it cleanly.
+    if (function_exists('ignore_user_abort')) {
+        ignore_user_abort(true);
+    }
+    $prep = af_chat_prepare_turn($chatId, $u, $rawText, $rawImages);
+    $chat = $prep['chat'];
+
+    // One turn at a time per account (the tool calls of a turn find it by account), accounts in parallel.
+    q('SELECT pg_advisory_lock(' . AF_TURN_LOCK_CLASS . ', hashtext(?))', $u['tenant_id']);
+    $turnId = uuid4();
+    $turnStopped = false;
+    try {
+        q(
+            "UPDATE agentfather_chats SET active_turn_id=?, active_turn_expires_at = now() + interval '180 seconds', updated_at=now() WHERE id=? AND tenant_id=? AND user_id=?",
+            $turnId,
+            $chat['id'],
+            $u['tenant_id'],
+            $u['id']
+        );
+        $reply = redact(send_hermes_chat_turn($prep['runtime'], $chat['hermes_session_id'], $prep['text'], $prep['images'], $prep['assumeSessionExists']));
+    } finally {
+        // If /stop cleared active_turn_id while this turn was in flight, discard its stale reply cleanly.
+        $cleared = q1(
+            'UPDATE agentfather_chats SET active_turn_id=NULL, active_turn_expires_at=NULL WHERE id=? AND active_turn_id=? RETURNING id',
+            $chat['id'],
+            $turnId
+        );
+        $turnStopped = ($cleared === null);
+        q('SELECT pg_advisory_unlock(' . AF_TURN_LOCK_CLASS . ', hashtext(?))', $u['tenant_id']);
+    }
+
+    if ($turnStopped) {
+        return af_chat_out(af_chat_row($chat['id'], $u));
+    }
+    return af_chat_finalize_turn($chat, $u, $prep['msgs'], $prep['titleBeforeTurn'], $prep['proposalsBefore'], $reply);
+}
+
+/**
+ * Streams an Agent Father turn over Server-Sent Events with real token streaming and instant
+ * upstream cancellation when the user clicks Stop or disconnects.
+ */
+function af_chat_stream_message(string $chatId, array $u, string $rawText, array $rawImages = [], ?callable $emitFn = null): void
+{
+    $prep = af_chat_prepare_turn($chatId, $u, $rawText, $rawImages);
+    $chat = $prep['chat'];
+
+    if ($emitFn === null) {
+        if (function_exists('ignore_user_abort')) {
+            ignore_user_abort(true);
+        }
+        if (function_exists('set_time_limit')) {
+            @set_time_limit(0);
+        }
+        while (ob_get_level() > 0) {
+            @ob_end_flush();
+        }
+        @ini_set('output_buffering', 'off');
+        @ini_set('zlib.output_compression', '0');
+        http_response_code(200);
+        header('Content-Type: text/event-stream; charset=utf-8');
+        header('Cache-Control: no-cache, no-transform');
+        header('X-Accel-Buffering: no');
+        header('Connection: keep-alive');
+    }
+
+    $emit = function (string $event, array $data) use ($emitFn): void {
+        if ($emitFn !== null) {
+            $emitFn($event, $data);
+            return;
+        }
+        $json = json_encode($data, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+        echo "event: {$event}\n";
+        echo "data: {$json}\n\n";
+        if (function_exists('flush')) {
+            @flush();
+        }
+    };
+
+    $emit('meta', ['chat_id' => $chat['id'], 'title' => $prep['title']]);
+    $emit('status', ['label' => 'Working']);
+
+    q('SELECT pg_advisory_lock(' . AF_TURN_LOCK_CLASS . ', hashtext(?))', $u['tenant_id']);
+    $turnId = uuid4();
+    $turnStopped = false;
+    $abortedLocally = false;
+    $lastStopCheckAt = 0.0;
+    $lastKeepaliveAt = microtime(true);
+    $reply = '';
+    $streamErr = null;
+
+    $shouldAbort = function () use ($chat, $turnId, &$lastStopCheckAt, &$lastKeepaliveAt, &$abortedLocally, $emitFn): bool {
+        if ($abortedLocally) {
+            return true;
+        }
+        if ($emitFn === null && function_exists('connection_aborted') && connection_aborted() === 1) {
+            $abortedLocally = true;
+            return true;
+        }
+        $now = microtime(true);
+        if ($emitFn === null && ($now - $lastKeepaliveAt) >= 15.0) {
+            $lastKeepaliveAt = $now;
+            echo ": keepalive\n\n";
+            if (function_exists('flush')) {
+                @flush();
+            }
+        }
+        if (($now - $lastStopCheckAt) >= 0.35) {
+            $lastStopCheckAt = $now;
+            $row = q1('SELECT active_turn_id FROM agentfather_chats WHERE id=?', $chat['id']);
+            if ($row === null || (string)($row['active_turn_id'] ?? '') !== $turnId) {
+                $abortedLocally = true;
+                return true;
+            }
+        }
+        return false;
+    };
+
+    try {
+        q(
+            "UPDATE agentfather_chats SET active_turn_id=?, active_turn_expires_at = now() + interval '180 seconds', updated_at=now() WHERE id=? AND tenant_id=? AND user_id=?",
+            $turnId,
+            $chat['id'],
+            $u['tenant_id'],
+            $u['id']
+        );
+        $res = send_hermes_chat_stream(
+            $prep['runtime'],
+            $chat['hermes_session_id'],
+            $prep['text'],
+            $prep['images'],
+            $prep['assumeSessionExists'],
+            function (array $ev) use ($emit, $shouldAbort): void {
+                if ($shouldAbort()) {
+                    return;
+                }
+                if (($ev['event'] ?? '') === 'delta') {
+                    $delta = is_string($ev['delta'] ?? null) ? redact($ev['delta']) : '';
+                    if ($delta !== '') {
+                        $emit('delta', ['delta' => $delta]);
+                    }
+                } elseif (($ev['event'] ?? '') === 'status') {
+                    $label = is_string($ev['label'] ?? null) ? $ev['label'] : 'Working';
+                    $emit('status', ['label' => $label]);
+                }
+            },
+            $shouldAbort
+        );
+        if ($res['cancelled'] || $abortedLocally) {
+            $turnStopped = true;
+        } else {
+            $reply = redact($res['content']);
+        }
+    } catch (Throwable $e) {
+        $streamErr = $e;
+    } finally {
+        $cleared = q1(
+            'UPDATE agentfather_chats SET active_turn_id=NULL, active_turn_expires_at=NULL WHERE id=? AND active_turn_id=? RETURNING id',
+            $chat['id'],
+            $turnId
+        );
+        if ($cleared === null) {
+            $turnStopped = true;
+        }
+        q('SELECT pg_advisory_unlock(' . AF_TURN_LOCK_CLASS . ', hashtext(?))', $u['tenant_id']);
+    }
+
+    if ($turnStopped || $abortedLocally) {
+        $emit('cancelled', ['chat_id' => $chat['id']]);
+        return;
+    }
+    if ($streamErr !== null) {
+        $detail = ($streamErr instanceof HttpError || $streamErr instanceof StepError)
+            ? $streamErr->getMessage()
+            : 'Internal error';
+        $emit('error', ['detail' => $detail]);
+        return;
+    }
+
+    $out = af_chat_finalize_turn($chat, $u, $prep['msgs'], $prep['titleBeforeTurn'], $prep['proposalsBefore'], $reply);
+    $emit('done', ['chat' => $out]);
 }
 
 function af_apply_proposal(string $proposalId, array $u, array $body = []): array
