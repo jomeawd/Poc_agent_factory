@@ -1423,8 +1423,11 @@ test('Agent Father unique session titles, persistent chat history on error, sess
             $chats[$id]['messages'] = $params[1];
             return ['rows' => []];
         }
-        if (str_starts_with($sql, 'SELECT id, title, channel, messages, created_at, updated_at FROM agentfather_chats')) {
-            return ['rows' => array_values(array_filter($chats, fn($c) => $c['tenant_id'] === $params[0] && $c['user_id'] === $params[1]))];
+        if (str_contains($sql, 'FROM agentfather_chats') && str_contains($sql, 'message_count')) {
+            return ['rows' => array_values(array_map(function ($c) {
+                $msgs = is_string($c['messages']) ? json_decode($c['messages'], true) : $c['messages'];
+                return $c + ['message_count' => is_array($msgs) ? count($msgs) : 0];
+            }, array_filter($chats, fn($c) => $c['tenant_id'] === $params[0] && $c['user_id'] === $params[1])))];
         }
         if (str_starts_with($sql, 'DELETE FROM agentfather_chats WHERE id=?')) {
             unset($chats[$params[0]]);
@@ -1906,11 +1909,14 @@ test('Agent Father web chat history excludes WhatsApp channel sessions', functio
     set_pdo(new MockPdo(function (string $sql, array $params) use (&$chats, &$queries): array {
         $queries[] = $sql;
         $excludeWa = str_contains($sql, "<> 'whatsapp'");
-        if (str_starts_with($sql, 'SELECT id, title, channel, messages, created_at, updated_at FROM agentfather_chats')) {
-            return ['rows' => array_values(array_filter(
+        if (str_contains($sql, 'FROM agentfather_chats') && str_contains($sql, 'message_count')) {
+            return ['rows' => array_values(array_map(function ($c) {
+                $msgs = is_string($c['messages']) ? json_decode($c['messages'], true) : $c['messages'];
+                return $c + ['message_count' => is_array($msgs) ? count($msgs) : 0];
+            }, array_filter(
                 $chats,
                 fn($c) => $c['tenant_id'] === $params[0] && $c['user_id'] === $params[1] && (!$excludeWa || $c['channel'] !== 'whatsapp')
-            ))];
+            )))];
         }
         if (str_starts_with($sql, 'SELECT * FROM agentfather_chats')) {
             $rows = array_values(array_filter(
@@ -1948,8 +1954,11 @@ test('Agent Father chats omit initial greeting and strip legacy greeting from ol
         if (str_starts_with($sql, 'SELECT * FROM agentfather_chats WHERE id=?')) {
             return ['rows' => isset($chats[$params[0]]) ? [$chats[$params[0]]] : []];
         }
-        if (str_starts_with($sql, 'SELECT id, title, channel, messages, created_at, updated_at FROM agentfather_chats')) {
-            return ['rows' => array_values($chats)];
+        if (str_contains($sql, 'FROM agentfather_chats') && str_contains($sql, 'message_count')) {
+            return ['rows' => array_values(array_map(function ($c) {
+                $msgs = is_string($c['messages']) ? json_decode($c['messages'], true) : $c['messages'];
+                return $c + ['message_count' => is_array($msgs) ? count($msgs) : 0];
+            }, $chats))];
         }
         return ['rows' => []];
     }));
@@ -3884,6 +3893,243 @@ test('Agent Father smart chat titles: sanitization, greeting guards, and set_cha
     assert_true(!af_is_placeholder_chat_title('رفع ملفات RAG'));
     assert_true(in_array('set_chat_title', array_column(af_mcp_tools(), 'name'), true), 'set_chat_title exposed to Agent Father');
     assert_true(str_contains(af_soul_md(), 'set_chat_title'), 'SOUL.md guides concise AI chat titles');
+    assert_true(str_contains(af_soul_md(), 'Fast Conversational Mode'), 'SOUL.md enables fast zero-tool replies for greetings and general chat');
+    assert_true(str_contains(af_soul_md(), 'Language, Dialect & Tone Mirroring'), 'SOUL.md mirrors any user language, dialect, and tone');
+
+    // Multilingual greetings & polite openers across Arabic dialects, French, Spanish, German, Turkish.
+    foreach (['Bonsoir', 'Coucou', 'Hola !', 'Buenas', 'Hallo', 'Merhaba', 'ازيك', 'عامل ايه', 'شلونك', 'كيف حالك'] as $greet) {
+        assert_true(af_is_placeholder_chat_title($greet), "greeting recognized as placeholder: $greet");
+        assert_eq('New chat', af_chat_title_from_text($greet), "greeting yields placeholder title: $greet");
+    }
+    assert_eq('créez un agent parisien', af_chat_title_from_text('S’il vous plaît, créez un agent parisien'));
+    assert_eq('te présenter', af_chat_title_from_text('Peux-tu te présenter ?'));
+    assert_eq('un agente de reservas', af_chat_title_from_text('Por favor, un agente de reservas'));
+    assert_eq('einen Support-Agenten', af_chat_title_from_text('Bitte einen Support-Agenten'));
+    foreach (['Créer un agent à Paris', 'Équipe créative — œuvre d’art', 'Español ¿cómo estás?', 'Überblick für Kunden'] as $ml) {
+        $mlTitle = af_chat_title_from_text($ml);
+        assert_true(mb_check_encoding($mlTitle, 'UTF-8') && $mlTitle !== '', "valid multilingual title for: $ml");
+    }
+
+    // Regression: byte-based ltrim() with Arabic comma previously corrupted all 25 Arabic letters starting with 0xD8.
+    assert_eq('اهلا ممكن تعرفنى بنفسك', af_chat_title_from_text('اهلا ممكن تعرفنى بنفسك '));
+    assert_eq('New agent design', af_chat_title_from_text('Design a new AI agent for our company:'));
+    assert_eq('Agents & channels overview', af_chat_title_from_text('Show all my current agents, their states, and Telegram/WhatsApp links.'));
+    foreach (preg_split('//u', 'ابتثجحخدذرزسشصضطظعغفقكلمنهويءآأؤإئ', -1, PREG_SPLIT_NO_EMPTY) as $arChar) {
+        $title = af_chat_title_from_text($arChar . ' اختبار سؤال');
+        assert_true(mb_check_encoding($title, 'UTF-8'), "valid UTF-8 title for Arabic letter $arChar");
+        assert_true(str_starts_with($title, $arChar), "preserves leading Arabic letter $arChar");
+    }
+
+    // Verify /stop clears active_turn_id, discards stale replies, and follow-up turns skip GET /api/sessions/{id}.
+    $stopChatId = 'dddddddd-dddd-4ddd-8ddd-333333333333';
+    $stopTenant = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    $stopUser = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    $stopState = [
+        'id' => $stopChatId, 'tenant_id' => $stopTenant, 'user_id' => $stopUser,
+        'title' => 'Agent Father', 'channel' => 'web', 'hermes_session_id' => 'af_stop',
+        'messages' => '[]', 'pending_question' => null,
+        'active_turn_id' => null, 'active_turn_expires_at' => null,
+        'created_at' => '2026-01-01T00:00:00Z', 'updated_at' => '2026-01-01T00:00:00Z',
+    ];
+    $hermesGets = 0;
+    $turnNum = 0;
+    set_pdo(new MockPdo(function (string $sql, array $params) use (&$stopState): array {
+        if (str_starts_with($sql, 'SELECT * FROM agentfather_chats WHERE id=?')) {
+            return ['rows' => [$stopState]];
+        }
+        if (str_starts_with($sql, 'SELECT count(*) AS n FROM agentfather_proposals')) {
+            return ['rows' => [['n' => 0]]];
+        }
+        if (str_starts_with($sql, 'UPDATE agentfather_chats SET title=?, messages=?')) {
+            $stopState['title'] = $params[0];
+            $stopState['messages'] = $params[1];
+            return ['rows' => []];
+        }
+        if (str_starts_with($sql, 'UPDATE agentfather_chats SET active_turn_id=?, active_turn_expires_at = now()')) {
+            $stopState['active_turn_id'] = $params[0];
+            return ['rows' => []];
+        }
+        if (str_starts_with($sql, 'UPDATE agentfather_chats SET active_turn_id=NULL, active_turn_expires_at=NULL, updated_at=now() WHERE id=? AND tenant_id=?')) {
+            $stopState['active_turn_id'] = null;
+            return ['rows' => []];
+        }
+        if (str_contains($sql, 'WHERE id=? AND active_turn_id=? RETURNING id')) {
+            if ($stopState['active_turn_id'] === $params[1]) {
+                $stopState['active_turn_id'] = null;
+                return ['rows' => [['id' => $stopState['id']]]];
+            }
+            return ['rows' => []];
+        }
+        if (str_contains($sql, 'FROM agentfather_chats') && str_contains($sql, 'message_count')) {
+            $msgs = json_decode($stopState['messages'], true) ?: [];
+            return ['rows' => [$stopState + ['message_count' => count($msgs)]]];
+        }
+        return ['rows' => []];
+    }));
+    set_broker_handler(fn() => ['url' => 'http://hermes:8642', 'api_key' => 'k']);
+    set_hermes_handler(function (array $rt, string $method, string $path) use ($stopChatId, $stopTenant, $stopUser, &$hermesGets, &$turnNum): array {
+        if ($method === 'GET' && str_starts_with($path, '/api/sessions/')) {
+            $hermesGets++;
+            return [200, ['id' => 'af_stop']];
+        }
+        $turnNum++;
+        if ($turnNum === 1) {
+            af_chat_stop($stopChatId, ['id' => $stopUser, 'tenant_id' => $stopTenant]);
+            return [200, ['status' => 'completed', 'message' => ['content' => 'STALE REPLY SHOULD BE DROPPED']]];
+        }
+        return [200, ['status' => 'completed', 'message' => ['content' => 'Fresh fast reply']]];
+    });
+    try {
+        $after = af_chat_send_message($stopChatId, ['id' => $stopUser, 'tenant_id' => $stopTenant], 'اهلا ممكن تعرفنى بنفسك ');
+        assert_eq('اهلا ممكن تعرفنى بنفسك', $after['title']);
+        assert_eq(1, count($after['messages']), 'stopped turn discards stale assistant reply');
+        assert_eq(1, $hermesGets, 'first turn ensures session exists');
+
+        $after2 = af_chat_send_message($stopChatId, ['id' => $stopUser, 'tenant_id' => $stopTenant], 'تمام شكرا');
+        assert_eq(3, count($after2['messages']), 'follow-up turn persists assistant reply');
+        assert_eq('Fresh fast reply', $after2['messages'][2]['content']);
+        assert_eq(1, $hermesGets, 'follow-up turn skips redundant GET /api/sessions/{id}');
+    } finally {
+        set_broker_handler(null);
+        set_hermes_handler(null);
+    }
+});
+
+test('Agent Father SSE streaming: Arabic packet splits, tool status labels, fallback, and instant /stop cancel', function () {
+    assert_eq('Thinking', af_tool_status_label('_thinking'));
+    assert_eq('Checking your agents', af_tool_status_label('mcp__agent_factory__list_agents'));
+    assert_eq('Drafting new agent', af_tool_status_label('mcp__agent_factory__propose_create_agent'));
+    assert_eq('Working', af_tool_status_label('unknown_custom_tool'));
+
+    // Multi-byte Arabic UTF-8 character split across two TCP chunks must parse intact.
+    $fullFrame = "event: assistant.delta\ndata: " . json_encode(['delta' => 'أهلاً بك يا صديقي'], JSON_UNESCAPED_UNICODE) . "\n\n";
+    $mid = strpos($fullFrame, 'أ') + 1; // intentionally cut inside the 2-byte UTF-8 sequence
+    $buf = substr($fullFrame, 0, $mid);
+    $parsed = [];
+    af_consume_sse_buffer($buf, function (string $ev, array $data) use (&$parsed): void {
+        $parsed[] = [$ev, $data];
+    });
+    assert_eq([], $parsed, 'incomplete SSE block stays buffered');
+    $buf .= substr($fullFrame, $mid);
+    af_consume_sse_buffer($buf, function (string $ev, array $data) use (&$parsed): void {
+        $parsed[] = [$ev, $data];
+    });
+    assert_eq([['assistant.delta', ['delta' => 'أهلاً بك يا صديقي']]], $parsed, 'split Arabic SSE frame reassembles cleanly');
+    assert_eq('', $buf);
+
+    // End-to-end streaming turn: emits meta, status, live deltas, persists final reply, emits done.
+    $cid = 'eeeeeeee-eeee-4eee-8eee-444444444444';
+    $tid = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    $uid = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    $user = ['id' => $uid, 'tenant_id' => $tid];
+    $state = [
+        'id' => $cid, 'tenant_id' => $tid, 'user_id' => $uid,
+        'title' => 'Agent Father', 'channel' => 'web', 'hermes_session_id' => 'af_stream',
+        'messages' => '[]', 'pending_question' => null,
+        'active_turn_id' => null, 'active_turn_expires_at' => null,
+        'created_at' => '2026-01-01T00:00:00Z', 'updated_at' => '2026-01-01T00:00:00Z',
+    ];
+    set_pdo(new MockPdo(function (string $sql, array $params) use (&$state): array {
+        if (str_starts_with($sql, 'SELECT active_turn_id FROM agentfather_chats')) {
+            return ['rows' => [['active_turn_id' => $state['active_turn_id']]]];
+        }
+        if (str_starts_with($sql, 'SELECT * FROM agentfather_chats WHERE id=?')) {
+            return ['rows' => [$state]];
+        }
+        if (str_starts_with($sql, 'SELECT count(*) AS n FROM agentfather_proposals')) {
+            return ['rows' => [['n' => 0]]];
+        }
+        if (str_starts_with($sql, 'UPDATE agentfather_chats SET title=?, messages=?')) {
+            $state['title'] = $params[0];
+            $state['messages'] = $params[1];
+            return ['rows' => []];
+        }
+        if (str_starts_with($sql, 'UPDATE agentfather_chats SET active_turn_id=?, active_turn_expires_at = now()')) {
+            $state['active_turn_id'] = $params[0];
+            return ['rows' => []];
+        }
+        if (str_starts_with($sql, 'UPDATE agentfather_chats SET active_turn_id=NULL, active_turn_expires_at=NULL, updated_at=now() WHERE id=? AND tenant_id=?')) {
+            $state['active_turn_id'] = null;
+            return ['rows' => []];
+        }
+        if (str_contains($sql, 'WHERE id=? AND active_turn_id=? RETURNING id')) {
+            if ($state['active_turn_id'] === $params[1]) {
+                $state['active_turn_id'] = null;
+                return ['rows' => [['id' => $state['id']]]];
+            }
+            return ['rows' => []];
+        }
+        if (str_contains($sql, 'FROM agentfather_chats') && str_contains($sql, 'message_count')) {
+            $msgs = json_decode($state['messages'], true) ?: [];
+            return ['rows' => [$state + ['message_count' => count($msgs)]]];
+        }
+        return ['rows' => []];
+    }));
+    set_broker_handler(fn() => ['url' => 'http://hermes:8642', 'api_key' => 'k']);
+    $gets = 0;
+    set_hermes_handler(function (array $rt, string $method, string $path) use (&$gets): array {
+        if ($method === 'GET' && str_starts_with($path, '/api/sessions/')) {
+            $gets++;
+            return [200, ['id' => 'af_stream']];
+        }
+        return [200, ['status' => 'completed', 'message' => ['content' => 'Fallback reply']]];
+    });
+    set_hermes_stream_handler(function (array $rt, string $path, array $payload, callable $onFrame, ?callable $shouldAbort): array {
+        assert_eq('/api/sessions/af_stream/chat/stream', $path);
+        $onFrame('tool.started', ['tool_name' => 'mcp__agent_factory__list_agents']);
+        $onFrame('assistant.delta', ['delta' => 'أهلاً ']);
+        $onFrame('assistant.delta', ['delta' => 'بك!']);
+        $onFrame('assistant.completed', ['content' => 'أهلاً بك!']);
+        return [200, ''];
+    });
+    $emitted = [];
+    try {
+        af_chat_stream_message($cid, $user, 'مرحبا', [], function (string $ev, array $data) use (&$emitted): void {
+            $emitted[] = [$ev, $data];
+        });
+        assert_eq(1, $gets, 'first stream turn ensures session exists');
+        $events = array_column($emitted, 0);
+        assert_true(in_array('meta', $events, true), 'emits meta');
+        assert_true(in_array('status', $events, true), 'emits status');
+        assert_true(in_array('delta', $events, true), 'emits delta');
+        assert_true(in_array('done', $events, true), 'emits done');
+        $statusLabels = array_map(fn($e) => $e[1]['label'] ?? '', array_filter($emitted, fn($e) => $e[0] === 'status'));
+        assert_true(in_array('Checking your agents', $statusLabels, true), 'maps tool status label');
+        $msgs = json_decode($state['messages'], true);
+        assert_eq(2, count($msgs));
+        assert_eq('أهلاً بك!', $msgs[1]['content']);
+
+        // 405 on /chat/stream falls back seamlessly to synchronous endpoint.
+        set_hermes_stream_handler(fn() => [405, 'Method Not Allowed']);
+        $emittedFb = [];
+        af_chat_stream_message($cid, $user, 'سؤال تاني', [], function (string $ev, array $data) use (&$emittedFb): void {
+            $emittedFb[] = [$ev, $data];
+        });
+        assert_eq(1, $gets, 'follow-up stream turn skips redundant GET /api/sessions/{id}');
+        assert_eq(4, count(json_decode($state['messages'], true)));
+        assert_eq('Fallback reply', json_decode($state['messages'], true)[3]['content']);
+
+        // Clicking /stop mid-stream signals abort to upstream and discards stale reply.
+        $abortSeen = false;
+        set_hermes_stream_handler(function (array $rt, string $path, array $payload, callable $onFrame, ?callable $shouldAbort) use ($cid, $user, &$abortSeen): array {
+            $onFrame('assistant.delta', ['delta' => 'Partial ']);
+            af_chat_stop($cid, $user);
+            usleep(360_000); // exceed 350ms DB stop-check throttle
+            $abortSeen = $shouldAbort !== null && $shouldAbort();
+            return [200, ''];
+        });
+        $emittedStop = [];
+        af_chat_stream_message($cid, $user, 'توقف', [], function (string $ev, array $data) use (&$emittedStop): void {
+            $emittedStop[] = [$ev, $data];
+        });
+        assert_true($abortSeen, 'mid-stream /stop aborts upstream Hermes stream');
+        assert_true(in_array('cancelled', array_column($emittedStop, 0), true), 'emits cancelled event');
+        assert_eq(5, count(json_decode($state['messages'], true)), 'stopped stream does not append stale reply');
+    } finally {
+        set_broker_handler(null);
+        set_hermes_handler(null);
+        set_hermes_stream_handler(null);
+    }
 });
 
 echo "\nSummary: $passed passed, $failed failed\n";

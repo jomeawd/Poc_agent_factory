@@ -33,6 +33,21 @@ function hermes_handler(?callable $override = null, bool $replace = false): ?cal
     return $handler;
 }
 
+/** @internal Allows unit/contract tests to mock the Hermes SSE streaming endpoint. */
+function set_hermes_stream_handler(?callable $handler): void
+{
+    hermes_stream_handler($handler, true);
+}
+
+function hermes_stream_handler(?callable $override = null, bool $replace = false): ?callable
+{
+    static $handler = null;
+    if ($replace) {
+        $handler = $override;
+    }
+    return $handler;
+}
+
 /**
  * Each account's Agent Father gets its own MCP token, naming the account: "<tenant id>.<hmac>".
  * Its tool calls can then only read or change that account's agents.
@@ -71,7 +86,7 @@ function hermes_api_call(array $runtime, string $method, string $path, ?array $j
     ];
     if ($json !== null) {
         $headers[] = 'Content-Type: application/json';
-        $opts[CURLOPT_POSTFIELDS] = json_encode($json, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        $opts[CURLOPT_POSTFIELDS] = json_encode($json, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
     }
     $opts[CURLOPT_HTTPHEADER] = $headers;
     curl_setopt_array($ch, $opts);
@@ -154,9 +169,11 @@ function af_sanitize_chat_images(array $raw): array
     return $out;
 }
 
-function send_hermes_chat_turn(array $runtime, string $hermesSessionId, string $message, array $images = []): string
+function send_hermes_chat_turn(array $runtime, string $hermesSessionId, string $message, array $images = [], bool $assumeSessionExists = false): string
 {
-    ensure_hermes_session($runtime, $hermesSessionId);
+    if (!$assumeSessionExists) {
+        ensure_hermes_session($runtime, $hermesSessionId);
+    }
     $payload = ['message' => $message];
     if ($images !== []) {
         $payload['images'] = array_map(fn(array $img): array => [
@@ -208,24 +225,293 @@ function send_hermes_chat_turn(array $runtime, string $hermesSessionId, string $
     return $content !== '' ? $content : 'Done.';
 }
 
+function af_tool_status_label(string $toolName): string
+{
+    $clean = strtolower(trim($toolName));
+    $clean = (string)preg_replace('/^mcp__.+?__/', '', $clean);
+    return match ($clean) {
+        '_thinking', 'thinking', 'reasoning' => 'Thinking',
+        'list_agents' => 'Checking your agents',
+        'get_agent' => 'Reading agent details',
+        'list_providers' => 'Checking providers',
+        'list_skills', 'get_skills_catalog' => 'Checking skills',
+        'get_company_profile' => 'Reading company profile',
+        'propose_create_agent' => 'Drafting new agent',
+        'propose_edit_agent' => 'Drafting agent updates',
+        'propose_update_skills' => 'Preparing skills update',
+        'propose_update_features' => 'Preparing feature changes',
+        'propose_switch_agent' => 'Preparing status change',
+        'propose_redeploy_agent' => 'Preparing redeploy',
+        'propose_delete_agent' => 'Preparing removal',
+        'propose_send_email' => 'Drafting email',
+        'ask_user_question' => 'Preparing questions',
+        'set_chat_title' => 'Naming conversation',
+        default => 'Working',
+    };
+}
+
+/**
+ * Feeds one decoded Hermes SSE event into the streaming turn accumulator and forwards
+ * live deltas / human tool statuses to $onEvent.
+ */
+function af_handle_hermes_sse_event(string $event, array $data, array &$state, callable $onEvent): void
+{
+    if ($event === 'assistant.delta') {
+        $delta = is_string($data['delta'] ?? null) ? $data['delta'] : '';
+        if ($delta !== '') {
+            $state['streamed'] .= $delta;
+            $onEvent(['event' => 'delta', 'delta' => $delta]);
+        }
+        return;
+    }
+    if ($event === 'tool.started' || $event === 'tool.progress') {
+        $tool = is_string($data['tool_name'] ?? null) ? $data['tool_name'] : '';
+        if ($tool !== '') {
+            $onEvent(['event' => 'status', 'label' => af_tool_status_label($tool)]);
+        }
+        return;
+    }
+    if ($event === 'tool.completed' || $event === 'tool.failed') {
+        $onEvent(['event' => 'status', 'label' => 'Thinking']);
+        return;
+    }
+    if ($event === 'assistant.completed') {
+        $content = is_string($data['content'] ?? null) ? trim($data['content']) : '';
+        if ($content !== '') {
+            $state['final'] = $content;
+        }
+        return;
+    }
+    if ($event === 'run.cancelled') {
+        $state['cancelled'] = true;
+        return;
+    }
+    if ($event === 'run.failed' || $event === 'error') {
+        $msg = $data['message'] ?? $data['error']['message'] ?? $data['error'] ?? '';
+        if (is_string($msg) && trim($msg) !== '') {
+            $state['error'] = trim($msg);
+        }
+    }
+}
+
+/**
+ * Parses complete SSE blocks (separated by blank lines) out of $buffer and calls $onFrame($event, $data).
+ * Keeps any incomplete trailing block in $buffer so multi-byte UTF-8 characters split across TCP packets stay intact.
+ */
+function af_consume_sse_buffer(string &$buffer, callable $onFrame): void
+{
+    $buffer = str_replace("\r\n", "\n", $buffer);
+    while (($sep = strpos($buffer, "\n\n")) !== false) {
+        $block = substr($buffer, 0, $sep);
+        $buffer = substr($buffer, $sep + 2);
+        $event = 'message';
+        $dataLines = [];
+        foreach (explode("\n", $block) as $line) {
+            if ($line === '' || str_starts_with($line, ':')) {
+                continue;
+            }
+            if (str_starts_with($line, 'event:')) {
+                $event = trim(substr($line, 6));
+            } elseif (str_starts_with($line, 'data:')) {
+                $dataLines[] = ltrim(substr($line, 5), ' ');
+            }
+        }
+        if ($dataLines === []) {
+            continue;
+        }
+        $raw = implode("\n", $dataLines);
+        $decoded = json_decode($raw, true);
+        if (is_array($decoded)) {
+            $onFrame($event, $decoded);
+        }
+    }
+}
+
+/**
+ * Streams one Agent Father turn via Hermes's native POST /api/sessions/{id}/chat/stream SSE endpoint.
+ * Returning non-zero from $shouldAbort immediately closes the upstream socket so Hermes interrupts the LLM run.
+ *
+ * @return array{content: string, cancelled: bool}
+ */
+function send_hermes_chat_stream(
+    array $runtime,
+    string $hermesSessionId,
+    string $message,
+    array $images,
+    bool $assumeSessionExists,
+    callable $onEvent,
+    ?callable $shouldAbort = null
+): array {
+    if (!$assumeSessionExists) {
+        ensure_hermes_session($runtime, $hermesSessionId);
+    }
+    $payload = ['message' => $message];
+    if ($images !== []) {
+        $payload['images'] = array_map(fn(array $img): array => [
+            'name' => $img['name'],
+            'mime_type' => $img['mime_type'],
+            'data' => $img['data_base64'],
+            'url' => 'data:' . $img['mime_type'] . ';base64,' . $img['data_base64'],
+        ], $images);
+    }
+
+    $custom = hermes_stream_handler();
+    $attempt = function (array $reqPayload) use ($runtime, $hermesSessionId, $onEvent, $shouldAbort, $custom): array {
+        $state = ['streamed' => '', 'final' => '', 'error' => '', 'cancelled' => false];
+        if ($custom !== null) {
+            [$code, $errBody] = $custom(
+                $runtime,
+                '/api/sessions/' . rawurlencode($hermesSessionId) . '/chat/stream',
+                $reqPayload,
+                function (string $event, array $data) use (&$state, $onEvent): void {
+                    af_handle_hermes_sse_event($event, $data, $state, $onEvent);
+                },
+                $shouldAbort
+            );
+            return [$code, is_string($errBody) ? $errBody : '', $state, false];
+        }
+
+        $url = rtrim((string)$runtime['url'], '/') . '/api/sessions/' . rawurlencode($hermesSessionId) . '/chat/stream';
+        $ch = curl_init($url);
+        $statusCode = 0;
+        $sseBuffer = '';
+        $errBody = '';
+        $aborted = false;
+
+        curl_setopt_array($ch, [
+            CURLOPT_POST => true,
+            CURLOPT_RETURNTRANSFER => false,
+            CURLOPT_TIMEOUT => 200,
+            CURLOPT_CONNECTTIMEOUT => 5,
+            CURLOPT_HTTPHEADER => [
+                'Authorization: Bearer ' . (string)$runtime['api_key'],
+                'Content-Type: application/json',
+                'Accept: text/event-stream',
+            ],
+            CURLOPT_POSTFIELDS => json_encode($reqPayload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE),
+            CURLOPT_NOPROGRESS => false,
+            CURLOPT_XFERINFOFUNCTION => function () use ($shouldAbort, &$aborted): int {
+                if ($shouldAbort !== null && $shouldAbort()) {
+                    $aborted = true;
+                    return 1;
+                }
+                return 0;
+            },
+            CURLOPT_HEADERFUNCTION => function ($curl, string $header) use (&$statusCode): int {
+                if (preg_match('/^HTTP\/\S+\s+(\d{3})/', $header, $hm)) {
+                    $statusCode = (int)$hm[1];
+                }
+                return strlen($header);
+            },
+            CURLOPT_WRITEFUNCTION => function ($curl, string $chunk) use (&$statusCode, &$sseBuffer, &$errBody, &$state, $onEvent, $shouldAbort, &$aborted): int {
+                if ($shouldAbort !== null && $shouldAbort()) {
+                    $aborted = true;
+                    return 0;
+                }
+                if ($statusCode >= 400) {
+                    if (strlen($errBody) < 16384) {
+                        $errBody .= $chunk;
+                    }
+                    return strlen($chunk);
+                }
+                $sseBuffer .= $chunk;
+                af_consume_sse_buffer($sseBuffer, function (string $event, array $data) use (&$state, $onEvent): void {
+                    af_handle_hermes_sse_event($event, $data, $state, $onEvent);
+                });
+                return strlen($chunk);
+            },
+        ]);
+        $ok = curl_exec($ch);
+        $errno = curl_errno($ch);
+        $httpCode = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+        curl_close($ch);
+        if ($httpCode > 0) {
+            $statusCode = $httpCode;
+        }
+        if ($sseBuffer !== '' && $statusCode < 400) {
+            $sseBuffer .= "\n\n";
+            af_consume_sse_buffer($sseBuffer, function (string $event, array $data) use (&$state, $onEvent): void {
+                af_handle_hermes_sse_event($event, $data, $state, $onEvent);
+            });
+        }
+        if ($aborted || $errno === 42) { // CURLE_ABORTED_BY_CALLBACK
+            return [0, '', $state, true];
+        }
+        if ($ok === false && $statusCode === 0) {
+            throw new StepError('Agent Father runtime is unreachable', 502);
+        }
+        return [$statusCode, $errBody, $state, false];
+    };
+
+    [$code, $errBody, $state, $aborted] = $attempt($payload);
+    if ($aborted || $state['cancelled']) {
+        return ['content' => '', 'cancelled' => true];
+    }
+
+    if ($images !== [] && in_array($code, [400, 422], true)) {
+        $note = implode(', ', array_map(fn(array $img): string => $img['name'], $images));
+        $payload = ['message' => $message . "\n\n[User attached image(s): {$note}]"];
+        [$code, $errBody, $state, $aborted] = $attempt($payload);
+        if ($aborted || $state['cancelled']) {
+            return ['content' => '', 'cancelled' => true];
+        }
+    }
+
+    if ($code === 404) {
+        ensure_hermes_session($runtime, $hermesSessionId);
+        [$code, $errBody, $state, $aborted] = $attempt($payload);
+        if ($aborted || $state['cancelled']) {
+            return ['content' => '', 'cancelled' => true];
+        }
+    }
+
+    // Older Hermes images without /chat/stream fall back cleanly to the synchronous endpoint.
+    if (in_array($code, [404, 405, 501], true)) {
+        $fallback = send_hermes_chat_turn($runtime, $hermesSessionId, $message, $images, true);
+        if ($fallback !== '') {
+            $onEvent(['event' => 'delta', 'delta' => $fallback]);
+        }
+        return ['content' => $fallback, 'cancelled' => false];
+    }
+
+    if ($code >= 400) {
+        $decoded = json_decode($errBody, true);
+        $msg = is_array($decoded) ? ($decoded['error']['message'] ?? $decoded['detail'] ?? "Hermes returned HTTP $code") : "Hermes returned HTTP $code";
+        throw new StepError("Agent Father failed: $msg", 502);
+    }
+
+    $content = $state['final'] !== '' ? $state['final'] : trim($state['streamed']);
+    if ($content === '' && $state['error'] !== '') {
+        throw new StepError('Agent Father could not complete this turn (' . $state['error'] . ')', 502);
+    }
+    return ['content' => $content !== '' ? $content : 'Done.', 'cancelled' => false];
+}
+
 // ---------------------------------------------------------------- Chat + Proposal Persistence
 
 function af_chat_list(array $u): array
 {
+    // Count messages directly in Postgres so opening/updating chat never loads 50 full JSONB transcripts.
     $rows = q(
-        "SELECT id, title, channel, messages, created_at, updated_at FROM agentfather_chats
+        "SELECT id, title, channel, jsonb_array_length(COALESCE(messages, '[]'::jsonb)) AS message_count, created_at, updated_at
+         FROM agentfather_chats
          WHERE tenant_id=? AND user_id=? AND COALESCE(channel, 'web') <> 'whatsapp'
          ORDER BY updated_at DESC LIMIT 50",
         $u['tenant_id'],
         $u['id']
     );
     return array_map(function (array $r): array {
-        $msgs = is_string($r['messages']) ? json_decode($r['messages'], true) : $r['messages'];
+        if (array_key_exists('message_count', $r)) {
+            $count = (int)$r['message_count'];
+        } else {
+            $msgs = is_string($r['messages'] ?? null) ? json_decode($r['messages'], true) : ($r['messages'] ?? null);
+            $count = is_array($msgs) ? count($msgs) : 0;
+        }
         return [
             'id' => $r['id'],
             'title' => $r['title'],
             'channel' => $r['channel'] ?? 'web',
-            'message_count' => is_array($msgs) ? count($msgs) : 0,
+            'message_count' => $count,
             'created_at' => (new DateTimeImmutable($r['created_at']))->format(DATE_ATOM),
             'updated_at' => (new DateTimeImmutable($r['updated_at']))->format(DATE_ATOM),
         ];
@@ -253,6 +539,9 @@ function af_chat_delete(string $chatId, array $u): array
 /** Cleans an AI-generated or heuristic chat title (single line, no quotes/markdown, max 60 chars). */
 function af_sanitize_chat_title(string $raw): string
 {
+    if (!mb_check_encoding($raw, 'UTF-8')) {
+        $raw = mb_convert_encoding($raw, 'UTF-8', 'UTF-8');
+    }
     $t = trim(str_replace(["\r", "\n", "\t"], ' ', $raw));
     $t = preg_replace('/^[#*_`"\'«»]+|[#*_`"\'«»]+$/u', '', $t) ?? $t;
     $t = preg_replace('/\s+/u', ' ', trim($t)) ?? trim($t);
@@ -276,22 +565,39 @@ function af_is_placeholder_chat_title(string $title): bool
     if ($norm === '' || $norm === 'agent father' || $norm === 'new chat' || $norm === 'untitled') {
         return true;
     }
-    return (bool)preg_match('/^(hi|hello|hey|yo|hola|salut|bonjour|مرحبا|اهلا|أهلا|هلا|سلام|السلام عليكم|ازيك|إزيك|صباح الخير|مساء الخير)[!.\s]*$/u', $norm);
+    return (bool)preg_match(
+        '/^(hi|hello|hey|yo|sup|good morning|good afternoon|good evening|hola|buenas|buenos d[ií]as|buenas tardes|buenas noches|salut|bonjour|bonsoir|coucou|hallo|guten tag|guten morgen|guten abend|ciao|buongiorno|buonasera|ol[aá]|oi|merhaba|selam|привет|مرحبا|مرحباً|اهلا|أهلا|أهلاً|هلا|يا هلا|هلو|سلام|السلام عليكم|ازيك|إزيك|عامل ايه|عامل إيه|اخبارك|أخبارك|صباح الخير|مساء الخير|شلونك|كيفك|كيف حالك)[!.؟?,\s]*$/u',
+        $norm
+    );
 }
 
-/** Builds a clean, ChatGPT/Claude-style concise fallback title (used instantly before set_chat_title updates it). */
+/** Builds a clean, ChatGPT/Claude-style concise fallback title (100% UTF-8-safe for Arabic & multilingual text). */
 function af_chat_title_from_text(string $text): string
 {
-    $line = trim((string)preg_replace('/\s+/u', ' ', $text));
+    if (!mb_check_encoding($text, 'UTF-8')) {
+        $text = mb_convert_encoding($text, 'UTF-8', 'UTF-8');
+    }
+    $line = trim(preg_replace('/\s+/u', ' ', $text) ?? $text);
     if ($line === '' || af_is_placeholder_chat_title($line)) {
         return 'New chat';
     }
-    // Strip verbose prompt openers and starter boilerplate so titles read cleanly.
+    // Strip attachment markers and verbose polite openers while keeping the user's own language and dialect intact.
     $clean = preg_replace('/\[(?:Attached file|Pasted text|Attached image)s?:[^\]]*\]/iu', '', $line) ?? $line;
-    $clean = preg_replace('/^(please\s+|can you\s+|could you\s+|i want you to\s+|help me\s+|من فضلك\s+|لو سمحت\s+|ممكن\s+|عاوزك\s+|عايزك\s+|أريد\s+|اريد\s+)/iu', '', trim($clean)) ?? $clean;
-    $clean = preg_replace('/^(design a new ai agent( for our company)?|create a new ai agent( for)?|show all my current agents[^.]*|in \d+ (short |brief )?paragraphs?)/iu', '', trim($clean)) ?? $clean;
-    $clean = trim(ltrim($clean, ':-—·,، '));
-    if ($clean === '') {
+    $clean = preg_replace(
+        "/^(?:please\\s+|can you\\s+|could you\\s+|i want you to\\s+|help me\\s+|s['’]il vous pla[iî]t\\s*,?\\s*|s['’]il te pla[iî]t\\s*,?\\s*|peux[- ]tu\\s+|pouvez[- ]vous\\s+|j['’]aimerais\\s+|je veux\\s+|aide[- ]moi [àa]\\s+|por favor\\s*,?\\s*|puedes\\s+|podr[ií]as\\s+|quiero\\s+|bitte\\s*,?\\s*|kannst du\\s+|k[öo]nnten sie\\s+|من فضلك\\s+|لو سمحت\\s+|ممكن\\s+|عاوزك\\s+|عايزك\\s+|أريد\\s+|اريد\\s+)/iu",
+        '',
+        trim($clean)
+    ) ?? $clean;
+    $withoutBoilerplate = preg_replace('/^(design a new ai agent( for our company)?|create a new ai agent( for)?|show all my current agents[^.]*|in \d+ (short |brief )?paragraphs?)/iu', '', trim($clean)) ?? $clean;
+    // Use Unicode regex instead of byte-based ltrim() — non-ASCII chars like '،' share lead byte 0xD8 with 25 Arabic letters.
+    $withoutBoilerplate = trim(preg_replace('/^[\s:\-—·,،.]+|[\s.،,;؛:!؟?…]+$/u', '', $withoutBoilerplate) ?? $withoutBoilerplate);
+    if ($withoutBoilerplate !== '') {
+        $clean = $withoutBoilerplate;
+    } elseif (preg_match('/^(design|create) a new ai agent/iu', $line)) {
+        return 'New agent design';
+    } elseif (preg_match('/^show all my current agents/iu', $line)) {
+        return 'Agents & channels overview';
+    } else {
         $clean = $line;
     }
     $words = preg_split('/\s+/u', $clean, -1, PREG_SPLIT_NO_EMPTY) ?: [];
@@ -331,7 +637,7 @@ function af_chat_create(array $u, string $channel = 'web', ?string $externalChat
         $channel,
         $externalChatId,
         $hermesSid,
-        json_encode($msgs, JSON_UNESCAPED_UNICODE)
+        json_encode($msgs, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE)
     );
     return q1('SELECT * FROM agentfather_chats WHERE id=? AND tenant_id=? AND user_id=?', $id, $u['tenant_id'], $u['id']);
 }
@@ -395,12 +701,22 @@ function af_chat_out(array $chat): array
     ];
 }
 
-function af_chat_send_message(string $chatId, array $u, string $rawText, array $rawImages = []): array
+/** Marks an active Agent Father turn as stopped without waiting on the advisory lock. */
+function af_chat_stop(string $chatId, array $u): array
 {
-    // If the browser connection drops mid-turn, still finish saving Agent Father's reply so the UI recovers it cleanly.
-    if (function_exists('ignore_user_abort')) {
-        ignore_user_abort(true);
-    }
+    $chat = af_chat_row($chatId, $u);
+    q(
+        'UPDATE agentfather_chats SET active_turn_id=NULL, active_turn_expires_at=NULL, updated_at=now() WHERE id=? AND tenant_id=? AND user_id=?',
+        $chat['id'],
+        $u['tenant_id'],
+        $u['id']
+    );
+    return ['stopped' => true];
+}
+
+/** @return array{chat: array, text: string, images: array, msgs: array, title: string, titleBeforeTurn: string, proposalsBefore: int, assumeSessionExists: bool, runtime: array} */
+function af_chat_prepare_turn(string $chatId, array $u, string $rawText, array $rawImages = []): array
+{
     $images = af_sanitize_chat_images($rawImages);
     $text = trim(redact($rawText));
     if ($text === '' && $images === []) {
@@ -425,13 +741,15 @@ function af_chat_send_message(string $chatId, array $u, string $rawText, array $
         $storedText .= "\n\n[Attached image" . (count($images) === 1 ? '' : 's') . ": {$imgList}]";
     }
     $msgs[] = ['role' => 'user', 'content' => $storedText];
-    $nextTitle = af_is_placeholder_chat_title((string)$chat['title']) ? af_chat_title_from_text($text) : $chat['title'];
+    $nextTitle = af_is_placeholder_chat_title((string)$chat['title']) ? af_chat_title_from_text($text) : (string)$chat['title'];
     $titleBeforeTurn = $nextTitle;
-    $proposalsBefore = count(q('SELECT id FROM agentfather_proposals WHERE chat_id=? AND tenant_id=?', $chat['id'], $u['tenant_id']));
+    $proposalsBefore = (int)(q1('SELECT count(*) AS n FROM agentfather_proposals WHERE chat_id=? AND tenant_id=?', $chat['id'], $u['tenant_id'])['n'] ?? 0);
+    // Existing multi-turn sessions skip the extra GET /api/sessions/{id} round-trip (404 still auto-creates & retries).
+    $assumeSessionExists = count($msgs) > 1;
     q(
         'UPDATE agentfather_chats SET title=?, messages=?::jsonb, pending_question=NULL, updated_at=now() WHERE id=? AND tenant_id=? AND user_id=?',
         $nextTitle,
-        json_encode($msgs, JSON_UNESCAPED_UNICODE),
+        json_encode($msgs, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE),
         $chat['id'],
         $u['tenant_id'],
         $u['id']
@@ -448,27 +766,21 @@ function af_chat_send_message(string $chatId, array $u, string $rawText, array $
         api_fail($code >= 400 && $code < 500 ? $code : 502, $e->getMessage());
     }
 
-    // One turn at a time per account (the tool calls of a turn find it by account), accounts in parallel.
-    q('SELECT pg_advisory_lock(' . AF_TURN_LOCK_CLASS . ', hashtext(?))', $u['tenant_id']);
-    $turnId = uuid4();
-    try {
-        q(
-            "UPDATE agentfather_chats SET active_turn_id=?, active_turn_expires_at = now() + interval '180 seconds', updated_at=now() WHERE id=? AND tenant_id=? AND user_id=?",
-            $turnId,
-            $chat['id'],
-            $u['tenant_id'],
-            $u['id']
-        );
-        $reply = redact(send_hermes_chat_turn($runtime, $chat['hermes_session_id'], $text, $images));
-    } finally {
-        q(
-            'UPDATE agentfather_chats SET active_turn_id=NULL, active_turn_expires_at=NULL WHERE id=? AND active_turn_id=?',
-            $chat['id'],
-            $turnId
-        );
-        q('SELECT pg_advisory_unlock(' . AF_TURN_LOCK_CLASS . ', hashtext(?))', $u['tenant_id']);
-    }
+    return [
+        'chat' => $chat,
+        'text' => $text,
+        'images' => $images,
+        'msgs' => $msgs,
+        'title' => $nextTitle,
+        'titleBeforeTurn' => $titleBeforeTurn,
+        'proposalsBefore' => $proposalsBefore,
+        'assumeSessionExists' => $assumeSessionExists,
+        'runtime' => $runtime,
+    ];
+}
 
+function af_chat_finalize_turn(array $chat, array $u, array $msgs, string $titleBeforeTurn, int $proposalsBefore, string $reply): array
+{
     $fresh = af_chat_row($chat['id'], $u);
     $freshMsgs = is_string($fresh['messages']) ? json_decode($fresh['messages'], true) : $fresh['messages'];
     if (!is_array($freshMsgs)) {
@@ -478,29 +790,217 @@ function af_chat_send_message(string $chatId, array $u, string $rawText, array $
 
     // If the AI didn't call set_chat_title during the turn, promote a newly staged proposal title when available.
     $finalTitle = (string)$fresh['title'];
-    if ($finalTitle === $titleBeforeTurn || af_is_placeholder_chat_title($finalTitle)) {
-        $newProposals = q(
-            'SELECT title FROM agentfather_proposals WHERE chat_id=? AND tenant_id=? ORDER BY created_at DESC LIMIT 1',
-            $chat['id'],
-            $u['tenant_id']
-        );
-        if (count($newProposals) > 0 && $proposalsBefore === 0) {
-            $cand = af_sanitize_chat_title((string)($newProposals[0]['title'] ?? ''));
-            if ($cand !== '') {
-                $finalTitle = $cand;
+    try {
+        if ($finalTitle === $titleBeforeTurn || af_is_placeholder_chat_title($finalTitle)) {
+            $newProposals = q(
+                'SELECT title FROM agentfather_proposals WHERE chat_id=? AND tenant_id=? ORDER BY created_at DESC LIMIT 1',
+                $chat['id'],
+                $u['tenant_id']
+            );
+            if (count($newProposals) > 0 && $proposalsBefore === 0) {
+                $cand = af_sanitize_chat_title((string)($newProposals[0]['title'] ?? ''));
+                if ($cand !== '') {
+                    $finalTitle = $cand;
+                }
             }
         }
+    } catch (Throwable) {
+        // Non-critical title promotion must never break a completed reply.
     }
 
     q(
         'UPDATE agentfather_chats SET title=?, messages=?::jsonb, updated_at=now() WHERE id=? AND tenant_id=? AND user_id=?',
         $finalTitle,
-        json_encode($freshMsgs, JSON_UNESCAPED_UNICODE),
+        json_encode($freshMsgs, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE),
         $chat['id'],
         $u['tenant_id'],
         $u['id']
     );
     return af_chat_out(af_chat_row($chat['id'], $u));
+}
+
+function af_chat_send_message(string $chatId, array $u, string $rawText, array $rawImages = []): array
+{
+    // If the browser connection drops mid-turn, still finish saving Agent Father's reply so the UI recovers it cleanly.
+    if (function_exists('ignore_user_abort')) {
+        ignore_user_abort(true);
+    }
+    $prep = af_chat_prepare_turn($chatId, $u, $rawText, $rawImages);
+    $chat = $prep['chat'];
+
+    // One turn at a time per account (the tool calls of a turn find it by account), accounts in parallel.
+    q('SELECT pg_advisory_lock(' . AF_TURN_LOCK_CLASS . ', hashtext(?))', $u['tenant_id']);
+    $turnId = uuid4();
+    $turnStopped = false;
+    try {
+        q(
+            "UPDATE agentfather_chats SET active_turn_id=?, active_turn_expires_at = now() + interval '180 seconds', updated_at=now() WHERE id=? AND tenant_id=? AND user_id=?",
+            $turnId,
+            $chat['id'],
+            $u['tenant_id'],
+            $u['id']
+        );
+        $reply = redact(send_hermes_chat_turn($prep['runtime'], $chat['hermes_session_id'], $prep['text'], $prep['images'], $prep['assumeSessionExists']));
+    } finally {
+        // If /stop cleared active_turn_id while this turn was in flight, discard its stale reply cleanly.
+        $cleared = q1(
+            'UPDATE agentfather_chats SET active_turn_id=NULL, active_turn_expires_at=NULL WHERE id=? AND active_turn_id=? RETURNING id',
+            $chat['id'],
+            $turnId
+        );
+        $turnStopped = ($cleared === null);
+        q('SELECT pg_advisory_unlock(' . AF_TURN_LOCK_CLASS . ', hashtext(?))', $u['tenant_id']);
+    }
+
+    if ($turnStopped) {
+        return af_chat_out(af_chat_row($chat['id'], $u));
+    }
+    return af_chat_finalize_turn($chat, $u, $prep['msgs'], $prep['titleBeforeTurn'], $prep['proposalsBefore'], $reply);
+}
+
+/**
+ * Streams an Agent Father turn over Server-Sent Events with real token streaming and instant
+ * upstream cancellation when the user clicks Stop or disconnects.
+ */
+function af_chat_stream_message(string $chatId, array $u, string $rawText, array $rawImages = [], ?callable $emitFn = null): void
+{
+    $prep = af_chat_prepare_turn($chatId, $u, $rawText, $rawImages);
+    $chat = $prep['chat'];
+
+    if ($emitFn === null) {
+        if (function_exists('ignore_user_abort')) {
+            ignore_user_abort(true);
+        }
+        if (function_exists('set_time_limit')) {
+            @set_time_limit(0);
+        }
+        while (ob_get_level() > 0) {
+            @ob_end_flush();
+        }
+        @ini_set('output_buffering', 'off');
+        @ini_set('zlib.output_compression', '0');
+        http_response_code(200);
+        header('Content-Type: text/event-stream; charset=utf-8');
+        header('Cache-Control: no-cache, no-transform');
+        header('X-Accel-Buffering: no');
+        header('Connection: keep-alive');
+    }
+
+    $emit = function (string $event, array $data) use ($emitFn): void {
+        if ($emitFn !== null) {
+            $emitFn($event, $data);
+            return;
+        }
+        $json = json_encode($data, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+        echo "event: {$event}\n";
+        echo "data: {$json}\n\n";
+        if (function_exists('flush')) {
+            @flush();
+        }
+    };
+
+    $emit('meta', ['chat_id' => $chat['id'], 'title' => $prep['title']]);
+    $emit('status', ['label' => 'Working']);
+
+    q('SELECT pg_advisory_lock(' . AF_TURN_LOCK_CLASS . ', hashtext(?))', $u['tenant_id']);
+    $turnId = uuid4();
+    $turnStopped = false;
+    $abortedLocally = false;
+    $lastStopCheckAt = 0.0;
+    $lastKeepaliveAt = microtime(true);
+    $reply = '';
+    $streamErr = null;
+
+    $shouldAbort = function () use ($chat, $turnId, &$lastStopCheckAt, &$lastKeepaliveAt, &$abortedLocally, $emitFn): bool {
+        if ($abortedLocally) {
+            return true;
+        }
+        if ($emitFn === null && function_exists('connection_aborted') && connection_aborted() === 1) {
+            $abortedLocally = true;
+            return true;
+        }
+        $now = microtime(true);
+        if ($emitFn === null && ($now - $lastKeepaliveAt) >= 15.0) {
+            $lastKeepaliveAt = $now;
+            echo ": keepalive\n\n";
+            if (function_exists('flush')) {
+                @flush();
+            }
+        }
+        if (($now - $lastStopCheckAt) >= 0.35) {
+            $lastStopCheckAt = $now;
+            $row = q1('SELECT active_turn_id FROM agentfather_chats WHERE id=?', $chat['id']);
+            if ($row === null || (string)($row['active_turn_id'] ?? '') !== $turnId) {
+                $abortedLocally = true;
+                return true;
+            }
+        }
+        return false;
+    };
+
+    try {
+        q(
+            "UPDATE agentfather_chats SET active_turn_id=?, active_turn_expires_at = now() + interval '180 seconds', updated_at=now() WHERE id=? AND tenant_id=? AND user_id=?",
+            $turnId,
+            $chat['id'],
+            $u['tenant_id'],
+            $u['id']
+        );
+        $res = send_hermes_chat_stream(
+            $prep['runtime'],
+            $chat['hermes_session_id'],
+            $prep['text'],
+            $prep['images'],
+            $prep['assumeSessionExists'],
+            function (array $ev) use ($emit, $shouldAbort): void {
+                if ($shouldAbort()) {
+                    return;
+                }
+                if (($ev['event'] ?? '') === 'delta') {
+                    $delta = is_string($ev['delta'] ?? null) ? redact($ev['delta']) : '';
+                    if ($delta !== '') {
+                        $emit('delta', ['delta' => $delta]);
+                    }
+                } elseif (($ev['event'] ?? '') === 'status') {
+                    $label = is_string($ev['label'] ?? null) ? $ev['label'] : 'Working';
+                    $emit('status', ['label' => $label]);
+                }
+            },
+            $shouldAbort
+        );
+        if ($res['cancelled'] || $abortedLocally) {
+            $turnStopped = true;
+        } else {
+            $reply = redact($res['content']);
+        }
+    } catch (Throwable $e) {
+        $streamErr = $e;
+    } finally {
+        $cleared = q1(
+            'UPDATE agentfather_chats SET active_turn_id=NULL, active_turn_expires_at=NULL WHERE id=? AND active_turn_id=? RETURNING id',
+            $chat['id'],
+            $turnId
+        );
+        if ($cleared === null) {
+            $turnStopped = true;
+        }
+        q('SELECT pg_advisory_unlock(' . AF_TURN_LOCK_CLASS . ', hashtext(?))', $u['tenant_id']);
+    }
+
+    if ($turnStopped || $abortedLocally) {
+        $emit('cancelled', ['chat_id' => $chat['id']]);
+        return;
+    }
+    if ($streamErr !== null) {
+        $detail = ($streamErr instanceof HttpError || $streamErr instanceof StepError)
+            ? $streamErr->getMessage()
+            : 'Internal error';
+        $emit('error', ['detail' => $detail]);
+        return;
+    }
+
+    $out = af_chat_finalize_turn($chat, $u, $prep['msgs'], $prep['titleBeforeTurn'], $prep['proposalsBefore'], $reply);
+    $emit('done', ['chat' => $out]);
 }
 
 function af_apply_proposal(string $proposalId, array $u, array $body = []): array
@@ -657,7 +1157,7 @@ function af_update_proposal(string $proposalId, array $u, array $body): array
     $updated = q1(
         'UPDATE agentfather_proposals SET title=?, payload=?::jsonb WHERE id=? AND tenant_id=? AND user_id=? RETURNING *',
         $title,
-        json_encode($payload, JSON_UNESCAPED_UNICODE),
+        json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE),
         $p['id'],
         $u['tenant_id'],
         $u['id']
@@ -740,13 +1240,13 @@ function af_mcp_tools(): array
         ],
         [
             'name' => 'propose_create_agent',
-            'description' => 'Stage a validated proposal to create a new Telegram AI agent. Never ask for or pass a Telegram bot token here; the confirmation Action Card asks the owner securely.',
+            'description' => 'Stage a validated proposal to create a new Telegram AI agent. Write job, instructions, and prohibited_tasks in the user\'s exact language and dialect/register unless the user asks for another language. Never ask for or pass a Telegram bot token here; the confirmation Action Card asks the owner securely.',
             'inputSchema' => [
                 'type' => 'object',
                 'properties' => [
                     'name' => ['type' => 'string', 'description' => '2-40 characters'],
-                    'job' => ['type' => 'string', 'description' => 'Short 3-160 char role summary'],
-                    'instructions' => ['type' => 'string', 'description' => 'System instructions (5-4000 chars)'],
+                    'job' => ['type' => 'string', 'description' => 'Short 3-160 char role summary in the user\'s language/dialect'],
+                    'instructions' => ['type' => 'string', 'description' => 'System instructions (5-4000 chars) in the user\'s language/dialect'],
                     'prohibited_tasks' => ['type' => 'array', 'items' => ['type' => 'string']],
                     'runtime' => ['type' => 'string', 'enum' => ['hermes'], 'description' => 'Only hermes is allowed (openclaw is disabled to keep server memory low).'],
                     'model' => ['type' => 'string', 'description' => 'Model ID from list_connected_providers'],
@@ -828,18 +1328,18 @@ function af_mcp_tools(): array
         ],
         [
             'name' => 'set_chat_title',
-            'description' => 'Set a crisp, ChatGPT/Claude-style title (2-5 words, plain text, no quotes or trailing ellipsis, in the user language) for the current conversation in History. Call once on the first substantive user request (skip pure greetings like hi/hello).',
+            'description' => 'Set a crisp, ChatGPT/Claude-style title (2-5 words, plain text, no quotes or trailing ellipsis) strictly matching the user\'s exact language, dialect, and phrasing style for the current conversation in History. Call once on the first substantive Agent Factory request (skip greetings or quick general chat).',
             'inputSchema' => [
                 'type' => 'object',
                 'properties' => [
-                    'title' => ['type' => 'string', 'description' => 'Short 2-5 word conversation title in the user language'],
+                    'title' => ['type' => 'string', 'description' => 'Short 2-5 word conversation title in the user\'s exact language, dialect, and style'],
                 ],
                 'required' => ['title'],
             ],
         ],
         [
             'name' => 'ask_user_question',
-            'description' => 'Show 1-2 (max 3) crisp, domain-specific clarification questions with short clickable options (best Recommended choice first) in the UI dock above the input. Keep labels 2-5 words and descriptions a single short line (<= 12 words). Skip questioning and call propose_* directly when the request is already clear.',
+            'description' => 'Show 1-2 (max 3) crisp, domain-specific clarification questions with short clickable options (best Recommended choice first) in the UI dock above the input. Write question, label, and description strictly in the user\'s exact language, dialect, and register. Keep labels 2-5 words and descriptions a single short line (<= 12 words). Skip questioning and call propose_* directly when the request is already clear.',
             'inputSchema' => [
                 'type' => 'object',
                 'properties' => [
@@ -850,7 +1350,7 @@ function af_mcp_tools(): array
                         'items' => [
                             'type' => 'object',
                             'properties' => [
-                                'question' => ['type' => 'string', 'description' => 'Clear question in the user language'],
+                                'question' => ['type' => 'string', 'description' => 'Clear question in the user\'s exact language, dialect, and register'],
                                 'multi_select' => ['type' => 'boolean', 'description' => 'True to allow selecting multiple choices'],
                                 'options' => [
                                     'type' => 'array',
@@ -859,8 +1359,8 @@ function af_mcp_tools(): array
                                     'items' => [
                                         'type' => 'object',
                                         'properties' => [
-                                            'label' => ['type' => 'string', 'description' => 'Short 2-5 word option label'],
-                                            'description' => ['type' => 'string', 'description' => 'One concise line (<= 12 words) on the trade-off'],
+                                            'label' => ['type' => 'string', 'description' => 'Short 2-5 word option label in the user\'s language/dialect'],
+                                            'description' => ['type' => 'string', 'description' => 'One concise line (<= 12 words) in the user\'s language/dialect'],
                                             'recommended' => ['type' => 'boolean', 'description' => 'True on the best recommended choice'],
                                         ],
                                         'required' => ['label'],
@@ -997,7 +1497,7 @@ function mcp_create_proposal(array $ctx, ?string $agentId, string $actionType, s
         $actionType,
         $title,
         $summary,
-        json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)
+        json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE)
     );
     return [
         'status' => 'pending_confirmation',
@@ -1168,7 +1668,7 @@ function mcp_call_tool(string $name, array $args, ?array $ctxOverride = null): a
             $payload = validate_pending_questions($args['questions'] ?? null);
             q(
                 'UPDATE agentfather_chats SET pending_question=?::jsonb, updated_at=now() WHERE id=? AND tenant_id=? AND user_id=?',
-                json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
+                json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE),
                 $ctx['chat_id'],
                 $ctx['tenant_id'],
                 $ctx['user_id']
@@ -1423,7 +1923,7 @@ function handle_mcp_payload(array $rpc, ?array $ctxOverride = null): array
             try {
                 $res = mcp_call_tool($toolName, $toolArgs, $ctxOverride);
                 return $ok([
-                    'content' => [['type' => 'text', 'text' => json_encode($res, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)]],
+                    'content' => [['type' => 'text', 'text' => json_encode($res, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE)]],
                     'isError' => false,
                 ]);
             } catch (HttpError $e) {
