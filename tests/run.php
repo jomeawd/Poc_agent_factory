@@ -3884,6 +3884,17 @@ test('Agent Father smart chat titles: sanitization, greeting guards, and set_cha
     assert_true(!af_is_placeholder_chat_title('رفع ملفات RAG'));
     assert_true(in_array('set_chat_title', array_column(af_mcp_tools(), 'name'), true), 'set_chat_title exposed to Agent Father');
     assert_true(str_contains(af_soul_md(), 'set_chat_title'), 'SOUL.md guides concise AI chat titles');
+    assert_true(str_contains(af_soul_md(), 'Fast Conversational Mode'), 'SOUL.md enables fast zero-tool replies for greetings and general chat');
+
+    // Regression: byte-based ltrim() with Arabic comma previously corrupted all 25 Arabic letters starting with 0xD8.
+    assert_eq('اهلا ممكن تعرفنى بنفسك', af_chat_title_from_text('اهلا ممكن تعرفنى بنفسك '));
+    assert_eq('New agent design', af_chat_title_from_text('Design a new AI agent for our company:'));
+    assert_eq('Agents & channels overview', af_chat_title_from_text('Show all my current agents, their states, and Telegram/WhatsApp links.'));
+    foreach (preg_split('//u', 'ابتثجحخدذرزسشصضطظعغفقكلمنهويءآأؤإئ', -1, PREG_SPLIT_NO_EMPTY) as $arChar) {
+        $title = af_chat_title_from_text($arChar . ' اختبار سؤال');
+        assert_true(mb_check_encoding($title, 'UTF-8'), "valid UTF-8 title for Arabic letter $arChar");
+        assert_true(str_starts_with($title, $arChar), "preserves leading Arabic letter $arChar");
+    }
 });
 
 echo "\nSummary: $passed passed, $failed failed\n";

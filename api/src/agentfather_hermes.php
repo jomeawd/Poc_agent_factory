@@ -253,6 +253,9 @@ function af_chat_delete(string $chatId, array $u): array
 /** Cleans an AI-generated or heuristic chat title (single line, no quotes/markdown, max 60 chars). */
 function af_sanitize_chat_title(string $raw): string
 {
+    if (!mb_check_encoding($raw, 'UTF-8')) {
+        $raw = mb_convert_encoding($raw, 'UTF-8', 'UTF-8');
+    }
     $t = trim(str_replace(["\r", "\n", "\t"], ' ', $raw));
     $t = preg_replace('/^[#*_`"\'«»]+|[#*_`"\'«»]+$/u', '', $t) ?? $t;
     $t = preg_replace('/\s+/u', ' ', trim($t)) ?? trim($t);
@@ -279,19 +282,29 @@ function af_is_placeholder_chat_title(string $title): bool
     return (bool)preg_match('/^(hi|hello|hey|yo|hola|salut|bonjour|مرحبا|اهلا|أهلا|هلا|سلام|السلام عليكم|ازيك|إزيك|صباح الخير|مساء الخير)[!.\s]*$/u', $norm);
 }
 
-/** Builds a clean, ChatGPT/Claude-style concise fallback title (used instantly before set_chat_title updates it). */
+/** Builds a clean, ChatGPT/Claude-style concise fallback title (100% UTF-8-safe for Arabic & multilingual text). */
 function af_chat_title_from_text(string $text): string
 {
-    $line = trim((string)preg_replace('/\s+/u', ' ', $text));
+    if (!mb_check_encoding($text, 'UTF-8')) {
+        $text = mb_convert_encoding($text, 'UTF-8', 'UTF-8');
+    }
+    $line = trim(preg_replace('/\s+/u', ' ', $text) ?? $text);
     if ($line === '' || af_is_placeholder_chat_title($line)) {
         return 'New chat';
     }
-    // Strip verbose prompt openers and starter boilerplate so titles read cleanly.
+    // Strip attachment markers and verbose prompt openers so titles stay short and natural.
     $clean = preg_replace('/\[(?:Attached file|Pasted text|Attached image)s?:[^\]]*\]/iu', '', $line) ?? $line;
     $clean = preg_replace('/^(please\s+|can you\s+|could you\s+|i want you to\s+|help me\s+|من فضلك\s+|لو سمحت\s+|ممكن\s+|عاوزك\s+|عايزك\s+|أريد\s+|اريد\s+)/iu', '', trim($clean)) ?? $clean;
-    $clean = preg_replace('/^(design a new ai agent( for our company)?|create a new ai agent( for)?|show all my current agents[^.]*|in \d+ (short |brief )?paragraphs?)/iu', '', trim($clean)) ?? $clean;
-    $clean = trim(ltrim($clean, ':-—·,، '));
-    if ($clean === '') {
+    $withoutBoilerplate = preg_replace('/^(design a new ai agent( for our company)?|create a new ai agent( for)?|show all my current agents[^.]*|in \d+ (short |brief )?paragraphs?)/iu', '', trim($clean)) ?? $clean;
+    // Use Unicode regex instead of byte-based ltrim() — non-ASCII chars like '،' share lead byte 0xD8 with 25 Arabic letters.
+    $withoutBoilerplate = trim(preg_replace('/^[\s:\-—·,،.]+|[\s.،,;؛:!؟?…]+$/u', '', $withoutBoilerplate) ?? $withoutBoilerplate);
+    if ($withoutBoilerplate !== '') {
+        $clean = $withoutBoilerplate;
+    } elseif (preg_match('/^(design|create) a new ai agent/iu', $line)) {
+        return 'New agent design';
+    } elseif (preg_match('/^show all my current agents/iu', $line)) {
+        return 'Agents & channels overview';
+    } else {
         $clean = $line;
     }
     $words = preg_split('/\s+/u', $clean, -1, PREG_SPLIT_NO_EMPTY) ?: [];
@@ -431,7 +444,7 @@ function af_chat_send_message(string $chatId, array $u, string $rawText, array $
     q(
         'UPDATE agentfather_chats SET title=?, messages=?::jsonb, pending_question=NULL, updated_at=now() WHERE id=? AND tenant_id=? AND user_id=?',
         $nextTitle,
-        json_encode($msgs, JSON_UNESCAPED_UNICODE),
+        json_encode($msgs, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE),
         $chat['id'],
         $u['tenant_id'],
         $u['id']
@@ -495,7 +508,7 @@ function af_chat_send_message(string $chatId, array $u, string $rawText, array $
     q(
         'UPDATE agentfather_chats SET title=?, messages=?::jsonb, updated_at=now() WHERE id=? AND tenant_id=? AND user_id=?',
         $finalTitle,
-        json_encode($freshMsgs, JSON_UNESCAPED_UNICODE),
+        json_encode($freshMsgs, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE),
         $chat['id'],
         $u['tenant_id'],
         $u['id']
