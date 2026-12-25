@@ -71,7 +71,7 @@ function hermes_api_call(array $runtime, string $method, string $path, ?array $j
     ];
     if ($json !== null) {
         $headers[] = 'Content-Type: application/json';
-        $opts[CURLOPT_POSTFIELDS] = json_encode($json, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        $opts[CURLOPT_POSTFIELDS] = json_encode($json, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
     }
     $opts[CURLOPT_HTTPHEADER] = $headers;
     curl_setopt_array($ch, $opts);
@@ -154,9 +154,11 @@ function af_sanitize_chat_images(array $raw): array
     return $out;
 }
 
-function send_hermes_chat_turn(array $runtime, string $hermesSessionId, string $message, array $images = []): string
+function send_hermes_chat_turn(array $runtime, string $hermesSessionId, string $message, array $images = [], bool $assumeSessionExists = false): string
 {
-    ensure_hermes_session($runtime, $hermesSessionId);
+    if (!$assumeSessionExists) {
+        ensure_hermes_session($runtime, $hermesSessionId);
+    }
     $payload = ['message' => $message];
     if ($images !== []) {
         $payload['images'] = array_map(fn(array $img): array => [
@@ -212,20 +214,27 @@ function send_hermes_chat_turn(array $runtime, string $hermesSessionId, string $
 
 function af_chat_list(array $u): array
 {
+    // Count messages directly in Postgres so opening/updating chat never loads 50 full JSONB transcripts.
     $rows = q(
-        "SELECT id, title, channel, messages, created_at, updated_at FROM agentfather_chats
+        "SELECT id, title, channel, jsonb_array_length(COALESCE(messages, '[]'::jsonb)) AS message_count, created_at, updated_at
+         FROM agentfather_chats
          WHERE tenant_id=? AND user_id=? AND COALESCE(channel, 'web') <> 'whatsapp'
          ORDER BY updated_at DESC LIMIT 50",
         $u['tenant_id'],
         $u['id']
     );
     return array_map(function (array $r): array {
-        $msgs = is_string($r['messages']) ? json_decode($r['messages'], true) : $r['messages'];
+        if (array_key_exists('message_count', $r)) {
+            $count = (int)$r['message_count'];
+        } else {
+            $msgs = is_string($r['messages'] ?? null) ? json_decode($r['messages'], true) : ($r['messages'] ?? null);
+            $count = is_array($msgs) ? count($msgs) : 0;
+        }
         return [
             'id' => $r['id'],
             'title' => $r['title'],
             'channel' => $r['channel'] ?? 'web',
-            'message_count' => is_array($msgs) ? count($msgs) : 0,
+            'message_count' => $count,
             'created_at' => (new DateTimeImmutable($r['created_at']))->format(DATE_ATOM),
             'updated_at' => (new DateTimeImmutable($r['updated_at']))->format(DATE_ATOM),
         ];
@@ -344,7 +353,7 @@ function af_chat_create(array $u, string $channel = 'web', ?string $externalChat
         $channel,
         $externalChatId,
         $hermesSid,
-        json_encode($msgs, JSON_UNESCAPED_UNICODE)
+        json_encode($msgs, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE)
     );
     return q1('SELECT * FROM agentfather_chats WHERE id=? AND tenant_id=? AND user_id=?', $id, $u['tenant_id'], $u['id']);
 }
@@ -408,6 +417,19 @@ function af_chat_out(array $chat): array
     ];
 }
 
+/** Marks an active Agent Father turn as stopped without waiting on the advisory lock. */
+function af_chat_stop(string $chatId, array $u): array
+{
+    $chat = af_chat_row($chatId, $u);
+    q(
+        'UPDATE agentfather_chats SET active_turn_id=NULL, active_turn_expires_at=NULL, updated_at=now() WHERE id=? AND tenant_id=? AND user_id=?',
+        $chat['id'],
+        $u['tenant_id'],
+        $u['id']
+    );
+    return ['stopped' => true];
+}
+
 function af_chat_send_message(string $chatId, array $u, string $rawText, array $rawImages = []): array
 {
     // If the browser connection drops mid-turn, still finish saving Agent Father's reply so the UI recovers it cleanly.
@@ -438,9 +460,11 @@ function af_chat_send_message(string $chatId, array $u, string $rawText, array $
         $storedText .= "\n\n[Attached image" . (count($images) === 1 ? '' : 's') . ": {$imgList}]";
     }
     $msgs[] = ['role' => 'user', 'content' => $storedText];
-    $nextTitle = af_is_placeholder_chat_title((string)$chat['title']) ? af_chat_title_from_text($text) : $chat['title'];
+    $nextTitle = af_is_placeholder_chat_title((string)$chat['title']) ? af_chat_title_from_text($text) : (string)$chat['title'];
     $titleBeforeTurn = $nextTitle;
-    $proposalsBefore = count(q('SELECT id FROM agentfather_proposals WHERE chat_id=? AND tenant_id=?', $chat['id'], $u['tenant_id']));
+    $proposalsBefore = (int)(q1('SELECT count(*) AS n FROM agentfather_proposals WHERE chat_id=? AND tenant_id=?', $chat['id'], $u['tenant_id'])['n'] ?? 0);
+    // Existing multi-turn sessions skip the extra GET /api/sessions/{id} round-trip (404 still auto-creates & retries).
+    $assumeSessionExists = count($msgs) > 1;
     q(
         'UPDATE agentfather_chats SET title=?, messages=?::jsonb, pending_question=NULL, updated_at=now() WHERE id=? AND tenant_id=? AND user_id=?',
         $nextTitle,
@@ -464,6 +488,7 @@ function af_chat_send_message(string $chatId, array $u, string $rawText, array $
     // One turn at a time per account (the tool calls of a turn find it by account), accounts in parallel.
     q('SELECT pg_advisory_lock(' . AF_TURN_LOCK_CLASS . ', hashtext(?))', $u['tenant_id']);
     $turnId = uuid4();
+    $turnStopped = false;
     try {
         q(
             "UPDATE agentfather_chats SET active_turn_id=?, active_turn_expires_at = now() + interval '180 seconds', updated_at=now() WHERE id=? AND tenant_id=? AND user_id=?",
@@ -472,17 +497,22 @@ function af_chat_send_message(string $chatId, array $u, string $rawText, array $
             $u['tenant_id'],
             $u['id']
         );
-        $reply = redact(send_hermes_chat_turn($runtime, $chat['hermes_session_id'], $text, $images));
+        $reply = redact(send_hermes_chat_turn($runtime, $chat['hermes_session_id'], $text, $images, $assumeSessionExists));
     } finally {
-        q(
-            'UPDATE agentfather_chats SET active_turn_id=NULL, active_turn_expires_at=NULL WHERE id=? AND active_turn_id=?',
+        // If /stop cleared active_turn_id while this turn was in flight, discard its stale reply cleanly.
+        $cleared = q1(
+            'UPDATE agentfather_chats SET active_turn_id=NULL, active_turn_expires_at=NULL WHERE id=? AND active_turn_id=? RETURNING id',
             $chat['id'],
             $turnId
         );
+        $turnStopped = ($cleared === null);
         q('SELECT pg_advisory_unlock(' . AF_TURN_LOCK_CLASS . ', hashtext(?))', $u['tenant_id']);
     }
 
     $fresh = af_chat_row($chat['id'], $u);
+    if ($turnStopped) {
+        return af_chat_out($fresh);
+    }
     $freshMsgs = is_string($fresh['messages']) ? json_decode($fresh['messages'], true) : $fresh['messages'];
     if (!is_array($freshMsgs)) {
         $freshMsgs = $msgs;
@@ -491,18 +521,22 @@ function af_chat_send_message(string $chatId, array $u, string $rawText, array $
 
     // If the AI didn't call set_chat_title during the turn, promote a newly staged proposal title when available.
     $finalTitle = (string)$fresh['title'];
-    if ($finalTitle === $titleBeforeTurn || af_is_placeholder_chat_title($finalTitle)) {
-        $newProposals = q(
-            'SELECT title FROM agentfather_proposals WHERE chat_id=? AND tenant_id=? ORDER BY created_at DESC LIMIT 1',
-            $chat['id'],
-            $u['tenant_id']
-        );
-        if (count($newProposals) > 0 && $proposalsBefore === 0) {
-            $cand = af_sanitize_chat_title((string)($newProposals[0]['title'] ?? ''));
-            if ($cand !== '') {
-                $finalTitle = $cand;
+    try {
+        if ($finalTitle === $titleBeforeTurn || af_is_placeholder_chat_title($finalTitle)) {
+            $newProposals = q(
+                'SELECT title FROM agentfather_proposals WHERE chat_id=? AND tenant_id=? ORDER BY created_at DESC LIMIT 1',
+                $chat['id'],
+                $u['tenant_id']
+            );
+            if (count($newProposals) > 0 && $proposalsBefore === 0) {
+                $cand = af_sanitize_chat_title((string)($newProposals[0]['title'] ?? ''));
+                if ($cand !== '') {
+                    $finalTitle = $cand;
+                }
             }
         }
+    } catch (Throwable) {
+        // Non-critical title promotion must never break a completed reply.
     }
 
     q(
@@ -670,7 +704,7 @@ function af_update_proposal(string $proposalId, array $u, array $body): array
     $updated = q1(
         'UPDATE agentfather_proposals SET title=?, payload=?::jsonb WHERE id=? AND tenant_id=? AND user_id=? RETURNING *',
         $title,
-        json_encode($payload, JSON_UNESCAPED_UNICODE),
+        json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE),
         $p['id'],
         $u['tenant_id'],
         $u['id']
@@ -1010,7 +1044,7 @@ function mcp_create_proposal(array $ctx, ?string $agentId, string $actionType, s
         $actionType,
         $title,
         $summary,
-        json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)
+        json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE)
     );
     return [
         'status' => 'pending_confirmation',
@@ -1181,7 +1215,7 @@ function mcp_call_tool(string $name, array $args, ?array $ctxOverride = null): a
             $payload = validate_pending_questions($args['questions'] ?? null);
             q(
                 'UPDATE agentfather_chats SET pending_question=?::jsonb, updated_at=now() WHERE id=? AND tenant_id=? AND user_id=?',
-                json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
+                json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE),
                 $ctx['chat_id'],
                 $ctx['tenant_id'],
                 $ctx['user_id']
@@ -1436,7 +1470,7 @@ function handle_mcp_payload(array $rpc, ?array $ctxOverride = null): array
             try {
                 $res = mcp_call_tool($toolName, $toolArgs, $ctxOverride);
                 return $ok([
-                    'content' => [['type' => 'text', 'text' => json_encode($res, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)]],
+                    'content' => [['type' => 'text', 'text' => json_encode($res, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE)]],
                     'isError' => false,
                 ]);
             } catch (HttpError $e) {

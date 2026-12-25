@@ -2498,10 +2498,14 @@ function syncComposerState(): void {
 
 function stopActiveAfTurn(): void {
   if (!afBusy) return;
+  const activeChatId = afChat?.id ?? null;
   afTurnCancelled = true;
   if (afTurnAbort) {
     afTurnAbort.abort();
     afTurnAbort = null;
+  }
+  if (activeChatId) {
+    void api(`/agent-father/chats/${activeChatId}/stop`, {method: 'POST'}).catch(() => undefined);
   }
   stopAfReveal();
   afBusy = false;

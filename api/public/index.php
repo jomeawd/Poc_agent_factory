@@ -769,6 +769,10 @@ if ($route('POST', '/api/agent-father/extract')) {
     ]);
 }
 
+if ($route('POST', '/api/agent-father/chats/([0-9a-f-]+)/stop')) {
+    json_out(af_chat_stop($m[1], $u));
+}
+
 if ($route('POST', '/api/agent-father/chats/([0-9a-f-]+)/messages')) {
     $b = body(12 * 1024 * 1024);
     $msg = is_string($b['message'] ?? null) ? $b['message'] : '';
