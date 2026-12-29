@@ -3257,3 +3257,5 @@ dialog h3 { margin: 0 0 8px; }
 @media (prefers-reduced-motion: reduce) {
   .ft-spin, .ft-pill.running::before, .ft-step.running .ft-step-bar i { animation: none; }
 }
+.kn-import-vis { margin-top: 10px; }
+.kn-import-vis .kn-facts { margin: 4px 0 0; padding: 0; list-style: none; }

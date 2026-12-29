@@ -205,6 +205,15 @@ CREATE UNIQUE INDEX IF NOT EXISTS knowledge_memories_circle_key
 CREATE TABLE IF NOT EXISTS knowledge_memory_cursor (
   agent_id uuid PRIMARY KEY, last_id bigint NOT NULL DEFAULT 0, reviewed_at timestamptz, error text);
 ALTER TABLE knowledge_memory_cursor ADD COLUMN IF NOT EXISTS locked_until timestamptz;
+-- One-time reading of what an agent said before the learner followed it (up to backfill_until, done when backfill_last reaches it).
+ALTER TABLE knowledge_memory_cursor ADD COLUMN IF NOT EXISTS backfill_last bigint NOT NULL DEFAULT 0;
+ALTER TABLE knowledge_memory_cursor ADD COLUMN IF NOT EXISTS backfill_until bigint;
+-- Each agent's own notebook: everything it learned in its conversations, read once, private until shared in a circle.
+CREATE TABLE IF NOT EXISTS knowledge_agent_notes (
+  id uuid PRIMARY KEY, tenant_id uuid NOT NULL, agent_id uuid NOT NULL, fact text NOT NULL, fact_key text NOT NULL,
+  personal boolean NOT NULL DEFAULT false, said_at timestamptz NOT NULL, created_at timestamptz NOT NULL DEFAULT now());
+CREATE UNIQUE INDEX IF NOT EXISTS knowledge_agent_notes_key ON knowledge_agent_notes (agent_id, fact_key);
+CREATE INDEX IF NOT EXISTS knowledge_agent_notes_agent ON knowledge_agent_notes (agent_id, said_at DESC);
 -- Durable async outbox for live shared-memory fan-out across 2, 3, or N agents (at-least-once with backoff).
 CREATE TABLE IF NOT EXISTS knowledge_sync_queue (
   agent_id uuid PRIMARY KEY,

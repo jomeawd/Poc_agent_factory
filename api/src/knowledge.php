@@ -822,6 +822,19 @@ function knowledge_circle_create(array $u, array $b): array
         }
         $importIds = array_keys($importIds);
     }
+    // Who must NOT know each picked fact: {shared memory id: [member ids]}. Saved with the fact, so it never reaches them.
+    $importHidden = [];
+    if (array_key_exists('import_hidden', $b) && $b['import_hidden'] !== null) {
+        if (!is_array($b['import_hidden']) || count($b['import_hidden']) > 500) {
+            api_fail(422, 'import_hidden: for each selected shared fact, the agents it is hidden from');
+        }
+        foreach ($b['import_hidden'] as $mid => $hid) {
+            if (!is_string($mid) || !is_uuid($mid)) {
+                api_fail(422, 'One of the selected shared facts is invalid.');
+            }
+            $importHidden[$mid] = knowledge_hidden_input($hid, $ids);
+        }
+    }
     // Facts an agent recalled from its conversations (never stored before): added to the new circle.
     $newFacts = [];
     if (array_key_exists('new_facts', $b) && $b['new_facts'] !== null) {
@@ -837,7 +850,8 @@ function knowledge_circle_create(array $u, array $b): array
             if ($src !== null && !q1('SELECT 1 FROM agents WHERE id=? AND tenant_id=?', $src, $u['tenant_id'])) {
                 api_fail(422, 'One of the selected facts comes from an unknown agent.');
             }
-            $newFacts[] = ['fact' => $text, 'agent_id' => $src, 'personal' => is_array($nf) && ($nf['personal'] ?? false) === true];
+            $newFacts[] = ['fact' => $text, 'agent_id' => $src, 'personal' => is_array($nf) && ($nf['personal'] ?? false) === true,
+                'hidden_from' => knowledge_hidden_input(is_array($nf) ? ($nf['hidden_from'] ?? null) : null, $ids)];
         }
     }
     // Files chosen from what the agents know: copied into the new circle's files.
@@ -867,7 +881,7 @@ function knowledge_circle_create(array $u, array $b): array
     }
     $id = uuid4();
     $docsCopied = 0;
-    $imported = tx(function () use ($u, $id, $f, $ids, $importIds, $importDocIds, $newFacts, &$docsCopied): int {
+    $imported = tx(function () use ($u, $id, $f, $ids, $importIds, $importHidden, $importDocIds, $newFacts, &$docsCopied): int {
         q('INSERT INTO knowledge_circles(id, tenant_id, name, color, pool, memory, memory_personal, live, created_by) VALUES (?,?,?,?,?,?,?,?,?)',
             $id, $u['tenant_id'], $f['name'], $f['color'], $f['pool'], $f['memory'], $f['memory_personal'], $f['live'], $u['id'] ?? null);
         knowledge_set_circle_agents($u, $id, $ids);
@@ -886,10 +900,10 @@ function knowledge_circle_create(array $u, array $b): array
                 continue;
             }
             $done = q(
-                'INSERT INTO knowledge_memories(id, tenant_id, circle_id, agent_id, fact, fact_key, personal, created_by)
-                 VALUES (?,?,?,?,?,?,?,?)
+                'INSERT INTO knowledge_memories(id, tenant_id, circle_id, agent_id, fact, fact_key, personal, created_by, hidden_from)
+                 VALUES (?,?,?,?,?,?,?,?,?::jsonb)
                  ON CONFLICT (circle_id, fact_key) WHERE fact_key <> \'\' DO NOTHING RETURNING id',
-                uuid4(), $u['tenant_id'], $id, $nf['agent_id'], $nf['fact'], $fk, $nf['personal'], $u['id'] ?? null
+                uuid4(), $u['tenant_id'], $id, $nf['agent_id'], $nf['fact'], $fk, $nf['personal'], $u['id'] ?? null, $nf['hidden_from']
             );
             $importedCount += count($done);
         }
@@ -909,10 +923,11 @@ function knowledge_circle_create(array $u, array $b): array
                     $seenKeys[$fk] = true;
                 }
                 q(
-                    'INSERT INTO knowledge_memories(id, tenant_id, circle_id, agent_id, fact, fact_key, personal, created_by)
-                     VALUES (?,?,?,?,?,?,?,?)
+                    'INSERT INTO knowledge_memories(id, tenant_id, circle_id, agent_id, fact, fact_key, personal, created_by, hidden_from)
+                     VALUES (?,?,?,?,?,?,?,?,?::jsonb)
                      ON CONFLICT (circle_id, fact_key) WHERE fact_key <> \'\' DO NOTHING',
-                    uuid4(), $u['tenant_id'], $id, $sf['agent_id'] ?: null, (string)$sf['fact'], $fk, knowledge_bool($sf['personal'] ?? false), $u['id'] ?? null
+                    uuid4(), $u['tenant_id'], $id, $sf['agent_id'] ?: null, (string)$sf['fact'], $fk, knowledge_bool($sf['personal'] ?? false), $u['id'] ?? null,
+                    $importHidden[$sf['id']] ?? '[]'
                 );
                 $importedCount++;
             }
@@ -1045,61 +1060,56 @@ function knowledge_agent_known(array $u, string $agentId): array
     return ['agent' => ['id' => $a['id'], 'name' => $a['name']], 'facts' => $facts, 'docs' => array_values($docs)];
 }
 
-/** The platform asking an agent for everything it learned in its conversations (to choose what to share). */
-function knowledge_recall_prompt(string $transcript): string
-{
-    return KNOWLEDGE_MEMORY_MARK . " Internal request from the Agent Factory platform (this is not a customer: do not greet, do not ask questions).\n"
-        . "Read your recent conversations below and list EVERYTHING you learned in them that is worth knowing: what your company or team told you "
-        . "(decisions, prices, opening hours, procedures, offers, recurring questions with their answer) and what people told you about themselves "
-        . "(their preferences, likes and dislikes, hobbies, habits, role), saying who it is about when you know it (for example \"John likes football\") "
-        . "and \"The user\" when you do not (for example \"The user likes football\"). Do not leave anything out, even small personal details: "
-        . "the person reading your list decides what to share. Keep the latest version "
-        . "when someone changed their mind. Only what people said (\"Person:\" lines): your own replies (\"You:\") are context, never a source. "
-        . "Never include passwords, keys, secrets or payment details. Write each fact as one short, self-contained "
-        . "sentence, in the language of the conversation; at most 30 facts. Mark the facts about a person with \"personal\": true.\n"
-        . "Reply with ONLY a JSON array, for example [\"The agency is closed on 24 December.\", {\"fact\": \"John likes football.\", \"personal\": true}], "
-        . "or [] when there is nothing.\n\nRecent conversations:\n" . $transcript;
-}
-
 /**
- * What an agent learned in its own conversations, even what was never shared in a circle: the agent
- * reads its recent conversations and lists the facts (nothing is stored until it is shared).
+ * What an agent learned in its own conversations, even what was never shared in a circle: its notebook,
+ * filled by the learner as conversations end (each one read once) plus a one-time reading of older ones.
+ * Facts already listed as shared facts are left out. Instant: the agent is not asked anything here.
  */
 function knowledge_agent_recall(array $u, string $agentId): array
 {
     require_manager($u, 'share what agents know');
-    $a = is_uuid($agentId) ? q1("SELECT id, name, state FROM agents WHERE id=? AND tenant_id=?", $agentId, $u['tenant_id']) : null;
+    $a = is_uuid($agentId) ? q1("SELECT id, name, state FROM agents WHERE id=? AND tenant_id=? AND state <> 'deleted'", $agentId, $u['tenant_id']) : null;
     if (!$a) {
         api_fail(404, 'Agent not found');
     }
-    if (!in_array($a['state'], ['active', 'unhealthy'], true)) {
-        api_fail(409, "{$a['name']} is not running: switch it on to read its conversations.");
+    $shared = array_fill_keys(array_column(q(
+        "SELECT m.fact_key FROM knowledge_memories m JOIN knowledge_circles c ON c.id = m.circle_id
+         WHERE m.tenant_id = ? AND m.fact_key <> '' AND (m.agent_id = ? OR (c.memory AND EXISTS (
+           SELECT 1 FROM knowledge_circle_agents ca WHERE ca.circle_id = m.circle_id AND ca.agent_id = ?)))",
+        $u['tenant_id'], $a['id'], $a['id']
+    ), 'fact_key'), true);
+    $facts = [];
+    foreach (q('SELECT fact, fact_key, personal, said_at FROM knowledge_agent_notes WHERE agent_id=? AND tenant_id=?
+                ORDER BY said_at DESC, created_at DESC LIMIT 1000', $a['id'], $u['tenant_id']) as $n) {
+        if (!isset($shared[$n['fact_key']])) {
+            $facts[] = ['fact' => $n['fact'], 'personal' => knowledge_bool($n['personal']), 'at' => substr((string)$n['said_at'], 0, 16)];
+        }
     }
-    $rows = array_reverse(q(
-        "SELECT id, source_key, ts, kind, text, meta FROM agent_activity
-         WHERE agent_id=? AND kind IN ('task.started', 'agent.completed') ORDER BY id DESC LIMIT 600",
-        $a['id']
-    ));
-    $transcript = knowledge_review_transcript($rows, [], 6000);
-    if ($transcript === '') {
-        return ['agent' => ['id' => $a['id'], 'name' => $a['name']], 'facts' => []];
+    return ['agent' => ['id' => $a['id'], 'name' => $a['name']], 'facts' => $facts] + knowledge_notes_progress($a['id']);
+}
+
+/** How far the learner is in an agent's conversations: the one-time reading of older ones, and what is still waiting. */
+function knowledge_notes_progress(string $agentId): array
+{
+    $c = q1('SELECT last_id, backfill_last, backfill_until FROM knowledge_memory_cursor WHERE agent_id=?', $agentId);
+    $conv = "agent_id=? AND kind IN ('task.started', 'agent.completed')";
+    $total = (int)(q1("SELECT count(*) AS n FROM agent_activity WHERE $conv", $agentId)['n'] ?? 0);
+    if (!$c || $c['backfill_until'] === null) {
+        return ['reading' => ['done' => $total === 0, 'percent' => 0], 'waiting' => $total];
     }
-    try {
-        $reply = (string)(broker('POST', "/agents/{$a['id']}/message", [
-            'text' => knowledge_recall_prompt($transcript),
-            'session' => 'memory-recall-' . bin2hex(random_bytes(6)),
-        ], [], 120)['reply'] ?? '');
-    } catch (StepError $e) {
-        api_fail(502, "{$a['name']} could not read its conversations: " . $e->getMessage());
-    }
-    return ['agent' => ['id' => $a['id'], 'name' => $a['name']], 'facts' => knowledge_parse_facts($reply, true, 30)];
+    $until = (int)$c['backfill_until'];
+    $old = (int)(q1("SELECT count(*) AS n FROM agent_activity WHERE $conv AND id <= ?", $agentId, $until)['n'] ?? 0);
+    $read = (int)(q1("SELECT count(*) AS n FROM agent_activity WHERE $conv AND id <= ?", $agentId, min($until, (int)$c['backfill_last']))['n'] ?? 0);
+    $waiting = (int)(q1("SELECT count(*) AS n FROM agent_activity WHERE $conv AND id > ?", $agentId, (int)$c['last_id'])['n'] ?? 0);
+    $done = (int)$c['backfill_last'] >= $until;
+    return ['reading' => ['done' => $done, 'percent' => $done || $old === 0 ? 100 : (int)floor(100 * $read / $old)], 'waiting' => $waiting];
 }
 
 /**
  * "Everything, live" shares what the members already know, not only what they learn from now on:
  *  - the facts they know from their other circles are copied in (personal ones only into a personal circle);
- *  - their recent conversations are reviewed once more (the learner rewinds them), so what they learned but
- *    never shared is found too. Returns how many facts were copied.
+ *  - so is what they learned in their own conversations but never shared (their notebooks).
+ *    Returns how many facts were copied.
  */
 function knowledge_circle_bootstrap(string $tenantId, string $circleId, array $agentIds, bool $personal): int
 {
@@ -1108,6 +1118,7 @@ function knowledge_circle_bootstrap(string $tenantId, string $circleId, array $a
         return 0;
     }
     $copied = 0;
+    $members = knowledge_circle_member_ids([$circleId]);
     $ph = implode(',', array_fill(0, count($agentIds), '?'));
     foreach (q(
         "SELECT m.agent_id, m.fact, m.fact_key, m.personal, m.hidden_from, ca.agent_id AS member
@@ -1120,26 +1131,31 @@ function knowledge_circle_bootstrap(string $tenantId, string $circleId, array $a
             continue;
         }
         $fk = ($m['fact_key'] ?? '') !== '' ? (string)$m['fact_key'] : knowledge_fact_key((string)$m['fact']);
-        if ($fk === '') {
+        // Who it was kept from stays kept from them in this circle too.
+        $hidden = array_values(array_intersect(knowledge_hidden_ids($m['hidden_from'] ?? null), $members));
+        if ($fk === '' || array_diff($members, $hidden) === []) {
             continue;
         }
         $copied += count(q(
-            'INSERT INTO knowledge_memories(id, tenant_id, circle_id, agent_id, fact, fact_key, personal)
-             VALUES (?,?,?,?,?,?,?) ON CONFLICT (circle_id, fact_key) WHERE fact_key <> \'\' DO NOTHING RETURNING id',
-            uuid4(), $tenantId, $circleId, $m['agent_id'] ?: null, (string)$m['fact'], $fk, knowledge_bool($m['personal'] ?? false)
+            'INSERT INTO knowledge_memories(id, tenant_id, circle_id, agent_id, fact, fact_key, personal, hidden_from)
+             VALUES (?,?,?,?,?,?,?,?::jsonb) ON CONFLICT (circle_id, fact_key) WHERE fact_key <> \'\' DO NOTHING RETURNING id',
+            uuid4(), $tenantId, $circleId, $m['agent_id'] ?: null, (string)$m['fact'], $fk, knowledge_bool($m['personal'] ?? false), json_encode($hidden)
         ));
     }
-    foreach ($agentIds as $aid) {
-        knowledge_memory_start([$aid]);
-        // Review again its last ~200 conversation lines (the learner reads the newest part of them).
-        q(
-            "UPDATE knowledge_memory_cursor SET reviewed_at = NULL, locked_until = NULL, last_id = LEAST(last_id, COALESCE((
-               SELECT MIN(id) - 1 FROM (SELECT id FROM agent_activity WHERE agent_id = ? AND kind IN ('task.started', 'agent.completed')
-               ORDER BY id DESC LIMIT 200) t), last_id))
-             WHERE agent_id = ?",
-            $aid, $aid
-        );
+    // What they learned in their own conversations (their notebooks), dated when it was said so the newest still wins.
+    foreach (q("SELECT agent_id, fact, fact_key, personal, said_at FROM knowledge_agent_notes
+                WHERE tenant_id = ? AND agent_id IN ($ph) ORDER BY said_at", ...[$tenantId, ...$agentIds]) as $n) {
+        if (!$personal && knowledge_bool($n['personal'])) {
+            continue;
+        }
+        $copied += count(q(
+            'INSERT INTO knowledge_memories(id, tenant_id, circle_id, agent_id, fact, fact_key, personal, created_at)
+             VALUES (?,?,?,?,?,?,?,?) ON CONFLICT (circle_id, fact_key) WHERE fact_key <> \'\' DO NOTHING RETURNING id',
+            uuid4(), $tenantId, $circleId, $n['agent_id'], (string)$n['fact'], (string)$n['fact_key'], knowledge_bool($n['personal']), $n['said_at']
+        ));
     }
+    // From now on the learner follows them (their notebooks are kept up to date for every conversation).
+    knowledge_memory_start($agentIds);
     return $copied;
 }
 
@@ -1222,10 +1238,30 @@ function knowledge_is_noise(string $kind, string $t): bool
 }
 
 /**
- * Recent conversations as "Person:" / "You:" lines, newest kept when too long. The platform's own review
- * sessions are left out ($skipSessions: sessions of earlier reviews). '' when nobody said anything.
+ * Messages the platform itself wrote to an agent (3D office coffee breaks and meetings, runtime recovery
+ * notices): not what a person said. null for a real message; otherwise what is worth keeping of it
+ * (the user's instruction of a meeting) or '' for nothing.
  */
-function knowledge_review_transcript(array $rows, array $skipSessions = [], int $max = 4700): string
+function knowledge_platform_text(string $t): ?string
+{
+    if (preg_match("/^Réunion d'équipe dans le bureau .*?Consigne de l'utilisateur : « (.+?) »/su", $t, $m)) {
+        return trim($m[1]);
+    }
+    foreach (['Pause café ', "Réunion d'équipe dans le bureau", 'Suite de la réunion.', 'Fin de la réunion.', 'La réunion est terminée.',
+        'Continue the current task from the existing transcript', '[System] Your previous turn was interrupted'] as $prefix) {
+        if (str_starts_with($t, $prefix)) {
+            return '';
+        }
+    }
+    return null;
+}
+
+/**
+ * The conversation lines of activity rows, oldest first: [row index, "Person: ..." | "You: ..."]. Left out: the
+ * platform's review sessions ($skipSessions and any row carrying the review mark), heartbeats, earlier review
+ * answers, and what the platform wrote itself (coffee breaks, meetings) with the agent's reply to it.
+ */
+function knowledge_transcript_lines(array $rows, array $skipSessions = []): array
 {
     $skip = array_fill_keys($skipSessions, true);
     foreach ($rows as $r) {
@@ -1234,18 +1270,35 @@ function knowledge_review_transcript(array $rows, array $skipSessions = [], int 
         }
     }
     $lines = [];
-    foreach ($rows as $r) {
+    $dropReply = false;
+    foreach ($rows as $i => $r) {
         $sid = knowledge_activity_session($r);
         $t = trim(preg_replace('/\s+/u', ' ', (string)($r['text'] ?? '')) ?? '');
         if ($t === '' || ($sid !== null && isset($skip[$sid])) || knowledge_is_review($r) || knowledge_is_noise($r['kind'], $t)) {
             continue;
         }
         if ($r['kind'] === 'task.started') {
-            $lines[] = 'Person: ' . mb_substr($t, 0, 800);
+            $platform = knowledge_platform_text($t);
+            $dropReply = $platform !== null;
+            if ($platform !== null && $platform === '') {
+                continue;
+            }
+            $lines[] = [$i, 'Person: ' . mb_substr($platform ?? $t, 0, 800)];
         } elseif ($r['kind'] === 'agent.completed') {
-            $lines[] = 'You: ' . mb_substr($t, 0, 800);
+            if ($dropReply) {
+                $dropReply = false;
+                continue;
+            }
+            $lines[] = [$i, 'You: ' . mb_substr($t, 0, 800)];
         }
     }
+    return $lines;
+}
+
+/** Recent conversations as "Person:" / "You:" lines, newest kept when too long. '' when nobody said anything. */
+function knowledge_review_transcript(array $rows, array $skipSessions = [], int $max = 4700): string
+{
+    $lines = array_column(knowledge_transcript_lines($rows, $skipSessions), 1);
     if (!array_filter($lines, fn($l) => str_starts_with($l, 'Person: '))) {
         return '';
     }
@@ -1261,35 +1314,64 @@ function knowledge_review_transcript(array $rows, array $skipSessions = [], int 
     return implode("\n", $out);
 }
 
-/** The platform's request to an agent: which new facts did it learn? (fits the 8 000-character message limit: 4 700 of conversation at most) */
-function knowledge_review_prompt(array $circleNames, array $known, string $transcript, bool $personal = false): string
+/**
+ * The next piece of conversation to read, oldest first, so that nothing is ever skipped: as many lines as fit
+ * in $max characters. Returns the text ('' when nobody said anything in it), the id of the last row it covers
+ * (the next piece starts after it) and when that was said.
+ */
+function knowledge_transcript_chunk(array $rows, array $skipSessions = [], int $max = 4700): array
 {
-    $knownText = '';
-    foreach ($known as $f) {
-        if (mb_strlen($knownText) + mb_strlen($f) > 1500) {
+    if ($rows === []) {
+        return ['text' => '', 'last_id' => 0, 'said_at' => null];
+    }
+    $out = [];
+    $len = 0;
+    $lastIndex = count($rows) - 1;
+    $saidIndex = null; // when the last line of this piece was said (not a later heartbeat)
+    foreach (knowledge_transcript_lines($rows, $skipSessions) as [$i, $l]) {
+        if ($out !== [] && $len + mb_strlen($l) + 1 > $max) {
+            $lastIndex = $i - 1; // this line starts the next piece
             break;
         }
-        $knownText .= "- $f\n";
+        $out[] = $l;
+        $len += mb_strlen($l) + 1;
+        $saidIndex = $i;
     }
-    $names = implode(', ', array_map(fn($n) => "\"$n\"", $circleNames));
+    $hasPerson = (bool)array_filter($out, fn($l) => str_starts_with($l, 'Person: '));
+    return ['text' => $hasPerson ? implode("\n", $out) : '', 'last_id' => (int)$rows[$lastIndex]['id'],
+        'said_at' => $rows[$saidIndex ?? $lastIndex]['ts'] ?? null];
+}
+
+/**
+ * The platform's request to an agent: what did it learn in this piece of conversation? Everything worth
+ * remembering (its notebook keeps it all, privately; circles get only what is theirs to share), each fact about
+ * a person marked "personal", and "replaces" when someone changed their mind about a numbered known fact.
+ * Fits the 8 000-character message limit with 1 500 characters of known facts and 4 700 of conversation.
+ */
+function knowledge_review_prompt(array $known, string $transcript): string
+{
+    $knownText = '';
+    foreach (array_values($known) as $i => $f) {
+        $line = '[' . ($i + 1) . "] $f\n";
+        if (mb_strlen($knownText) + mb_strlen($line) > 1500) {
+            break;
+        }
+        $knownText .= $line;
+    }
     return KNOWLEDGE_MEMORY_MARK . " Internal request from the Agent Factory platform (this is not a customer: do not greet, do not ask questions).\n"
-        . "Read your recent conversations below and list the NEW facts worth remembering and sharing with your teammates of the circle(s) $names: "
-        . "what your company or team told you, decisions, corrections, prices, opening hours, procedures, recurring questions with their answer, preferences of the company.\n"
-        . ($personal
-            ? "This is an internal team circle: ALSO list every personal detail people told you about themselves (preferences, likes and dislikes, "
-              . "favourite things, hobbies, habits, their role): it is NOT small talk here. Say who it is about when you know it, \"The user\" when you do not "
-              . "(for example \"France is my best country\" becomes \"The user's favourite country is France.\"), and give the latest version when "
-              . "they changed their mind; mark those facts with \"personal\": true. "
-              . "Never include passwords, keys, secrets or payment details; "
-            : "Rules: never include personal data about customers (names, phone numbers, emails, addresses, booking or payment details), secrets, passwords or keys; ")
-        . "Only facts that the person said (\"Person:\" lines): your own replies (\"You:\") are context, never a source of facts, even when you "
-        . "stated something there. "
-        . "skip small talk and anything already known (list below); write each fact as one short, self-contained sentence, in the language of the conversation; at most 8 facts.\n"
-        . ($personal
-            ? "Reply with ONLY a JSON array, for example [\"The agency is closed on 24 December.\", {\"fact\": \"John's favourite colour is red.\", \"personal\": true}], or [] when there is nothing new.\n\n"
-            : "Reply with ONLY a JSON array of strings, for example [\"The agency is closed on 24 December.\"], or [] when there is nothing new.\n\n")
+        . "Read the conversation below and list the NEW things people told you that are worth remembering: what your company or team told you "
+        . "(decisions, corrections, prices, opening hours, procedures, offers, recurring questions with their answer) and what people told you "
+        . "about themselves (preferences, likes and dislikes, favourite things, hobbies, habits, plans, needs such as an allergy or a budget, their role): "
+        . "small personal details count. Say who it is about when you know it (\"John's favourite colour is red.\"), \"The user\" when you do not. "
+        . "Mark every fact about a person with \"personal\": true.\n"
+        . "Only what people said (\"Person:\" lines): your own replies (\"You:\") are context, never a source. A question is not a fact. "
+        . "Never include passwords, keys, secrets or payment details. Skip greetings and what is already known (list below). When someone changed "
+        . "their mind about a known fact, write the new version with \"replaces\": its number. One short, self-contained sentence per fact, "
+        . "in the language of the conversation; at most 10 facts.\n"
+        . "Reply with ONLY a JSON array, for example [\"The agency is closed on 24 December.\", {\"fact\": \"John's favourite colour is blue.\", "
+        . "\"personal\": true, \"replaces\": 2}], or [] when there is nothing new.\n\n"
         . "Already known:\n" . ($knownText !== '' ? $knownText : "(nothing yet)\n")
-        . "\nRecent conversations:\n" . $transcript;
+        . "\nConversation:\n" . $transcript;
 }
 
 /** The facts in an agent's reply (a JSON array of strings, possibly wrapped in prose or a code block). */
@@ -1345,8 +1427,10 @@ function knowledge_parse_facts(string $reply, bool $withKind = false, int $max =
     $out = [];
     foreach ($arr as $f) {
         $personal = false;
+        $replaces = null;
         if (is_array($f)) {
             $personal = ($f['personal'] ?? false) === true;
+            $replaces = is_int($f['replaces'] ?? null) ? $f['replaces'] : null;
             $f = $f['fact'] ?? null;
         }
         if (!is_string($f)) {
@@ -1356,7 +1440,9 @@ function knowledge_parse_facts(string $reply, bool $withKind = false, int $max =
         if (mb_strlen($f) < 8 || str_starts_with($f, KNOWLEDGE_MEMORY_MARK)) {
             continue;
         }
-        $out[] = $withKind ? ['fact' => mb_substr($f, 0, KNOWLEDGE_MEMORY_FACT_MAX), 'personal' => $personal] : mb_substr($f, 0, KNOWLEDGE_MEMORY_FACT_MAX);
+        $out[] = $withKind
+            ? ['fact' => mb_substr($f, 0, KNOWLEDGE_MEMORY_FACT_MAX), 'personal' => $personal] + ($replaces !== null ? ['replaces' => $replaces] : [])
+            : mb_substr($f, 0, KNOWLEDGE_MEMORY_FACT_MAX);
         if (count($out) >= $max) {
             break;
         }
@@ -1417,6 +1503,33 @@ function knowledge_new_facts(array $facts, array $known): array
         $out[] = $f;
     }
     return $out;
+}
+
+/**
+ * A new circle's "hidden from" list for one picked fact: member ids only, as jsonb text ('[]' when it is for everyone).
+ * Hiding it from every member is refused: such a fact would be shared with nobody.
+ */
+function knowledge_hidden_input(mixed $raw, array $memberIds): string
+{
+    if ($raw === null || $raw === []) {
+        return '[]';
+    }
+    if (!is_array($raw) || count($raw) > 100) {
+        api_fail(422, 'hidden_from: a list of agent ids');
+    }
+    $members = array_fill_keys($memberIds, true);
+    $out = [];
+    foreach ($raw as $aid) {
+        $aid = is_string($aid) ? trim($aid) : '';
+        if (!is_uuid($aid) || !isset($members[$aid])) {
+            api_fail(422, 'A fact can only be hidden from agents of this circle.');
+        }
+        $out[$aid] = true;
+    }
+    if ($members !== [] && count($out) >= count($members)) {
+        api_fail(422, 'One of the selected facts is hidden from every agent of the circle: let at least one know it.');
+    }
+    return json_encode(array_keys($out));
 }
 
 /** Parses hidden_from (jsonb string, PHP array, or null) into unique agent UUID strings. */
@@ -1788,9 +1901,91 @@ function knowledge_memory_add(string $tenantId, array $circleIds, ?string $agent
 }
 
 /**
+ * What an agent already knows, most related to the conversation first (so a change of mind finds the fact it
+ * changes): its notebook and its live circles' facts. Returns the fact texts (numbered in the prompt) and, by
+ * number, the notebook note each one is (circle facts cannot be replaced from here).
+ */
+function knowledge_review_known(string $agentId, array $circleIds, string $transcript, int $budget = 1500): array
+{
+    $pool = [];
+    foreach (q('SELECT id, fact FROM knowledge_agent_notes WHERE agent_id=? ORDER BY said_at DESC, created_at DESC LIMIT 500', $agentId) as $n) {
+        $pool[] = ['fact' => $n['fact'], 'note' => $n['id']];
+    }
+    if ($circleIds !== []) {
+        foreach (q('SELECT fact FROM knowledge_memories WHERE circle_id IN (' . implode(',', array_fill(0, count($circleIds), '?')) . ')
+                    ORDER BY created_at DESC LIMIT 200', ...$circleIds) as $m) {
+            $pool[] = ['fact' => $m['fact'], 'note' => null];
+        }
+    }
+    $words = array_fill_keys(knowledge_tokens($transcript), true);
+    $seen = [];
+    $ranked = [];
+    foreach ($pool as $i => $p) {
+        $k = knowledge_fact_key($p['fact']);
+        if ($k === '' || isset($seen[$k])) {
+            continue;
+        }
+        $seen[$k] = true;
+        $score = count(array_filter(knowledge_tokens($p['fact']), fn($w) => isset($words[$w])));
+        $ranked[] = $p + ['score' => $score, 'order' => $i];
+    }
+    usort($ranked, fn($x, $y) => [$y['score'], $x['order']] <=> [$x['score'], $y['order']]);
+    $facts = [];
+    $notes = [];
+    $len = 0;
+    foreach ($ranked as $p) {
+        $line = mb_strlen($p['fact']) + 8;
+        if ($len + $line > $budget) {
+            continue;
+        }
+        $len += $line;
+        $facts[] = $p['fact'];
+        if ($p['note'] !== null) {
+            $notes[count($facts)] = $p['note'];
+        }
+    }
+    return ['facts' => $facts, 'notes' => $notes];
+}
+
+/**
+ * Writes what an agent learned into its notebook. A fact that "replaces" a known note takes its place, unless
+ * that note was said later (reading older conversations must never bring back what someone changed since).
+ * Returns the facts kept, to share them with the agent's live circles.
+ */
+function knowledge_notes_add(string $tenantId, string $agentId, array $facts, array $replaceable, ?string $saidAt): array
+{
+    $saidAt = $saidAt ?: gmdate('Y-m-d H:i:sP');
+    return tx(function () use ($tenantId, $agentId, $facts, $replaceable, $saidAt): array {
+        $kept = [];
+        foreach ($facts as $f) {
+            $old = isset($f['replaces'], $replaceable[$f['replaces']])
+                ? q1('SELECT id, said_at FROM knowledge_agent_notes WHERE id=? AND agent_id=?', $replaceable[$f['replaces']], $agentId) : null;
+            if ($old && strtotime((string)$old['said_at']) > strtotime($saidAt)) {
+                continue; // outdated: the person said something else after this
+            }
+            if ($old) {
+                q('DELETE FROM knowledge_agent_notes WHERE id=?', $old['id']);
+            }
+            $key = knowledge_fact_key($f['fact']);
+            if ($key === '') {
+                continue;
+            }
+            q('INSERT INTO knowledge_agent_notes(id, tenant_id, agent_id, fact, fact_key, personal, said_at) VALUES (?,?,?,?,?,?,?)
+               ON CONFLICT (agent_id, fact_key) DO UPDATE SET said_at = GREATEST(knowledge_agent_notes.said_at, EXCLUDED.said_at)',
+                uuid4(), $tenantId, $agentId, $f['fact'], $key, $f['personal'], $saidAt);
+            $kept[] = $f;
+        }
+        return $kept;
+    });
+}
+
+/**
  * One pass of the learner:
  *  1. First drains any pending async shared-memory fan-outs (fast parallel curl_multi).
- *  2. Then claims eligible agents with FOR UPDATE SKIP LOCKED leases so multiple learner replicas never duplicate work.
+ *  2. Then every running agent with something new to read, one piece of conversation each (leases with
+ *     FOR UPDATE SKIP LOCKED semantics so several learners never read the same piece twice):
+ *     - new conversations once they pause: into the agent's notebook, and shared with its live circles;
+ *     - otherwise its older conversations, once, oldest first: into the notebook only.
  */
 function knowledge_memory_tick(): int
 {
@@ -1799,25 +1994,29 @@ function knowledge_memory_tick(): int
     $interval = max(5, KNOWLEDGE_MEMORY_INTERVAL);
     $quiet = max(2, KNOWLEDGE_MEMORY_QUIET);
     $agents = q(
-        "SELECT DISTINCT a.id, a.tenant_id, a.name FROM agents a
-         JOIN knowledge_circle_agents ca ON ca.agent_id = a.id
-         JOIN knowledge_circles c ON c.id = ca.circle_id AND c.memory AND c.live
+        "SELECT a.id, a.tenant_id, a.name FROM agents a
          LEFT JOIN knowledge_memory_cursor k ON k.agent_id = a.id
          WHERE a.state = 'active'
            AND (k.reviewed_at IS NULL OR k.reviewed_at < now() - (? * interval '1 second'))
            AND (k.locked_until IS NULL OR k.locked_until < now())
+           AND (k.agent_id IS NULL OR k.backfill_until IS NULL OR k.backfill_last < k.backfill_until
+                OR EXISTS (SELECT 1 FROM agent_activity x WHERE x.agent_id = a.id AND x.id > k.last_id
+                           AND x.kind IN ('task.started', 'agent.completed')))
+         ORDER BY k.reviewed_at NULLS FIRST
          LIMIT 10",
         $interval
     );
     $learned = 0;
     foreach ($agents as $a) {
         knowledge_memory_start([$a['id']]);
+        // Everything before the point the learner started following this agent is read once, in the background.
+        q('UPDATE knowledge_memory_cursor SET backfill_until = last_id WHERE agent_id=? AND backfill_until IS NULL', $a['id']);
         // Acquire a short DB lease on this agent's cursor so concurrent learners skip it.
         $leased = q1(
             "UPDATE knowledge_memory_cursor
              SET locked_until = now() + (? * interval '1 second')
              WHERE agent_id = ? AND (locked_until IS NULL OR locked_until < now())
-             RETURNING last_id",
+             RETURNING last_id, backfill_last, backfill_until",
             KNOWLEDGE_REVIEW_LEASE_SECONDS,
             $a['id']
         );
@@ -1825,24 +2024,11 @@ function knowledge_memory_tick(): int
             continue;
         }
         $cur = (int)($leased['last_id'] ?? 0);
+        $release = fn() => q('UPDATE knowledge_memory_cursor SET locked_until=NULL WHERE agent_id=?', $a['id']);
         $rows = q(
             "SELECT id, source_key, ts, kind, text, meta FROM agent_activity
              WHERE agent_id=? AND id > ? AND kind IN ('task.started', 'agent.completed') ORDER BY id LIMIT 300",
             $a['id'], $cur
-        );
-        if ($rows === []) {
-            q('UPDATE knowledge_memory_cursor SET locked_until=NULL WHERE agent_id=?', $a['id']);
-            continue;
-        }
-        $last = end($rows);
-        if (count($rows) < 300 && time() - (int)strtotime((string)$last['ts']) < $quiet) {
-            q('UPDATE knowledge_memory_cursor SET locked_until=NULL WHERE agent_id=?', $a['id']);
-            continue; // still talking: review once the conversation pauses briefly
-        }
-        $done = fn(?string $err = null) => q(
-            'INSERT INTO knowledge_memory_cursor(agent_id, last_id, reviewed_at, error, locked_until) VALUES (?, ?, now(), ?, NULL)
-             ON CONFLICT (agent_id) DO UPDATE SET last_id=EXCLUDED.last_id, reviewed_at=now(), error=EXCLUDED.error, locked_until=NULL',
-            $a['id'], $err === null ? (int)$last['id'] : $cur, $err
         );
         $reviewSessions = [];
         foreach (q("SELECT source_key, meta, text FROM agent_activity WHERE agent_id=? AND kind='task.started'
@@ -1851,36 +2037,65 @@ function knowledge_memory_tick(): int
                 $reviewSessions[] = $sid;
             }
         }
-        $transcript = knowledge_review_transcript($rows, $reviewSessions);
-        // New facts go only to the circles that keep learning ("selected only" circles stay as chosen).
-        $circles = array_values(array_filter(knowledge_memory_circles_of($a['id']), fn($c) => knowledge_bool($c['live'] ?? true)));
-        if ($transcript === '' || $circles === []) {
+        // A conversation is over after a few quiet seconds; the platform's own reviews do not count as talking.
+        $talk = knowledge_transcript_lines($rows, $reviewSessions);
+        $lastSaid = $talk === [] ? null : $rows[end($talk)[0]]['ts'];
+        $live = $rows !== [] && (count($rows) >= 300 || $lastSaid === null || time() - (int)strtotime((string)$lastSaid) >= $quiet);
+        if (!$live) {
+            $from = (int)$leased['backfill_last'];
+            $until = (int)$leased['backfill_until'];
+            $rows = $from < $until ? q(
+                "SELECT id, source_key, ts, kind, text, meta FROM agent_activity
+                 WHERE agent_id=? AND id > ? AND id <= ? AND kind IN ('task.started', 'agent.completed') ORDER BY id LIMIT 300",
+                $a['id'], $from, $until
+            ) : [];
+            if ($rows === []) {
+                if ($from < $until) {
+                    q('UPDATE knowledge_memory_cursor SET backfill_last=backfill_until, locked_until=NULL WHERE agent_id=?', $a['id']);
+                } else {
+                    $release(); // nothing old left; new messages are read once the conversation pauses briefly
+                }
+                continue;
+            }
+        }
+        $chunk = knowledge_transcript_chunk($rows, $reviewSessions);
+        $done = fn(?string $err = null) => $live
+            ? q('UPDATE knowledge_memory_cursor SET last_id=?, reviewed_at=now(), error=?, locked_until=NULL WHERE agent_id=?',
+                $err === null ? $chunk['last_id'] : $cur, $err, $a['id'])
+            : q('UPDATE knowledge_memory_cursor SET backfill_last=?, reviewed_at=now(), error=?, locked_until=NULL WHERE agent_id=?',
+                $err === null ? $chunk['last_id'] : (int)$leased['backfill_last'], $err, $a['id']);
+        if ($chunk['text'] === '') {
             $done();
             continue;
         }
-        $known = array_column(q(
-            'SELECT fact FROM knowledge_memories WHERE circle_id IN (' . implode(',', array_fill(0, count($circles), '?')) . ') ORDER BY created_at DESC LIMIT 60',
-            ...array_column($circles, 'id')
-        ), 'fact');
-        $personalIds = array_column(array_filter($circles, fn($c) => knowledge_bool($c['memory_personal'] ?? false)), 'id');
+        // New facts go only to the circles that keep learning ("selected only" circles stay as chosen), and only from new conversations.
+        $circles = $live ? array_values(array_filter(knowledge_memory_circles_of($a['id']), fn($c) => knowledge_bool($c['live'] ?? true))) : [];
+        $known = knowledge_review_known($a['id'], array_column($circles, 'id'), $chunk['text']);
         try {
             $reply = (string)(broker('POST', "/agents/{$a['id']}/message", [
-                'text' => knowledge_review_prompt(array_column($circles, 'name'), $known, $transcript, $personalIds !== []),
+                'text' => knowledge_review_prompt($known['facts'], $chunk['text']),
                 'session' => 'memory-' . bin2hex(random_bytes(6)),
             ], [], 120)['reply'] ?? '');
         } catch (StepError $e) {
             $done(mb_substr($e->getMessage(), 0, 300));
             continue;
         }
-        $facts = knowledge_parse_facts($reply, true);
-        // Business facts go to every memory circle; what people said about themselves only to the internal-team ones.
-        $new = knowledge_memory_add($a['tenant_id'], array_column($circles, 'id'), $a['id'],
-            array_column(array_filter($facts, fn($f) => !$f['personal']), 'fact'), null, false);
-        if ($personalIds !== []) {
-            $new = [...$new, ...knowledge_memory_add($a['tenant_id'], $personalIds, $a['id'],
-                array_column(array_filter($facts, fn($f) => $f['personal']), 'fact'), null, true)];
+        $facts = knowledge_notes_add($a['tenant_id'], $a['id'], knowledge_parse_facts($reply, true, 10), $known['notes'], $chunk['said_at']);
+        $new = [];
+        if ($circles !== []) {
+            // Business facts go to every live memory circle; what people said about themselves only to the internal-team ones.
+            $personalIds = array_column(array_filter($circles, fn($c) => knowledge_bool($c['memory_personal'] ?? false)), 'id');
+            $new = knowledge_memory_add($a['tenant_id'], array_column($circles, 'id'), $a['id'],
+                array_column(array_filter($facts, fn($f) => !$f['personal']), 'fact'), null, false);
+            if ($personalIds !== []) {
+                $new = [...$new, ...knowledge_memory_add($a['tenant_id'], $personalIds, $a['id'],
+                    array_column(array_filter($facts, fn($f) => $f['personal']), 'fact'), null, true)];
+            }
         }
         $done();
+        if ($facts !== []) {
+            fwrite(STDERR, 'learner: ' . count($facts) . ' fact(s) noted for agent ' . $a['id'] . ($live ? '' : ' (older conversations)') . "\n");
+        }
         if ($new !== []) {
             // Immediately fan out the newly learned facts to all circle members in parallel!
             knowledge_sync_drain();

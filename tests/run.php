@@ -2478,9 +2478,37 @@ test('shared memory: conversations reviewed (never the review itself), facts par
     assert_eq("Person: Retiens: on ferme le 24 décembre.\nYou: C'est noté !", knowledge_review_transcript($rows, ['memory-abc']),
         'the platform review sessions are never learned from');
     assert_eq('', knowledge_review_transcript([['source_key' => 't:x:1', 'kind' => 'agent.completed', 'text' => 'Hello', 'meta' => '{}']]), 'nobody spoke: nothing to review');
-    $p = knowledge_review_prompt(['Front desk'], ['Known one.'], 'Person: hi');
-    assert_true(str_starts_with($p, KNOWLEDGE_MEMORY_MARK) && str_contains($p, '"Front desk"') && str_contains($p, '- Known one.') && mb_strlen($p) < 8000);
-    assert_true(str_contains($p, 'never include personal data'), 'customers personal data stays out');
+    $p = knowledge_review_prompt(['Known one.', 'Known two.'], 'Person: hi');
+    assert_true(str_starts_with($p, KNOWLEDGE_MEMORY_MARK) && str_contains($p, "[1] Known one.\n[2] Known two.") && str_contains($p, '"replaces"'));
+    assert_true(str_contains($p, 'Never include passwords') && str_contains($p, '"personal": true'), 'secrets never, people\'s facts marked personal');
+    // Worst case still fits the 8 000-character message limit.
+    $worst = knowledge_review_prompt(array_fill(0, 40, str_repeat('é', 120)), str_repeat('x', 4700));
+    assert_true(mb_strlen($worst) < 8000, 'review prompt fits: ' . mb_strlen($worst));
+
+    // What the platform writes itself (3D office coffee breaks, meetings) is not what a person said.
+    $office = [
+        ['id' => 1, 'ts' => '2026-12-24 10:00:00+00', 'source_key' => 't:a:1', 'kind' => 'task.started', 'text' => "Pause café dans les locaux de l'entreprise. Tu es Alex.", 'meta' => '{}'],
+        ['id' => 2, 'ts' => '2026-12-24 10:00:05+00', 'source_key' => 't:a:2', 'kind' => 'agent.completed', 'text' => 'Hé Sam ! Grosse journée.', 'meta' => '{}'],
+        ['id' => 3, 'ts' => '2026-12-24 10:01:00+00', 'source_key' => 't:b:1', 'kind' => 'task.started', 'text' => "Réunion d'équipe dans le bureau Agent Factory. Tu es Alex. Participants : Sam.\nConsigne de l'utilisateur : « trouvez une offre pour Noël »\nParle.", 'meta' => '{}'],
+        ['id' => 4, 'ts' => '2026-12-24 10:01:05+00', 'source_key' => 't:b:2', 'kind' => 'agent.completed', 'text' => 'Je propose Rome.', 'meta' => '{}'],
+        ['id' => 5, 'ts' => '2026-12-24 10:02:00+00', 'source_key' => 't:c:1', 'kind' => 'task.started', 'text' => "j'aime le foot", 'meta' => '{}'],
+        ['id' => 6, 'ts' => '2026-12-24 10:02:05+00', 'source_key' => 't:c:2', 'kind' => 'agent.completed', 'text' => 'Super !', 'meta' => '{}'],
+    ];
+    assert_eq("Person: trouvez une offre pour Noël\nPerson: j'aime le foot\nYou: Super !", knowledge_review_transcript($office),
+        'coffee breaks dropped with their reply, a meeting keeps only the user instruction');
+    // Read in pieces, oldest first, nothing skipped.
+    $long = [];
+    for ($i = 1; $i <= 20; $i++) {
+        $long[] = ['id' => $i, 'ts' => "2026-12-24 10:00:$i+00", 'source_key' => "t:s:$i", 'kind' => $i % 2 ? 'task.started' : 'agent.completed', 'text' => "m$i " . str_repeat('x', 500), 'meta' => '{}'];
+    }
+    $c1 = knowledge_transcript_chunk($long, [], 2000);
+    assert_true(str_starts_with($c1['text'], 'Person: m1 ') && $c1['last_id'] === 3 && mb_strlen($c1['text']) <= 2000, 'first piece: the oldest messages');
+    $c2 = knowledge_transcript_chunk(array_slice($long, 3), [], 2000);
+    assert_true(str_starts_with($c2['text'], 'You: m4 ') && $c2['last_id'] === 6, 'next piece starts right after');
+    $all = knowledge_transcript_chunk(array_slice($long, 18), [], 2000);
+    assert_eq(20, $all['last_id'], 'last piece covers the end');
+    assert_eq([['fact' => "John's favourite colour is blue.", 'personal' => true, 'replaces' => 2]],
+        knowledge_parse_facts('[{"fact": "John\'s favourite colour is blue.", "personal": true, "replaces": 2}]', true), 'a change of mind names the fact it replaces');
 
     assert_eq(['The agency is closed on 24 December.'], knowledge_parse_facts("Sure!\n```json\n[\"The agency is closed on 24 December.\", 3, \"ok\"]\n```"));
     assert_eq([], knowledge_parse_facts('Nothing new today.'));
@@ -2489,8 +2517,6 @@ test('shared memory: conversations reviewed (never the review itself), facts par
     assert_true(knowledge_is_noise('task.started', '[OpenClaw heartbeat poll]') && knowledge_is_noise('agent.completed', '[]')
         && knowledge_is_noise('agent.completed', "```json\n[\"x\"]\n```") && !knowledge_is_noise('agent.completed', 'Le prix est [890 €].'),
         'heartbeats and earlier review answers are not conversations');
-    assert_true(str_contains(knowledge_review_prompt(['Team'], [], 'Person: hi', true), '"personal": true')
-        && !str_contains($p, 'about themselves'), 'personal facts only asked for internal-team circles');
     assert_eq([], knowledge_parse_facts('[]'));
     assert_eq(['Rome costs 890 euros.'], knowledge_new_facts(['Rome costs 890 euros.', 'rome costs 890 euros', 'Paris is open.'], ['Paris is open!']));
 
@@ -2759,7 +2785,7 @@ test('shared memory async engine: Arabic normalization, per-circle dedup, parall
             ]];
         }
         if (str_starts_with($sql, 'INSERT INTO knowledge_memories(')) {
-            $copiedFacts[] = ['circle' => $p[2], 'fact' => $p[4], 'key' => $p[5]];
+            $copiedFacts[] = ['circle' => $p[2], 'fact' => $p[4], 'key' => $p[5], 'hidden' => $p[8] ?? null];
             return ['rows' => []];
         }
         if (str_starts_with($sql, 'INSERT INTO knowledge_sync_queue(')) {
@@ -2781,8 +2807,21 @@ test('shared memory async engine: Arabic normalization, per-circle dedup, parall
         'memory_personal' => false,
         'agents' => [$a1, $a2],
         'import_memory_ids' => [$m1, $m2, $m3],
+        'import_hidden' => [$m3 => [$a1]],
     ]);
     assert_eq(2, $created['imported_facts'], 'duplicate fact_key across source circles is deduplicated on import');
+    assert_eq('[]', $copiedFacts[0]['hidden'], 'a fact with no switched-off member is for everyone');
+    assert_eq(json_encode([$a1]), $copiedFacts[1]['hidden'], 'a picked fact is saved hidden from the chosen member at creation');
+    $refused = function (array $hidden) use ($u, $a1, $a2, $m3): string {
+        try {
+            knowledge_circle_create($u, ['name' => 'Other', 'agents' => [$a1, $a2], 'import_memory_ids' => [$m3], 'import_hidden' => [$m3 => $hidden]]);
+        } catch (Throwable $e) {
+            return $e->getMessage();
+        }
+        return '';
+    };
+    assert_true($refused([$a1, $a2]) !== '', 'a fact hidden from every member is refused');
+    assert_true($refused(['33333333-3333-4333-8333-333333333333']) !== '', 'a fact can only be hidden from members of the circle');
     assert_eq(2, count($copiedFacts));
     assert_eq($created['id'], $copiedFacts[0]['circle']);
     assert_eq([$a1, $a2], $importEnqueued, 'new circle members queued for live sync');

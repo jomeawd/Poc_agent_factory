@@ -519,8 +519,8 @@ if ($route('PATCH', '/api/knowledge/memories/([0-9a-f-]+)')) {
 if ($route('DELETE', '/api/knowledge/memories/([0-9a-f-]+)')) {
     json_out(knowledge_memory_forget($u, $m[1]));
 }
-// What an agent learned in its own conversations (the agent reads them and lists the facts).
-if ($route('POST', '/api/knowledge/agents/([0-9a-f-]+)/recall')) {
+// What an agent learned in its own conversations: its notebook, filled by the learner (each conversation read once).
+if ($route('GET', '/api/knowledge/agents/([0-9a-f-]+)/notes') || $route('POST', '/api/knowledge/agents/([0-9a-f-]+)/recall')) {
     json_out(knowledge_agent_recall($u, $m[1]));
 }
 
