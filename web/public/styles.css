@@ -2737,30 +2737,25 @@ dialog h3 { margin: 0 0 8px; }
 }
 .kn-sync > div { flex: 1; min-width: 0; }
 .kn-sync-ico { font-size: 22px; }
-.kn-map-panel { padding: 16px 18px 14px; overflow: hidden; }
-.kn-map-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 14px; margin-bottom: 12px; }
+.kn-map-panel { padding: 4px 0 0; overflow: visible; }
+.kn-map-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 14px; margin-bottom: 10px; }
 .kn-map-title-wrap { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.kn-map-head h2 { margin: 0; font-size: 15px; }
+.kn-map-head h2 { margin: 0; font-size: 15px; font-weight: 600; }
 .kn-map-head p { margin: 0; }
-.kn-map-stats { font-size: 12px; color: var(--muted); padding: 2px 9px; border-radius: 999px; background: var(--bg-surface-2); border: 1px solid var(--border-subtle, var(--border-default)); }
 .kn-connect-bar {
   display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap;
-  padding: 5px 11px; border-radius: 999px; font-size: 12px; color: var(--text-soft);
-  background: var(--bg-surface-2); border: 1px solid var(--border-subtle, var(--border-default));
-  transition: border-color .18s, background .18s, color .18s;
-}
-.kn-connect-bar.active {
-  border-color: rgba(122, 176, 255, .55); background: var(--blue-bg); color: var(--text);
+  padding: 5px 11px; border-radius: 999px; font-size: 12px; color: var(--text);
+  border: 1px solid rgba(122, 176, 255, .55); background: var(--blue-bg);
   box-shadow: 0 0 0 3px rgba(122, 176, 255, .12);
 }
+.kn-connect-bar[hidden] { display: none; }
 .kn-connect-bar .kn-connect-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); animation: kn-blink 1.2s ease-in-out infinite; }
 .kn-connect-bar .btn.small { padding: 2px 9px; font-size: 11.5px; }
 
-/* Interactive node-circuit canvas */
+/* Interactive borderless node canvas */
 .kn-stage {
-  position: relative; width: 100%; min-height: 300px; border-radius: 14px; overflow: hidden;
-  border: 1px solid var(--border-subtle, var(--border-default));
-  background-color: var(--bg-surface-2);
+  position: relative; width: 100%; min-height: 300px; border-radius: 0; overflow: visible;
+  background: transparent;
   background-image: radial-gradient(rgba(255, 255, 255, 0.085) 1px, transparent 1px);
   background-size: 22px 22px;
   user-select: none;
@@ -2962,6 +2957,7 @@ dialog h3 { margin: 0 0 8px; }
 }
 
 .kn-legend { display: flex; flex-wrap: wrap; gap: 6px 14px; padding-top: 10px; font-size: 12px; color: var(--text-soft); align-items: center; }
+.kn-legend[hidden] { display: none; }
 .kn-leg { display: inline-flex; align-items: center; gap: 6px; border: 0; background: none; color: inherit; font: inherit; padding: 2px 7px; border-radius: 999px; cursor: pointer; transition: background .15s; }
 .kn-leg:hover { background: var(--bg-surface-hover); color: var(--text); }
 .kn-leg.static { cursor: default; padding-left: 0; }
