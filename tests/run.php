@@ -2795,6 +2795,61 @@ test('shared memory async engine: Arabic normalization, per-circle dedup, parall
     assert_eq(true, $flippedPersonal, 'circle memory_personal flips on when importing a personal fact');
     assert_eq([$a1, $a2], $importEnqueued, 'new circle members queued for live sync');
     assert_eq(1, $importNotified);
+
+    // 8. Explicit import_hidden_from and new_facts[].hidden_from overrides chosen in circuit config modal
+    $overrideFacts = [];
+    set_pdo(new MockPdo(function (string $sql, array $p) use ($a1, $a2, $a3, $m1, &$overrideFacts): array {
+        if (str_starts_with($sql, 'SELECT 1 FROM agents WHERE id=?')) {
+            return ['rows' => [['1' => 1]]];
+        }
+        if (str_starts_with($sql, 'SELECT count(*) AS n FROM knowledge_circles')) {
+            return ['rows' => [['n' => 1]]];
+        }
+        if (str_starts_with($sql, 'SELECT 1 FROM knowledge_circles WHERE tenant_id=? AND lower(name)=lower(?)')) {
+            return ['rows' => []];
+        }
+        if (str_starts_with($sql, 'SELECT id, agent_id, fact, fact_key, personal, hidden_from FROM knowledge_memories')) {
+            return ['rows' => [
+                ['id' => $m1, 'agent_id' => $a1, 'fact' => 'VIP discount is 20%', 'fact_key' => 'vipdiscountis20', 'personal' => false, 'hidden_from' => '[]'],
+            ]];
+        }
+        if (str_starts_with($sql, 'INSERT INTO knowledge_memories(')) {
+            $overrideFacts[] = ['fact' => $p[4], 'hidden_from' => $p[7]];
+            return ['rows' => [['id' => uuid4()]]];
+        }
+        return ['rows' => []];
+    }));
+    $overrideRes = knowledge_circle_create($u, [
+        'name' => 'Sales -> Support',
+        'color' => 'blue',
+        'pool' => false,
+        'memory' => true,
+        'live' => false,
+        'agents' => [$a1, $a2],
+        'import_memory_ids' => [$m1],
+        'import_hidden_from' => [$m1 => [$a2, $a3]],
+        'new_facts' => [
+            ['fact' => 'Internal pricing note', 'agent_id' => $a1, 'personal' => false, 'hidden_from' => [$a1, $a3]],
+        ],
+    ]);
+    assert_eq(2, $overrideRes['imported_facts'], 'both new and imported facts created with visibility overrides');
+    assert_eq(json_encode([$a1]), $overrideFacts[0]['hidden_from'], 'new_facts hidden_from is intersected with circuit members');
+    assert_eq(json_encode([$a2]), $overrideFacts[1]['hidden_from'], 'import_hidden_from overrides source visibility and intersects members');
+
+    // 9. knowledge_agent_known exposes hidden_from so circuit config modal displays existing hide rules
+    set_pdo(new MockPdo(function (string $sql) use ($a1, $a2): array {
+        if (str_starts_with($sql, "SELECT id, name FROM agents WHERE id=?")) {
+            return ['rows' => [['id' => $a1, 'name' => 'Lea']]];
+        }
+        if (str_contains($sql, 'FROM knowledge_memories m JOIN knowledge_circles c')) {
+            return ['rows' => [
+                ['id' => '55555555-5555-4555-8555-555555555555', 'fact' => 'Secret rate', 'fact_key' => 'secretrate', 'personal' => false, 'hidden_from' => json_encode([$a2]), 'circle' => 'Sales', 'color' => 'blue', 'by_name' => 'Lea', 'created_at' => '2026-12-29'],
+            ]];
+        }
+        return ['rows' => []];
+    }));
+    $known = knowledge_agent_known($u, $a1);
+    assert_eq([$a2], $known['facts'][0]['hidden_from'], 'knowledge_agent_known includes hidden_from rules');
 });
 
 // ---------------------------------------------------------------- 7. Fine Tuning

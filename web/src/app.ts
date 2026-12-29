@@ -6397,9 +6397,21 @@ let knImportAgent: string | null = null; // agent id whose known facts are curre
 let knImportFilter = '';
 const knImportDocs = new Set<string>(); // knowledge file ids to copy into a newly created circle
 let knImportMode: 'selected' | 'live' = 'live'; // live team sharing by default, or one-time snapshot
+// Click-to-connect node circuit state (zero drag-and-drop).
+let knConnectFrom: string | null = null;
+let knConnectSource: string | null = null;
+let knConnectTarget: string | null = null;
+let knPointerPos: {x: number; y: number} | null = null;
+let knHoverTarget: string | null = null;
+let knHoverCircle: string | null = null;
+let knNodeLayout = new Map<string, {x: number; y: number; w: number; h: number}>();
+const knImportHidden = new Map<string, Set<string>>(); // source memory id -> hidden agent ids
+const knImportNewHidden = new Map<string, Set<string>>(); // "agentId|fact" -> hidden agent ids
+let knImportVisOpen: string | null = null; // "mem:<id>" or "new:<agentId|fact>"
+const knEditMembers = new Set<string>(); // currently checked agents inside the circuit modal
 /** What each agent knows (loaded when its chip is clicked). */
 interface KnKnown {
-  facts: {id: string; fact: string; by: string | null; circle: string; color: string; personal: boolean}[];
+  facts: {id: string; fact: string; by: string | null; circle: string; color: string; personal: boolean; hidden_from?: string[]}[];
   docs: {id: string; title: string; filename: string; chars: number; source: string}[];
 }
 const knKnown = new Map<string, KnKnown | 'loading' | {error: string}>();
@@ -6412,6 +6424,10 @@ const knResetImport = (): void => {
   knImportSelected.clear();
   knImportDocs.clear();
   knImportNew.clear();
+  knImportHidden.clear();
+  knImportNewHidden.clear();
+  knImportVisOpen = null;
+  knEditMembers.clear();
   knRecall.clear();
   knImportAgent = null;
   knImportFilter = '';
@@ -6447,18 +6463,35 @@ async function loadKnowledge(): Promise<void> {
 }
 
 function showKnError(msg: string | null): void {
+  const dlg = document.getElementById('kn-circle-dialog') as HTMLDialogElement | null;
+  const dlgErr = document.getElementById('kn-dlg-err');
+  if (dlg?.open && dlgErr) {
+    dlgErr.textContent = msg ?? '';
+    dlgErr.hidden = !msg;
+    $('#kn-err').textContent = '';
+    $('#kn-err').hidden = true;
+    if (msg) dlgErr.scrollIntoView({block: 'nearest', behavior: 'smooth'});
+    return;
+  }
+  if (dlgErr) {
+    dlgErr.textContent = '';
+    dlgErr.hidden = true;
+  }
   $('#kn-err').textContent = msg ?? '';
   $('#kn-err').hidden = !msg;
 }
 
 function renderKnowledge(): void {
   if (!knData) return;
-  $('#kn-new-circle').hidden = !knData.can_manage_circles;
   renderKnSync();
-  renderKnCircleForm();
   renderKnMap();
   renderKnCircles();
   renderKnAgents();
+  if (knEditCircle && knEditCircle !== 'new') {
+    const c = knData.circles.find((x) => x.id === knEditCircle);
+    const wrap = document.getElementById('kn-edit-facts-wrap');
+    if (c && wrap) wrap.outerHTML = knEditFactsHtml(c);
+  }
 }
 
 /** Agents whose knowledge changed since they last learned it, with the button that teaches them. */
@@ -6484,67 +6517,291 @@ function renderKnSync(): void {
     ${running.length > 0 ? `<button class="btn primary small" type="button" data-kn-sync>Sync now</button>` : ''}`;
 }
 
-/** A constellation: agents on a ring, one coloured line per pair of agents sharing a circle. */
+/** Point on a rounded node card border along the ray from its center toward (tx, ty). */
+function knRectEdgePoint(rect: {x: number; y: number; w: number; h: number}, tx: number, ty: number, pad = 6): {x: number; y: number} {
+  const dx = tx - rect.x;
+  const dy = ty - rect.y;
+  if (dx === 0 && dy === 0) return {x: rect.x + rect.w / 2 + pad, y: rect.y};
+  const hw = rect.w / 2 + pad;
+  const hh = rect.h / 2 + pad;
+  const sx = dx !== 0 ? hw / Math.abs(dx) : Infinity;
+  const sy = dy !== 0 ? hh / Math.abs(dy) : Infinity;
+  const s = Math.min(sx, sy);
+  return {x: rect.x + dx * s, y: rect.y + dy * s};
+}
+
+/** Balanced, collision-free positions for agent node cards inside the stage. */
+function knComputeNodeLayout(agents: KnAgent[], width: number): {height: number; positions: Map<string, {x: number; y: number; w: number; h: number}>} {
+  const mobile = width < 560;
+  const nw = mobile ? Math.min(148, Math.max(124, Math.floor((width - 42) / 2))) : 178;
+  const nh = mobile ? 66 : 70;
+  const positions = new Map<string, {x: number; y: number; w: number; h: number}>();
+  const n = agents.length;
+  if (n === 0) return {height: 260, positions};
+  if (n === 1) {
+    positions.set(agents[0].id, {x: width / 2, y: 130, w: nw, h: nh});
+    return {height: 260, positions};
+  }
+  if (n === 2) {
+    if (mobile) {
+      positions.set(agents[0].id, {x: width / 2, y: 84, w: nw, h: nh});
+      positions.set(agents[1].id, {x: width / 2, y: 216, w: nw, h: nh});
+      return {height: 300, positions};
+    }
+    const gap = Math.min(260, Math.max(140, width * 0.34));
+    positions.set(agents[0].id, {x: width / 2 - gap / 2, y: 150, w: nw, h: nh});
+    positions.set(agents[1].id, {x: width / 2 + gap / 2, y: 150, w: nw, h: nh});
+    return {height: 300, positions};
+  }
+  if (n === 3) {
+    const h = 330;
+    const dx = Math.min(width / 2 - nw / 2 - 22, 230);
+    positions.set(agents[0].id, {x: width / 2, y: 82, w: nw, h: nh});
+    positions.set(agents[1].id, {x: width / 2 - dx, y: 248, w: nw, h: nh});
+    positions.set(agents[2].id, {x: width / 2 + dx, y: 248, w: nw, h: nh});
+    return {height: h, positions};
+  }
+  if (n === 4) {
+    const h = 340;
+    const dx = Math.min(width / 2 - nw / 2 - 24, 240);
+    positions.set(agents[0].id, {x: width / 2 - dx, y: 86, w: nw, h: nh});
+    positions.set(agents[1].id, {x: width / 2 + dx, y: 86, w: nw, h: nh});
+    positions.set(agents[2].id, {x: width / 2 - dx, y: 254, w: nw, h: nh});
+    positions.set(agents[3].id, {x: width / 2 + dx, y: 254, w: nw, h: nh});
+    return {height: h, positions};
+  }
+  const h = Math.min(540, Math.max(360, 220 + Math.ceil(n / 2) * 58));
+  const rx = Math.max(nw * 0.75, width / 2 - nw / 2 - 24);
+  const ry = Math.max(nh * 1.1, h / 2 - nh / 2 - 24);
+  agents.forEach((a, i) => {
+    const t = -Math.PI / 2 + (2 * Math.PI * i) / n;
+    positions.set(a.id, {x: width / 2 + rx * Math.cos(t), y: h / 2 + ry * Math.sin(t), w: nw, h: nh});
+  });
+  return {height: h, positions};
+}
+
+function knBuildPreviewWire(fromId: string, toX: number, toY: number, snapId: string | null): {d: string; snapped: boolean} | null {
+  const p = knNodeLayout.get(fromId);
+  if (!p) return null;
+  const target = snapId ? knNodeLayout.get(snapId) : null;
+  const endCenterX = target ? target.x : toX;
+  const endCenterY = target ? target.y : toY;
+  const start = knRectEdgePoint(p, endCenterX, endCenterY, 5);
+  const end = target ? knRectEdgePoint(target, p.x, p.y, 10) : {x: toX, y: toY};
+  const mx = (start.x + end.x) / 2;
+  const my = (start.y + end.y) / 2;
+  const len = Math.hypot(end.x - start.x, end.y - start.y) || 1;
+  const bend = Math.min(28, len * 0.14);
+  const cx = mx + (-(end.y - start.y) / len) * bend;
+  const cy = my + ((end.x - start.x) / len) * bend;
+  return {d: `M ${start.x.toFixed(1)} ${start.y.toFixed(1)} Q ${cx.toFixed(1)} ${cy.toFixed(1)} ${end.x.toFixed(1)} ${end.y.toFixed(1)}`, snapped: !!target};
+}
+
+function knRenderConnectBar(): void {
+  const bar = document.getElementById('kn-connect-bar');
+  if (!bar || !knData) return;
+  if (!knData.can_manage_circles) {
+    bar.className = 'kn-connect-bar';
+    bar.innerHTML = '<span>Click a wire or circuit below to inspect its shared knowledge</span>';
+    return;
+  }
+  if (knConnectFrom) {
+    const src = knData.agents.find((a) => a.id === knConnectFrom);
+    bar.className = 'kn-connect-bar active';
+    bar.innerHTML = `<span class="kn-connect-dot" aria-hidden="true"></span>
+      <span>Arrow from <b>${esc(src?.name ?? 'agent')}</b> → click target node <span class="muted">· Esc to cancel</span></span>
+      <button type="button" class="btn small" data-kn-cancel-connect>Cancel</button>`;
+    return;
+  }
+  bar.className = 'kn-connect-bar';
+  bar.innerHTML = knData.agents.length < 2
+    ? '<span>Add a second agent with Agent Father to connect arrows</span>'
+    : '<span>Click any agent node, then click another to draw a circuit arrow</span>';
+}
+
+function knUpdatePreviewWire(): void {
+  const pathEl = document.getElementById('kn-preview-wire');
+  if (!pathEl) return;
+  const activeFrom = knConnectFrom ?? (knEditCircle === 'new' ? knConnectSource : null);
+  const activeSnap = knConnectFrom ? knHoverTarget : (knEditCircle === 'new' ? knConnectTarget : null);
+  if (!activeFrom) {
+    pathEl.setAttribute('d', '');
+    return;
+  }
+  const targetRect = activeSnap ? knNodeLayout.get(activeSnap) : null;
+  const tx = targetRect ? targetRect.x : (knPointerPos?.x ?? 0);
+  const ty = targetRect ? targetRect.y : (knPointerPos?.y ?? 0);
+  const info = knBuildPreviewWire(activeFrom, tx, ty, activeSnap);
+  if (!info) {
+    pathEl.setAttribute('d', '');
+    return;
+  }
+  pathEl.setAttribute('d', info.d);
+  pathEl.classList.toggle('snapped', info.snapped);
+  pathEl.setAttribute('marker-end', info.snapped ? 'url(#kn-arrow-snapped)' : 'url(#kn-arrow-preview)');
+  document.querySelectorAll<HTMLElement>('#kn-nodes .kn-node-card').forEach((card) => {
+    const id = card.dataset.knNode ?? '';
+    card.classList.toggle('is-target-hover', !!knConnectFrom && id === knHoverTarget);
+  });
+}
+
+function knCancelConnect(): void {
+  if (!knConnectFrom && !knPointerPos && !knHoverTarget) return;
+  knConnectFrom = null;
+  knPointerPos = null;
+  knHoverTarget = null;
+  renderKnMap();
+}
+
+function knApplyWireHighlight(): void {
+  document.querySelectorAll<SVGGElement>('#kn-wires .kn-wire-group').forEach((g) => {
+    const cid = g.dataset.knWireCircle ?? '';
+    g.classList.toggle('highlight', !!knHoverCircle && cid === knHoverCircle);
+    g.classList.toggle('dim', !!knHoverCircle && cid !== knHoverCircle);
+  });
+}
+
+/** Interactive agent nodes canvas with click-to-connect arrows and clickable circuit wires. */
 function renderKnMap(): void {
-  const svg = $('#kn-map');
-  const agents = knData?.agents ?? [];
-  const circles = knData?.circles ?? [];
-  const w = Math.max(320, Math.round(svg.getBoundingClientRect().width || 720));
-  const h = agents.length > 6 ? 340 : 280;
-  svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
+  const stage = document.getElementById('kn-stage');
+  const svg = document.getElementById('kn-wires');
+  const nodesBox = document.getElementById('kn-nodes');
+  const stats = document.getElementById('kn-map-stats');
+  if (!stage || !svg || !nodesBox || !knData) return;
+
+  const agents = knData.agents;
+  const circles = knData.circles;
+  if (stats) stats.textContent = `${agents.length} agent${agents.length === 1 ? '' : 's'} · ${circles.length} circuit${circles.length === 1 ? '' : 's'}`;
+  knRenderConnectBar();
+  stage.classList.toggle('connecting', !!knConnectFrom);
+
+  const w = Math.max(300, Math.round(stage.getBoundingClientRect().width || 720));
+  const layout = knComputeNodeLayout(agents, w);
+  knNodeLayout = layout.positions;
+  stage.style.height = `${layout.height}px`;
+  svg.setAttribute('viewBox', `0 0 ${w} ${layout.height}`);
+
   if (agents.length === 0) {
-    svg.innerHTML = `<text x="${w / 2}" y="${h / 2}" text-anchor="middle" class="kn-map-empty">No agents yet: create one with Agent Father.</text>`;
+    svg.innerHTML = '';
+    nodesBox.innerHTML = `<div class="kn-stage-empty"><b>No agents yet</b><span>Create agents with Agent Father — they will appear here as connectable nodes.</span></div>`;
     $('#kn-legend').innerHTML = '';
     return;
   }
-  const cx = w / 2;
-  const cy = h / 2 - 8;
-  const rx = Math.min(w / 2 - 70, 320);
-  const ry = h / 2 - 54;
-  const pos = new Map<string, {x: number; y: number; r: number}>();
-  agents.forEach((a, i) => {
-    const t = agents.length === 1 ? -Math.PI / 2 : -Math.PI / 2 + (2 * Math.PI * i) / agents.length;
-    const r = 9 + 14 * Math.sqrt(Math.min(1, a.used / Math.max(1, a.budget)));
-    pos.set(a.id, {x: agents.length === 1 ? cx : cx + rx * Math.cos(t), y: agents.length === 1 ? cy : cy + ry * Math.sin(t), r});
+
+  // Arrowhead markers per color + preview/snapped markers.
+  const markerDefs: string[] = [
+    `<marker id="kn-arrow-preview" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--accent)"/></marker>`,
+    `<marker id="kn-arrow-snapped" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--green)"/></marker>`,
+  ];
+  const colorKeys = new Set<string>(circles.map((c) => c.color));
+  colorKeys.forEach((ck) => {
+    const col = knColor(ck);
+    markerDefs.push(`<marker id="kn-arrow-${esc(ck)}" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 1.8 L 8.2 5 L 0 8.2 z" fill="${col}"/></marker>`);
   });
-  const lines: string[] = [];
-  circles.forEach((c, ci) => {
-    const ids = c.agents.map((x) => x.id).filter((id) => pos.has(id));
-    const off = (ci - (circles.length - 1) / 2) * 4;
-    for (let i = 0; i < ids.length; i++) {
-      for (let j = i + 1; j < ids.length; j++) {
-        const p = pos.get(ids[i])!;
-        const q = pos.get(ids[j])!;
-        const len = Math.hypot(q.x - p.x, q.y - p.y) || 1;
-        const nx = (-(q.y - p.y) / len) * off;
-        const ny = ((q.x - p.x) / len) * off;
-        lines.push(`<line x1="${p.x + nx}" y1="${p.y + ny}" x2="${q.x + nx}" y2="${q.y + ny}" stroke="${knColor(c.color)}" class="kn-edge${c.pool ? '' : ' dashed'}"><title>${esc(c.name)}</title></line>`);
-        if (c.memory) {
-          // Shared memory: little pulses travelling both ways along the link.
-          lines.push(`<line x1="${p.x + nx}" y1="${p.y + ny}" x2="${q.x + nx}" y2="${q.y + ny}" stroke="${knColor(c.color)}" class="kn-flow"/>`
-            + `<line x1="${q.x + nx}" y1="${q.y + ny}" x2="${p.x + nx}" y2="${p.y + ny}" stroke="${knColor(c.color)}" class="kn-flow late"/>`);
-        }
+
+  // Collect edges grouped by unordered agent pair so multiple circuits curve apart cleanly.
+  const pairEdges = new Map<string, {a: string; b: string; circle: KnCircle; showLabel: boolean}[]>();
+  circles.forEach((c) => {
+    const ids = c.agents.map((x) => x.id).filter((id) => layout.positions.has(id));
+    if (ids.length < 2) return;
+    const pairs: [string, string][] = [];
+    if (ids.length <= 4) {
+      for (let i = 0; i < ids.length; i++) {
+        for (let j = i + 1; j < ids.length; j++) pairs.push([ids[i], ids[j]]);
       }
+    } else {
+      for (let i = 0; i < ids.length; i++) pairs.push([ids[i], ids[(i + 1) % ids.length]]);
     }
+    pairs.forEach(([u, v], idx) => {
+      const key = u < v ? `${u}|${v}` : `${v}|${u}`;
+      const list = pairEdges.get(key) ?? [];
+      list.push({a: u, b: v, circle: c, showLabel: idx === 0});
+      pairEdges.set(key, list);
+    });
   });
-  const nodes = agents.map((a) => {
-    const p = pos.get(a.id)!;
+
+  const wireMarkup: string[] = [];
+  pairEdges.forEach((items) => {
+    items.forEach((item, idx) => {
+      const p1 = layout.positions.get(item.a)!;
+      const p2 = layout.positions.get(item.b)!;
+      const start = knRectEdgePoint(p1, p2.x, p2.y, 4);
+      const end = knRectEdgePoint(p2, p1.x, p1.y, 6);
+      const dx = end.x - start.x;
+      const dy = end.y - start.y;
+      const len = Math.hypot(dx, dy) || 1;
+      const offset = items.length === 1 ? 16 : (idx - (items.length - 1) / 2) * 34;
+      const mx = (start.x + end.x) / 2 + (-dy / len) * offset;
+      const my = (start.y + end.y) / 2 + (dx / len) * offset;
+      const d = `M ${start.x.toFixed(1)} ${start.y.toFixed(1)} Q ${mx.toFixed(1)} ${my.toFixed(1)} ${end.x.toFixed(1)} ${end.y.toFixed(1)}`;
+      const revD = `M ${end.x.toFixed(1)} ${end.y.toFixed(1)} Q ${mx.toFixed(1)} ${my.toFixed(1)} ${start.x.toFixed(1)} ${start.y.toFixed(1)}`;
+      const col = knColor(item.circle.color);
+      const labelX = 0.25 * start.x + 0.5 * mx + 0.25 * end.x;
+      const labelY = 0.25 * start.y + 0.5 * my + 0.25 * end.y;
+      const labelTxt = item.circle.name.length > 18 ? `${item.circle.name.slice(0, 17)}…` : item.circle.name;
+      const pillW = Math.max(46, labelTxt.length * 6.8 + 18);
+      const flows = item.circle.memory
+        ? `<path d="${d}" stroke="${col}" class="kn-flow" fill="none"/><path d="${revD}" stroke="${col}" class="kn-flow late" fill="none"/>`
+        : '';
+      const pill = item.showLabel
+        ? `<g class="kn-edge-pill" transform="translate(${labelX.toFixed(1)}, ${labelY.toFixed(1)})">
+            <rect x="${(-pillW / 2).toFixed(1)}" y="-10" width="${pillW.toFixed(1)}" height="20" rx="10" stroke="${col}"/>
+            <text y="0.5">${esc(labelTxt)}</text>
+          </g>`
+        : '';
+      wireMarkup.push(`<g class="kn-wire-group" data-kn-wire-circle="${esc(item.circle.id)}">
+        <path d="${d}" class="kn-wire-hit"/>
+        <path d="${d}" stroke="${col}" class="kn-edge${item.circle.pool ? '' : ' dashed'}" marker-end="url(#kn-arrow-${esc(item.circle.color)})"/>
+        ${flows}${pill}<title>${esc(item.circle.name)} — click to configure</title></g>`);
+    });
+  });
+
+  svg.innerHTML = `<defs>${markerDefs.join('')}</defs>${wireMarkup.join('')}<path id="kn-preview-wire" class="kn-preview-wire" d=""/>`;
+  knApplyWireHighlight();
+
+  const manage = knData.can_manage_circles;
+  nodesBox.innerHTML = agents.map((a) => {
+    const p = layout.positions.get(a.id)!;
     const inCircles = circles.filter((c) => c.agents.some((x) => x.id === a.id));
-    const fill = inCircles.length > 0 ? knColor(inCircles[0].color) : '#5b5b66';
+    const col = inCircles.length > 0 ? knColor(inCircles[0].color) : '#64748b';
+    const isSrc = knConnectFrom === a.id || (knEditCircle === 'new' && knConnectSource === a.id);
+    const isTargetReady = !!knConnectFrom && knConnectFrom !== a.id;
+    const isFrozenDst = knEditCircle === 'new' && knConnectTarget === a.id;
+    const initial = esc((a.name.trim()[0] ?? '?').toUpperCase());
     const files = a.docs.length;
-    return `<g class="kn-node${a.up_to_date ? '' : ' stale'}" data-kn-focus="${esc(a.id)}" tabindex="0">
-      <circle cx="${p.x}" cy="${p.y}" r="${p.r + 5}" class="kn-halo" stroke="${fill}"/>
-      <circle cx="${p.x}" cy="${p.y}" r="${p.r}" fill="${fill}"/>
-      <text x="${p.x}" y="${p.y + p.r + 18}" text-anchor="middle" class="kn-label">${esc(a.name)}</text>
-      <text x="${p.x}" y="${p.y + p.r + 32}" text-anchor="middle" class="kn-sub">${files} file${files === 1 ? '' : 's'}${a.teammates ? ` · ${a.teammates} teammate${a.teammates === 1 ? '' : 's'}` : ''}</text>
-      <title>${esc(a.name)}: knows ${esc(knChars(a.used))} of documents</title></g>`;
-  });
-  svg.innerHTML = lines.join('') + nodes.join('');
+    const hint = isSrc ? '<span class="kn-node-hint">Source ●</span>'
+      : isTargetReady ? '<span class="kn-node-hint">Click to link →</span>'
+      : isFrozenDst ? '<span class="kn-node-hint" style="color:var(--green)">Target ✓</span>'
+      : (!a.up_to_date ? '<span class="kn-badge warn" style="font-size:10px;padding:1px 6px">sync</span>' : '');
+    const cls = ['kn-node-card', a.up_to_date ? '' : 'stale', isSrc ? 'is-source' : '', isTargetReady ? 'is-target-ready' : '',
+      isTargetReady && knHoverTarget === a.id ? 'is-target-hover' : ''].filter(Boolean).join(' ');
+    return `<div class="${cls}" role="button" tabindex="0" data-kn-node="${esc(a.id)}"
+        style="left:${p.x.toFixed(1)}px;top:${p.y.toFixed(1)}px;width:${p.w}px;--node-c:${col}"
+        aria-label="${esc(a.name)}${manage ? ' — click to connect knowledge arrow' : ''}">
+      <span class="kn-node-port left" aria-hidden="true"></span>
+      <span class="kn-node-port right" aria-hidden="true"></span>
+      <div class="kn-node-top">
+        <span class="kn-node-avatar" aria-hidden="true">${initial}</span>
+        <div class="kn-node-meta">
+          <span class="kn-node-name" dir="auto">${esc(a.name)}</span>
+          <span class="kn-node-job" dir="auto">${esc(a.job || 'Agent')}</span>
+        </div>
+        <button type="button" class="kn-node-ft" data-kn-focus="${esc(a.id)}" title="Open Fine Tuning for ${esc(a.name)}">FT</button>
+      </div>
+      <div class="kn-node-stats">
+        <span><span class="state-dot ${esc(a.state)}" style="display:inline-block;vertical-align:-1px;margin-right:4px" aria-hidden="true"></span>${files} file${files === 1 ? '' : 's'} · ${esc(knChars(a.used).replace(' characters', ''))}</span>
+        ${hint}
+      </div>
+    </div>`;
+  }).join('');
+
+  knUpdatePreviewWire();
+
   $('#kn-legend').innerHTML = circles.length === 0
-    ? '<span class="muted small">No circle yet: agents only know their own files.</span>'
-    : circles.map((c) => `<span class="kn-leg"><i style="background:${knColor(c.color)}"></i>${esc(c.name)}</span>`).join('')
-      + '<span class="kn-leg muted"><i class="dash"></i>dashed = shared files only</span>'
-      + (circles.some((c) => c.memory) ? '<span class="kn-leg muted"><i class="flow"></i>moving dots = shared memory, live</span>' : '');
+    ? '<span class="muted small">No circuits yet — click an agent node, then click another agent node to link them.</span>'
+    : circles.map((c) => `<button type="button" class="kn-leg" data-kn-leg-circle="${esc(c.id)}"><i style="background:${knColor(c.color)}"></i>${esc(c.name)}</button>`).join('')
+      + '<span class="kn-leg static muted"><i class="dash"></i>dashed = circuit files only</span>'
+      + (circles.some((c) => c.memory) ? '<span class="kn-leg static muted"><i class="flow"></i>dots = live memory</span>' : '');
 }
 
 function knDocRow(d: KnDoc, canRemove: boolean, learn?: KnLearn): string {
@@ -6577,9 +6834,7 @@ function renderKnCircles(): void {
   const d = knData!;
   if (d.circles.length === 0) {
     $('#kn-circles').innerHTML = `<div class="panel kn-empty">
-      <p><b>No circle yet.</b> A circle is a group of agents that share knowledge: for example <i>Front desk</i> (bookings + support agents)
-      or <i>Sales</i>. Each member learns the circle's files${d.can_manage_circles ? ', and their own files are shared with the others' : ''}.</p>
-      ${d.can_manage_circles ? '<button class="btn primary small" type="button" data-kn-new>Create the first circle</button>' : '<p class="muted small">A manager can create circles.</p>'}
+      <p><b>No circuit yet.</b> Click one agent node on the canvas above, then click another agent node to draw an arrow and configure what knowledge they share or hide.</p>
     </div>`;
     return;
   }
@@ -6594,7 +6849,7 @@ function renderKnCircles(): void {
       <p class="kn-mode">${c.pool ? '🔄 Members share their own files with each other' : '📌 Members share only the files below'}</p>
       <div class="kn-members">${c.agents.length
         ? c.agents.map((a) => `<span class="kn-chip" data-kn-focus="${esc(a.id)}">${esc(a.name)}</span>`).join('')
-        : '<span class="muted small">No agent in this circle yet.</span>'}</div>
+        : '<span class="muted small">No agent in this circuit yet.</span>'}</div>
       <h4>Shared files</h4>
       <ul class="kn-docs">${c.docs.map((doc) => knDocRow(doc, d.can_manage_circles)).join('') || '<li class="muted small">None yet.</li>'}</ul>
       ${d.can_manage_circles ? knDrop(`circle:${c.id}`) : ''}
@@ -6645,7 +6900,7 @@ function knMemoryBlock(c: KnCircle, manage: boolean): string {
     <h4>🧠 Shared memory ${syncBadge}${manage && sync && sync.error > 0 ? ` <button type="button" class="link-btn small" data-kn-circle-sync="${esc(c.id)}">Retry sync</button>` : ''}</h4>
     <p class="small kn-mem-scope">${c.memory_personal ? '👥 Internal team: also what people say about themselves' : '🏢 Business knowledge only (nothing personal about customers)'}</p>
     <p class="muted small">${c.live === false
-      ? 'Snapshot mode: only the facts and files chosen for this circle are shared; nothing new is learned from conversations.'
+      ? 'Snapshot mode: only the facts and files chosen for this circuit are shared; nothing new is learned from conversations.'
       : `Live mode: what ${c.agents.length > 1 ? 'these agents learn' : 'this agent learns'} in conversations syncs to the others in seconds without restarting.`}</p>
     <ul class="kn-facts">${facts || '<li class="muted small">Nothing learned yet. Talk to one of these agents: the others will know it soon.</li>'}</ul>
     ${c.facts_total > c.facts.length ? `<p class="muted small">… and ${c.facts_total - c.facts.length} older facts.</p>` : ''}
@@ -6666,7 +6921,7 @@ function renderKnAgents(): void {
   box.innerHTML = `<section class="panel kn-own-panel" style="margin-top:16px">
     <div class="kn-map-head">
       <h3>Agent knowledge files <span class="muted small">(${withDocs.reduce((n, a) => n + a.docs.length, 0)})</span></h3>
-      <p class="muted small">Files attached directly to an agent (including files shared from Fine Tuning). Agents in a pooling circle share these live with teammates.</p>
+      <p class="muted small">Files attached directly to an agent (including files shared from Fine Tuning). Agents in a pooling circuit share these live with teammates.</p>
     </div>
     <div class="kn-grid">
       ${withDocs.map((a) => `<article class="panel kn-card" style="--kn-c:#7ab0ff">
@@ -6691,7 +6946,14 @@ async function knLoadKnown(agentId: string): Promise<void> {
   if (knKnown.has(agentId) && knKnown.get(agentId) !== 'loading' && !('error' in (knKnown.get(agentId) as object))) return;
   knKnown.set(agentId, 'loading');
   try {
-    knKnown.set(agentId, await api<KnKnown>(`/knowledge/agents/${encodeURIComponent(agentId)}/known`));
+    const res = await api<KnKnown>(`/knowledge/agents/${encodeURIComponent(agentId)}/known`);
+    knKnown.set(agentId, res);
+    // Carry existing per-agent visibility rules into the circuit creation form on first load.
+    res.facts.forEach((f) => {
+      if (!knImportHidden.has(f.id) && (f.hidden_from?.length ?? 0) > 0) {
+        knImportHidden.set(f.id, new Set(f.hidden_from));
+      }
+    });
   } catch (e) {
     knKnown.set(agentId, {error: (e as Error).message});
   }
@@ -6708,20 +6970,39 @@ function knImportListHtml(agentId: string): string {
   const docHtml = docs.map((d) => `<label class="kn-import-opt">
     <input type="checkbox" name="import_doc_ids" value="${esc(d.id)}" ${knImportDocs.has(d.id) ? 'checked' : ''}>
     <span class="kn-import-body">
-      <span class="kn-import-text">📄 ${esc(d.title)}</span>
+      <span class="kn-import-text" dir="auto">📄 ${esc(d.title)}</span>
       <span class="kn-import-meta"><span>${esc(d.source)}</span><span>${knChars(d.chars)}</span></span>
     </span>
   </label>`).join('');
-  const factHtml = facts.map((f) => `<label class="kn-import-opt">
-    <input type="checkbox" name="import_memory_ids" value="${esc(f.id)}" ${knImportSelected.has(f.id) ? 'checked' : ''}>
-    <span class="kn-import-body">
-      <span class="kn-import-text">${esc(f.fact)}</span>
-      <span class="kn-import-meta">
-        <span class="kn-import-circle" style="--kn-c:${knColor(f.color)}">● ${esc(f.circle)}</span>
-        <span>${f.by ? `learned by ${esc(f.by)}` : 'added by your team'}${f.personal ? ' · personal' : ''}</span>
-      </span>
-    </span>
-  </label>`).join('');
+  const factHtml = facts.map((f) => {
+    const checked = knImportSelected.has(f.id);
+    const hiddenSet = knImportHidden.get(f.id) ?? new Set<string>();
+    const members = (knData?.agents ?? []).filter((a) => knEditMembers.has(a.id));
+    const hiddenNames = members.filter((a) => hiddenSet.has(a.id)).map((a) => a.name);
+    const visKey = `mem:${f.id}`;
+    const open = knImportVisOpen === visKey;
+    const chips = open && members.length ? `<div class="kn-fact-vis">${members.map((a) => {
+      const isHidden = hiddenSet.has(a.id);
+      return `<button type="button" class="kn-vis-chip${isHidden ? ' hidden' : ''}" data-kn-import-vis-kind="mem" data-kn-import-vis-id="${esc(f.id)}" data-kn-import-vis-agent="${esc(a.id)}">${isHidden ? '🚫' : '✓'} ${esc(a.name)}</button>`;
+    }).join('')}</div>` : '';
+    return `<div class="kn-import-row${checked ? ' selected' : ''}${hiddenNames.length ? ' has-hidden' : ''}">
+      <div class="kn-import-row-main">
+        <label>
+          <input type="checkbox" name="import_memory_ids" value="${esc(f.id)}" ${checked ? 'checked' : ''}>
+          <span class="kn-import-body">
+            <span class="kn-import-text" dir="auto">${esc(f.fact)}</span>
+            <span class="kn-import-meta">
+              <span class="kn-import-circle" style="--kn-c:${knColor(f.color)}">● ${esc(f.circle)}</span>
+              <span>${f.by ? `learned by ${esc(f.by)}` : 'added by your team'}${f.personal ? ' · personal' : ''}</span>
+              ${hiddenNames.length ? `<span class="kn-fact-hidden">hidden from ${esc(hiddenNames.length <= 2 ? hiddenNames.join(', ') : `${hiddenNames.length} agents`)}</span>` : ''}
+            </span>
+          </span>
+        </label>
+        ${members.length ? `<button type="button" class="kn-vis-btn${hiddenNames.length ? ' active' : ''}" data-kn-import-vis-toggle="${esc(visKey)}" aria-expanded="${open ? 'true' : 'false'}">${hiddenNames.length ? `Hidden (${hiddenNames.length})` : 'Hide'}</button>` : ''}
+      </div>
+      ${chips}
+    </div>`;
+  }).join('');
   return `${docs.length ? `<p class="kn-import-group">Files <span class="muted small">(${docs.length})</span></p>${docHtml}` : ''}
     ${facts.length ? `<p class="kn-import-group">Shared facts <span class="muted small">(${facts.length})</span></p>${factHtml}` : ''}
     ${knRecallHtml(agentId)}`;
@@ -6744,15 +7025,34 @@ function knRecallHtml(agentId: string): string {
     body = `<span class="muted small">Nothing learned in its recent conversations.</span> <button type="button" class="link-btn small" data-kn-recall="${esc(agentId)}">Read again</button>`;
   } else {
     const shown = q ? r.filter((f) => f.fact.toLowerCase().includes(q)) : r;
+    const members = (knData?.agents ?? []).filter((a) => knEditMembers.has(a.id));
     body = shown.map((f) => {
       const key = `${agentId}|${f.fact}`;
-      return `<label class="kn-import-opt">
-        <input type="checkbox" name="import_new" value="${esc(key)}" data-personal="${f.personal ? '1' : ''}" ${knImportNew.has(key) ? 'checked' : ''}>
-        <span class="kn-import-body">
-          <span class="kn-import-text">${esc(f.fact)}</span>
-          <span class="kn-import-meta"><span>from ${esc(name)}'s conversations${f.personal ? ' · personal' : ''}</span></span>
-        </span>
-      </label>`;
+      const checked = knImportNew.has(key);
+      const hiddenSet = knImportNewHidden.get(key) ?? new Set<string>();
+      const hiddenNames = members.filter((a) => hiddenSet.has(a.id)).map((a) => a.name);
+      const visKey = `new:${key}`;
+      const open = knImportVisOpen === visKey;
+      const chips = open && members.length ? `<div class="kn-fact-vis">${members.map((a) => {
+        const isHidden = hiddenSet.has(a.id);
+        return `<button type="button" class="kn-vis-chip${isHidden ? ' hidden' : ''}" data-kn-import-vis-kind="new" data-kn-import-vis-id="${esc(key)}" data-kn-import-vis-agent="${esc(a.id)}">${isHidden ? '🚫' : '✓'} ${esc(a.name)}</button>`;
+      }).join('')}</div>` : '';
+      return `<div class="kn-import-row${checked ? ' selected' : ''}${hiddenNames.length ? ' has-hidden' : ''}">
+        <div class="kn-import-row-main">
+          <label>
+            <input type="checkbox" name="import_new" value="${esc(key)}" data-personal="${f.personal ? '1' : ''}" ${checked ? 'checked' : ''}>
+            <span class="kn-import-body">
+              <span class="kn-import-text" dir="auto">${esc(f.fact)}</span>
+              <span class="kn-import-meta">
+                <span>from ${esc(name)}'s conversations${f.personal ? ' · personal' : ''}</span>
+                ${hiddenNames.length ? `<span class="kn-fact-hidden">hidden from ${esc(hiddenNames.length <= 2 ? hiddenNames.join(', ') : `${hiddenNames.length} agents`)}</span>` : ''}
+              </span>
+            </span>
+          </label>
+          ${members.length ? `<button type="button" class="kn-vis-btn${hiddenNames.length ? ' active' : ''}" data-kn-import-vis-toggle="${esc(visKey)}" aria-expanded="${open ? 'true' : 'false'}">${hiddenNames.length ? `Hidden (${hiddenNames.length})` : 'Hide'}</button>` : ''}
+        </div>
+        ${chips}
+      </div>`;
     }).join('') || '<p class="muted small kn-import-empty">Nothing matches.</p>';
   }
   const n = r && r !== 'loading' && !('error' in r) ? r.length : null;
@@ -6845,48 +7145,152 @@ function knImportSyncUi(d: KnOverview): void {
   const share = document.querySelector<HTMLButtonElement>('#kn-circle-form button[type=submit]');
   if (share && knEditCircle === 'new') {
     const n = knImportDocs.size + knImportSelected.size + knImportNew.size;
-    share.textContent = knImportMode === 'selected' ? (n ? `Share ${n} selected` : 'Share') : 'Create live circle';
+    share.textContent = knImportMode === 'selected' ? (n ? `Share ${n} selected` : 'Create snapshot') : 'Create circuit';
   }
 }
 
 function knModeHtml(): string {
   return `<fieldset class="kn-mode"><legend>Sharing preset</legend>
       <label><input type="radio" name="share_mode" value="live" ${knImportMode === 'live' ? 'checked' : ''}>
-        <span><b>Live team sharing (recommended)</b><small>Members share files and new facts automatically in seconds without restarting.</small></span></label>
+        <span><b>Live circuit (recommended)</b><small>Members share files and new facts automatically in seconds without restarting.</small></span></label>
       <label><input type="radio" name="share_mode" value="selected" ${knImportMode === 'selected' ? 'checked' : ''}>
         <span><b>One-time snapshot</b><small>Pick specific existing files or facts to share once. Nothing new is auto-learned from conversations.</small></span></label>
     </fieldset>`;
+}
+
+function knEditFactsHtml(c: KnCircle): string {
+  if (!c.facts.length) return '';
+  const members = (knData?.agents ?? []).filter((a) => knEditMembers.has(a.id));
+  const rows = c.facts.map((f) => {
+    const hidden = new Set(f.hidden_from ?? []);
+    const hiddenNames = members.filter((a) => hidden.has(a.id)).map((a) => a.name);
+    const visOpen = knFactVisOpen === f.id;
+    const chips = visOpen && members.length ? `<div class="kn-fact-vis">${members.map((a) => {
+      const isHidden = hidden.has(a.id);
+      return `<button type="button" class="kn-vis-chip${isHidden ? ' hidden' : ''}" data-kn-vis-agent="${esc(a.id)}" data-kn-vis-fact="${esc(f.id)}">${isHidden ? '🚫' : '✓'} ${esc(a.name)}</button>`;
+    }).join('')}</div>` : '';
+    return `<li class="kn-fact${hiddenNames.length ? ' has-hidden' : ''}">
+      <span class="kn-fact-text" dir="auto">${esc(f.fact)}</span>
+      <span class="kn-fact-meta">${f.by ? `learned by ${esc(f.by)}` : 'added by your team'}${hiddenNames.length ? ` · <span class="kn-fact-hidden">hidden from ${esc(hiddenNames.length <= 2 ? hiddenNames.join(', ') : `${hiddenNames.length} agents`)}</span>` : ''}</span>
+      <div class="kn-fact-actions">
+        ${members.length ? `<button type="button" class="kn-vis-btn${hiddenNames.length ? ' active' : ''}" data-kn-vis-toggle="${esc(f.id)}" aria-expanded="${visOpen ? 'true' : 'false'}">${hiddenNames.length ? `Hidden (${hiddenNames.length})` : 'Hide'}</button>` : ''}
+        <button type="button" class="kn-doc-x" data-kn-forget="${esc(f.id)}" aria-label="Forget this" title="Delete for all agents">✕</button>
+      </div>
+      ${chips}
+    </li>`;
+  }).join('');
+  const factsLabel = c.facts_total > c.facts.length
+    ? `showing newest ${c.facts.length} of ${c.facts_total}`
+    : `${c.facts_total}`;
+  return `<div class="kn-edit-facts" id="kn-edit-facts-wrap">
+    <h4>Already shared facts (${factsLabel}) <span class="muted small">· toggle who can see each fact</span></h4>
+    <ul class="kn-facts">${rows}</ul>
+  </div>`;
+}
+
+function knOpenCircuitDialog(mode: 'new' | string, srcId?: string, dstId?: string): void {
+  if (!knData) return;
+  knResetImport();
+  knConnectFrom = null;
+  knPointerPos = null;
+  knHoverTarget = null;
+  if (mode === 'new' && srcId && dstId) {
+    knConnectSource = srcId;
+    knConnectTarget = dstId;
+    knEditCircle = 'new';
+    knEditMembers.add(srcId);
+    knEditMembers.add(dstId);
+    renderKnMap();
+    renderKnCircleForm();
+    const dlg = document.getElementById('kn-circle-dialog') as HTMLDialogElement | null;
+    if (dlg && !dlg.open) dlg.showModal();
+    knOpenAgent(srcId);
+    return;
+  }
+  const c = knData.circles.find((x) => x.id === mode);
+  if (!c) return;
+  knConnectSource = null;
+  knConnectTarget = null;
+  knEditCircle = c.id;
+  c.agents.forEach((a) => knEditMembers.add(a.id));
+  renderKnMap();
+  renderKnCircleForm();
+  const dlg = document.getElementById('kn-circle-dialog') as HTMLDialogElement | null;
+  if (dlg && !dlg.open) dlg.showModal();
+}
+
+function knCloseCircuitDialog(): void {
+  const dlg = document.getElementById('kn-circle-dialog') as HTMLDialogElement | null;
+  knResetImport();
+  knEditCircle = null;
+  knConnectFrom = null;
+  knConnectSource = null;
+  knConnectTarget = null;
+  knPointerPos = null;
+  knHoverTarget = null;
+  if (dlg && dlg.open) dlg.close();
+  showKnError(null);
+  renderKnMap();
 }
 
 function renderKnCircleForm(): void {
   const f = $<HTMLFormElement>('#kn-circle-form');
   const d = knData;
   if (!d || knEditCircle === null) {
-    f.hidden = true;
     f.innerHTML = '';
     return;
   }
   const c = knEditCircle === 'new' ? null : d.circles.find((x) => x.id === knEditCircle) ?? null;
-  const members = new Set((c?.agents ?? []).map((a) => a.id));
   const color = c?.color ?? d.colors[d.circles.length % d.colors.length] ?? 'violet';
-  f.hidden = false;
-  f.innerHTML = `<h3>${c ? `Edit “${esc(c.name)}”` : 'New knowledge circle'}</h3>
+  const srcAgent = !c && knConnectSource ? d.agents.find((a) => a.id === knConnectSource) ?? null : null;
+  const dstAgent = !c && knConnectTarget ? d.agents.find((a) => a.id === knConnectTarget) ?? null : null;
+  const defaultName = srcAgent && dstAgent ? `${srcAgent.name} → ${dstAgent.name}`.slice(0, 40) : '';
+  const sharedExisting = !c && srcAgent && dstAgent
+    ? d.circles.filter((x) => x.agents.some((m) => m.id === srcAgent.id) && x.agents.some((m) => m.id === dstAgent.id))
+    : [];
+  const routeBadge = srcAgent && dstAgent
+    ? `<div class="kn-route-badge" style="--kn-c:${knColor(color)}">
+        <span class="kn-route-node src" dir="auto">${esc(srcAgent.name)}</span>
+        <span class="kn-route-arrow" aria-hidden="true">━━▶</span>
+        <span class="kn-route-node dst" dir="auto">${esc(dstAgent.name)}</span>
+      </div>`
+    : '';
+  const existingNote = sharedExisting.length
+    ? `<div class="kn-existing-link">
+        <span>Already connected in <b>${esc(sharedExisting[0].name)}</b>${sharedExisting.length > 1 ? ` +${sharedExisting.length - 1} more` : ''}.</span>
+        <button type="button" class="btn small" data-kn-edit="${esc(sharedExisting[0].id)}">Edit existing</button>
+      </div>`
+    : '';
+  f.innerHTML = `<div class="kn-dialog-head">
+      <div class="kn-dialog-head-text">
+        <h3>${c ? `Configure “${esc(c.name)}”` : 'Configure new circuit'}</h3>
+        ${routeBadge}
+      </div>
+      <button type="button" class="kn-doc-x" data-kn-cancel aria-label="Close">✕</button>
+    </div>
+    <p class="error" id="kn-dlg-err" hidden></p>
+    ${existingNote}
     <div class="kn-form-row">
-      <label>Name<input name="name" required minlength="2" maxlength="40" value="${esc(c?.name ?? '')}" placeholder="e.g. Front desk"></label>
+      <label>Circuit name<input name="name" dir="auto" required minlength="2" maxlength="40" value="${esc(c?.name ?? defaultName)}" placeholder="e.g. Sales → Support"></label>
       <fieldset class="kn-colors"><legend>Colour</legend>${d.colors.map((k) => `<label class="kn-swatch" style="--kn-c:${knColor(k)}">
         <input type="radio" name="color" value="${esc(k)}" ${k === color ? 'checked' : ''}><span aria-label="${esc(k)}"></span></label>`).join('')}</fieldset>
     </div>
     ${c ? '' : knModeHtml()}
-    <fieldset class="kn-pick"><legend>Agents in this circle${c ? '' : ` <span class="kn-import-count" id="kn-import-count">${knSelectedText()}</span>`}</legend>
-      ${d.agents.map((a) => `<label class="kn-pick-opt${!c && knImportAgent === a.id ? ' kn-pick-active' : ''}" ${c ? '' : `data-kn-member="${esc(a.id)}"`}><input type="checkbox" name="agents" value="${esc(a.id)}" ${members.has(a.id) ? 'checked' : ''}>
-        <span><b>${esc(a.name)}</b><small>${esc(a.job)}</small></span>${c ? '' : `<button type="button" class="link-btn small" data-kn-browse-agent="${esc(a.id)}">Browse</button><em class="kn-pick-cnt" ${knAgentBadgeText(a.id) ? '' : 'hidden'}>${knAgentBadgeText(a.id)}</em>`}</label>`).join('') || '<p class="muted small">No agents yet.</p>'}
+    <fieldset class="kn-pick"><legend>Agents in this circuit${c ? '' : ` <span class="kn-import-count" id="kn-import-count">${knSelectedText()}</span>`}</legend>
+      ${d.agents.map((a) => {
+        const isSrc = !c && knConnectSource === a.id;
+        const isDst = !c && knConnectTarget === a.id;
+        const roleTag = isSrc ? '<em class="kn-role-tag src">Source</em>' : isDst ? '<em class="kn-role-tag dst">Target</em>' : '';
+        return `<label class="kn-pick-opt${!c && knImportAgent === a.id ? ' kn-pick-active' : ''}" ${c ? '' : `data-kn-member="${esc(a.id)}"`}><input type="checkbox" name="agents" value="${esc(a.id)}" ${knEditMembers.has(a.id) ? 'checked' : ''}>
+          <span><b>${esc(a.name)}</b><small>${esc(a.job)}</small></span>${roleTag}${c ? '' : `<button type="button" class="link-btn small" data-kn-browse-agent="${esc(a.id)}">Browse</button><em class="kn-pick-cnt" ${knAgentBadgeText(a.id) ? '' : 'hidden'}>${knAgentBadgeText(a.id)}</em>`}</label>`;
+      }).join('') || '<p class="muted small">No agents yet.</p>'}
     </fieldset>
-    ${c ? '' : `<p class="muted small kn-import-sub">Check the agents to include in the circle. Click <b>Browse</b> on any agent to pick specific files or facts to import.</p>
+    ${c ? knEditFactsHtml(c) : `<p class="muted small kn-import-sub">Pick files or facts to share — use <b>Hide</b> on any fact to hide it from specific agents in this circuit. Click <b>Browse</b> to switch agents.</p>
     <div id="kn-import-panel-wrap">${knImportPanelHtml(d)}</div>`}
     <details id="kn-live-opts" class="kn-advanced" ${!c && knImportMode === 'selected' ? 'hidden' : (c ? ' open' : '')}>
       <summary class="muted small" style="cursor:pointer;margin:8px 0">Advanced sharing rules</summary>
       <label class="tog team-invite-tog"><input type="checkbox" name="pool" ${c ? (c.pool ? 'checked' : '') : 'checked'}>
-        <span>Members also share their own files with each other <small class="muted">(otherwise they only share the circle's files and know each other)</small></span></label>
+        <span>Members also share their own files with each other <small class="muted">(otherwise they only share the circuit's files and know each other)</small></span></label>
       <label class="tog team-invite-tog"><input type="checkbox" name="memory" ${c ? (c.memory ? 'checked' : '') : 'checked'}>
         <span>🧠 Shared memory <small class="muted">(sync learned facts live between members, no restart)</small></span></label>
       ${c ? `<label class="tog team-invite-tog"><input type="checkbox" name="live" ${c.live !== false ? 'checked' : ''}>
@@ -6899,9 +7303,9 @@ function renderKnCircleForm(): void {
       </fieldset>
     </details>
     <div class="row-btns">
-      <button class="btn primary" type="submit">${c ? 'Save' : (knImportMode === 'selected' ? 'Share' : 'Create live circle')}</button>
+      <button class="btn primary" type="submit">${c ? 'Save changes' : (knImportMode === 'selected' ? 'Create snapshot' : 'Create circuit')}</button>
       <button class="btn" type="button" data-kn-cancel>Cancel</button>
-      ${c ? `<button class="btn kn-danger" type="button" data-kn-delete="${esc(c.id)}">Delete circle</button>` : ''}
+      ${c ? `<button class="btn kn-danger" type="button" data-kn-delete="${esc(c.id)}">Delete circuit</button>` : ''}
     </div>`;
   f.querySelector<HTMLInputElement>('input[name=name]')?.focus();
 }
@@ -6955,7 +7359,16 @@ async function knShowDoc(id: string): Promise<void> {
 }
 
 $('#kn-doc-close').addEventListener('click', () => $<HTMLDialogElement>('#kn-doc-dialog').close());
-$('#kn-new-circle').addEventListener('click', () => { knResetImport(); knEditCircle = 'new'; renderKnCircleForm(); });
+const knCircleDlg = document.getElementById('kn-circle-dialog') as HTMLDialogElement | null;
+if (knCircleDlg) {
+  knCircleDlg.addEventListener('cancel', (e) => {
+    e.preventDefault();
+    knCloseCircuitDialog();
+  });
+  knCircleDlg.addEventListener('click', (e) => {
+    if (e.target === knCircleDlg) knCloseCircuitDialog();
+  });
+}
 $('#kn-file').addEventListener('change', () => {
   const input = $<HTMLInputElement>('#kn-file');
   const files = Array.from(input.files ?? []);
@@ -6973,9 +7386,18 @@ $('#kn-circle-form').addEventListener('change', (e) => {
     knImportSyncUi(knData);
     return;
   }
-  if (input.name === 'agents' && knEditCircle === 'new') {
-    if (input.checked) knOpenAgent(input.value);
-    else if (knImportAgent === input.value) knOpenAgent(null);
+  if (input.name === 'agents') {
+    if (input.checked) knEditMembers.add(input.value);
+    else knEditMembers.delete(input.value);
+    if (knEditCircle === 'new') {
+      if (input.checked) knOpenAgent(input.value);
+      else if (knImportAgent === input.value) knOpenAgent(null);
+      else knImportSyncUi(knData);
+    } else {
+      const c = knData.circles.find((x) => x.id === knEditCircle);
+      const wrap = document.getElementById('kn-edit-facts-wrap');
+      if (c && wrap) wrap.outerHTML = knEditFactsHtml(c);
+    }
     return;
   }
   if (input.name === 'import_new') {
@@ -7005,39 +7427,145 @@ $('#kn-circle-form').addEventListener('submit', (e) => {
   const f = e.currentTarget as HTMLFormElement;
   const data = new FormData(f);
   const editing = knEditCircle && knEditCircle !== 'new' ? knEditCircle : null;
+  const memberIds = data.getAll('agents').map(String);
+  const memberSet = new Set(memberIds);
   const body: Record<string, unknown> = {
     name: String(data.get('name') ?? ''), color: String(data.get('color') ?? 'violet'),
-    pool: data.get('pool') === 'on', memory: data.get('memory') === 'on', memory_personal: data.get('memory_personal') === 'yes', agents: data.getAll('agents').map(String),
+    pool: data.get('pool') === 'on', memory: data.get('memory') === 'on', memory_personal: data.get('memory_personal') === 'yes', agents: memberIds,
   };
   if (editing) body.live = data.get('live') === 'on';
   else if (knImportMode === 'selected') {
     // Only what was ticked: the facts are shared (memory on) but nothing new is learned (not live).
     Object.assign(body, {pool: false, memory: true, live: false});
     if (!knImportSelected.size && !knImportDocs.size && !knImportNew.size) {
-      showKnError('Tick at least one file or fact to share, or choose “Live team sharing”.');
+      showKnError('Tick at least one file or fact to share, or choose “Live circuit”.');
       return;
     }
   } else body.live = true;
-  if (!editing && knImportSelected.size > 0) body.import_memory_ids = Array.from(knImportSelected);
+  if (!editing && knImportSelected.size > 0) {
+    body.import_memory_ids = Array.from(knImportSelected);
+    const hiddenOverrides: Record<string, string[]> = {};
+    knImportSelected.forEach((mid) => {
+      const h = knImportHidden.get(mid);
+      if (h) hiddenOverrides[mid] = Array.from(h).filter((aid) => memberSet.has(aid));
+    });
+    if (Object.keys(hiddenOverrides).length > 0) body.import_hidden_from = hiddenOverrides;
+  }
   if (!editing && knImportDocs.size > 0) body.import_doc_ids = Array.from(knImportDocs);
   if (!editing && knImportNew.size > 0) {
-    body.new_facts = Array.from(knImportNew.values());
+    body.new_facts = Array.from(knImportNew.entries()).map(([k, nf]) => ({
+      ...nf,
+      hidden_from: Array.from(knImportNewHidden.get(k) ?? []).filter((aid) => memberSet.has(aid)),
+    }));
     // A personal fact needs a circle that may keep what people say about themselves.
-    if (Array.from(knImportNew.values()).some((f) => f.personal)) body.memory_personal = true;
+    if (Array.from(knImportNew.values()).some((nf) => nf.personal)) body.memory_personal = true;
   }
   const btn = f.querySelector<HTMLButtonElement>('button[type=submit]');
   if (btn) btn.disabled = true;
   void api(editing ? `/knowledge/circles/${encodeURIComponent(editing)}` : '/knowledge/circles', {method: editing ? 'PATCH' : 'POST', body})
-    .then(async () => { knResetImport(); knEditCircle = null; await loadKnowledge(); })
+    .then(async () => { knCloseCircuitDialog(); await loadKnowledge(); })
     .catch((err) => { showKnError((err as Error).message); if (btn) btn.disabled = false; });
 });
 
 const knView = $('#view-knowledge');
+const knStage = document.getElementById('kn-stage');
+if (knStage) {
+  knStage.addEventListener('pointermove', (e) => {
+    if (!knConnectFrom) return;
+    const rect = knStage.getBoundingClientRect();
+    knPointerPos = {x: e.clientX - rect.left, y: e.clientY - rect.top};
+    const hoveredNode = (e.target as HTMLElement).closest<HTMLElement>('.kn-node-card');
+    const hid = hoveredNode?.dataset.knNode ?? null;
+    knHoverTarget = hid && hid !== knConnectFrom ? hid : null;
+    knUpdatePreviewWire();
+  });
+}
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && currentView === 'knowledge' && knConnectFrom && knEditCircle === null) {
+    knCancelConnect();
+  }
+});
+knView.addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter' && e.key !== ' ') return;
+  const node = (e.target as HTMLElement).closest<HTMLElement>('.kn-node-card');
+  if (!node || (e.target as HTMLElement).closest('.kn-node-ft')) return;
+  e.preventDefault();
+  node.click();
+});
+knView.addEventListener('mouseover', (e) => {
+  const el = e.target as HTMLElement;
+  const cid = el.closest<HTMLElement>('[data-kn-wire-circle]')?.dataset.knWireCircle
+    ?? el.closest<HTMLElement>('[data-kn-leg-circle]')?.dataset.knLegCircle
+    ?? null;
+  if (cid !== knHoverCircle) {
+    knHoverCircle = cid;
+    knApplyWireHighlight();
+  }
+});
+knView.addEventListener('mouseleave', () => {
+  if (knHoverCircle !== null) {
+    knHoverCircle = null;
+    knApplyWireHighlight();
+  }
+});
 knView.addEventListener('click', (e) => {
   const el = e.target as HTMLElement;
   const hit = <T extends HTMLElement = HTMLElement>(sel: string): T | null => el.closest<T>(sel);
-  if (hit('[data-kn-new]')) { knResetImport(); knEditCircle = 'new'; renderKnCircleForm(); return; }
-  if (hit('[data-kn-cancel]')) { knResetImport(); knEditCircle = null; renderKnCircleForm(); return; }
+  if (hit('[data-kn-cancel-connect]')) { knCancelConnect(); return; }
+  if (hit('[data-kn-cancel]')) { knCloseCircuitDialog(); return; }
+  // Fine Tuning quick jump button on a node card (never triggers click-to-connect).
+  const ftFocus = hit('.kn-node-ft[data-kn-focus]');
+  if (ftFocus) {
+    e.stopPropagation();
+    const aid = ftFocus.dataset.knFocus ?? '';
+    if (aid && ftData?.agents.some((a) => a.id === aid)) {
+      ftAgentId = aid;
+      ftRunId = null;
+      resetFtTransient();
+      try { localStorage.setItem('ft-agent-id', aid); } catch { /* ignore */ }
+      void syncFtRun(false).then(() => renderFineTuning());
+    }
+    document.getElementById('kn-ft-section')?.scrollIntoView({block: 'start', behavior: 'smooth'});
+    return;
+  }
+  // Clicking an existing wire or legend item opens that circuit's configuration.
+  const wireHit = hit('[data-kn-wire-circle]') ?? hit('[data-kn-leg-circle]');
+  if (wireHit && knData) {
+    const cid = wireHit.dataset.knWireCircle ?? wireHit.dataset.knLegCircle ?? '';
+    knCancelConnect();
+    if (cid && knData.can_manage_circles) knOpenCircuitDialog(cid);
+    return;
+  }
+  // Click-to-connect agent node cards (NO drag-and-drop).
+  const nodeHit = hit('.kn-node-card[data-kn-node]');
+  if (nodeHit && knData) {
+    const id = nodeHit.dataset.knNode ?? '';
+    if (!knData.can_manage_circles) return;
+    if (knData.agents.length < 2) {
+      showKnError('Create a second agent with Agent Father to connect a knowledge arrow.');
+      return;
+    }
+    showKnError(null);
+    if (!knConnectFrom) {
+      knConnectFrom = id;
+      const p = knNodeLayout.get(id);
+      knPointerPos = p ? {x: p.x + p.w / 2 + 54, y: p.y} : null;
+      knHoverTarget = null;
+      renderKnMap();
+      return;
+    }
+    if (knConnectFrom === id) {
+      knCancelConnect();
+      return;
+    }
+    knOpenCircuitDialog('new', knConnectFrom, id);
+    return;
+  }
+  // Clicking empty space on the canvas cancels an active arrow.
+  if (knConnectFrom && el.closest('#kn-stage') && !el.closest('.kn-node-card') && !el.closest('.kn-wire-group')) {
+    knCancelConnect();
+    return;
+  }
   // Clear separation: clicking "Browse" opens what an agent knows; clicking the card toggles membership cleanly.
   const browseAgent = hit('[data-kn-browse-agent]');
   if (browseAgent && knData) {
@@ -7045,6 +7573,43 @@ knView.addEventListener('click', (e) => {
     e.stopPropagation();
     const id = browseAgent.dataset.knBrowseAgent ?? '';
     knOpenAgent(knImportAgent === id ? null : id);
+    return;
+  }
+  // Inline Hide/Show visibility controls inside circuit creation config.
+  const impVisToggle = hit('[data-kn-import-vis-toggle]');
+  if (impVisToggle && knData) {
+    e.preventDefault();
+    e.stopPropagation();
+    const key = impVisToggle.dataset.knImportVisToggle ?? '';
+    knImportVisOpen = knImportVisOpen === key ? null : key;
+    knImportSyncUi(knData);
+    return;
+  }
+  const impVisChip = hit('[data-kn-import-vis-agent]');
+  if (impVisChip && knData) {
+    e.preventDefault();
+    e.stopPropagation();
+    const kind = impVisChip.dataset.knImportVisKind ?? '';
+    const itemId = impVisChip.dataset.knImportVisId ?? '';
+    const aid = impVisChip.dataset.knImportVisAgent ?? '';
+    if (!itemId || !aid) return;
+    if (kind === 'mem') {
+      // Auto-select the fact if user customizes its visibility.
+      knImportSelected.add(itemId);
+      const set = knImportHidden.get(itemId) ?? new Set<string>();
+      if (set.has(aid)) set.delete(aid); else set.add(aid);
+      knImportHidden.set(itemId, set);
+    } else if (kind === 'new') {
+      if (!knImportNew.has(itemId)) {
+        const [srcAid, ...rest] = itemId.split('|');
+        const rec = knRecalledOf(srcAid).find((f) => `${srcAid}|${f.fact}` === itemId);
+        knImportNew.set(itemId, {fact: rest.join('|'), agent_id: srcAid, personal: !!rec?.personal});
+      }
+      const set = knImportNewHidden.get(itemId) ?? new Set<string>();
+      if (set.has(aid)) set.delete(aid); else set.add(aid);
+      knImportNewHidden.set(itemId, set);
+    }
+    knImportSyncUi(knData);
     return;
   }
   // "Read <agent>'s conversations": the agent lists what it learned.
@@ -7079,13 +7644,13 @@ knView.addEventListener('click', (e) => {
     return;
   }
   const edit = hit('[data-kn-edit]');
-  if (edit) { knEditCircle = edit.dataset.knEdit ?? null; renderKnCircleForm(); $('#kn-circle-form').scrollIntoView({block: 'nearest', behavior: 'smooth'}); return; }
+  if (edit) { knOpenCircuitDialog(edit.dataset.knEdit ?? ''); return; }
   const del = hit('[data-kn-delete]');
   if (del) {
     const c = knData?.circles.find((x) => x.id === del.dataset.knDelete);
-    if (c && confirm(`Delete the circle “${c.name}” and its shared files? The agents keep their own files.`)) {
+    if (c && confirm(`Delete the circuit “${c.name}” and its shared files? The agents keep their own files.`)) {
       void api(`/knowledge/circles/${encodeURIComponent(c.id)}`, {method: 'DELETE'})
-        .then(async () => { knEditCircle = null; await loadKnowledge(); })
+        .then(async () => { knCloseCircuitDialog(); await loadKnowledge(); })
         .catch((err) => showKnError((err as Error).message));
     }
     return;
@@ -7110,6 +7675,11 @@ knView.addEventListener('click', (e) => {
     const fid = visToggle.dataset.knVisToggle ?? '';
     knFactVisOpen = knFactVisOpen === fid ? null : fid;
     renderKnCircles();
+    if (knEditCircle && knEditCircle !== 'new' && knData) {
+      const c = knData.circles.find((x) => x.id === knEditCircle);
+      const wrap = document.getElementById('kn-edit-facts-wrap');
+      if (c && wrap) wrap.outerHTML = knEditFactsHtml(c);
+    }
     return;
   }
   const visAgent = hit<HTMLButtonElement>('[data-kn-vis-agent]');
@@ -7120,19 +7690,29 @@ knView.addEventListener('click', (e) => {
     if (!factObj || !aid) return;
     const prev = [...(factObj.hidden_from ?? [])];
     const next = prev.includes(aid) ? prev.filter((x) => x !== aid) : [...prev, aid];
+    const syncEditWrap = (): void => {
+      if (knEditCircle && knEditCircle !== 'new' && knData) {
+        const c = knData.circles.find((x) => x.id === knEditCircle);
+        const wrap = document.getElementById('kn-edit-facts-wrap');
+        if (c && wrap) wrap.outerHTML = knEditFactsHtml(c);
+      }
+    };
     // Optimistic update for instant feel; rollback on error.
     factObj.hidden_from = next;
     renderKnCircles();
+    syncEditWrap();
     void api<{ok: boolean; hidden_from: string[]}>(`/knowledge/memories/${encodeURIComponent(fid)}`, {method: 'PATCH', body: {hidden_from: next}})
       .then((res) => {
         factObj.hidden_from = res.hidden_from;
         showKnError(null);
         renderKnCircles();
+        syncEditWrap();
       })
       .catch((err) => {
         factObj.hidden_from = prev;
         showKnError((err as Error).message);
         renderKnCircles();
+        syncEditWrap();
       });
     return;
   }
@@ -7141,7 +7721,23 @@ knView.addEventListener('click', (e) => {
     const fid = forget.dataset.knForget ?? '';
     if (knFactVisOpen === fid) knFactVisOpen = null;
     void api(`/knowledge/memories/${encodeURIComponent(fid)}`, {method: 'DELETE'})
-      .then(loadKnowledge).catch((err) => showKnError((err as Error).message));
+      .then(async () => {
+        if (knData) {
+          for (const c of knData.circles) {
+            const before = c.facts.length;
+            c.facts = c.facts.filter((f) => f.id !== fid);
+            if (c.facts.length < before) c.facts_total = Math.max(0, c.facts_total - 1);
+          }
+          renderKnCircles();
+          if (knEditCircle && knEditCircle !== 'new') {
+            const c = knData.circles.find((x) => x.id === knEditCircle);
+            const wrap = document.getElementById('kn-edit-facts-wrap');
+            if (c && wrap) wrap.outerHTML = knEditFactsHtml(c);
+          }
+        }
+        await loadKnowledge();
+      })
+      .catch((err) => showKnError((err as Error).message));
     return;
   }
   const memOn = hit('[data-kn-memory-on]');
@@ -7224,7 +7820,7 @@ window.addEventListener('resize', () => { if (currentView === 'knowledge') rende
 // New facts arrive on their own (shared memory): refresh the page while it is open and idle.
 setInterval(() => {
   const typing = knView.contains(document.activeElement) && /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName ?? '');
-  if (currentView === 'knowledge' && !document.hidden && knEditCircle === null && knNoteOpen === null && knFactVisOpen === null && knBusy.size === 0 && !typing) {
+  if (currentView === 'knowledge' && !document.hidden && knEditCircle === null && knConnectFrom === null && knNoteOpen === null && knFactVisOpen === null && knBusy.size === 0 && !typing) {
     void loadKnowledge();
   }
 }, 20000);
