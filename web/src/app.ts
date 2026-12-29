@@ -6377,7 +6377,7 @@ interface KnAgent {
 interface KnFact { id: string; fact: string; by: string | null; hidden_from?: string[]; created_at: string }
 interface KnCircle {
   id: string; name: string; color: string; pool: boolean; memory: boolean; memory_personal: boolean; live?: boolean; agents: {id: string; name: string}[]; docs: KnDoc[];
-  facts: KnFact[]; facts_total: number; sync?: {synced: number; pending: number; error: number};
+  facts: KnFact[]; facts_total: number; sync?: {synced: number; pending: number; offline?: number; error: number};
 }
 interface KnOverview {
   circles: KnCircle[]; agents: KnAgent[]; can_manage_circles: boolean; budget: number; colors: string[];
@@ -6396,7 +6396,7 @@ const knImportSelected = new Set<string>(); // shared memory fact ids to copy in
 let knImportAgent: string | null = null; // agent id whose known facts are currently expanded
 let knImportFilter = '';
 const knImportDocs = new Set<string>(); // knowledge file ids to copy into a newly created circle
-let knImportMode: 'selected' | 'live' = 'selected'; // share only what is ticked, or everything live
+let knImportMode: 'selected' | 'live' = 'live'; // live team sharing by default, or one-time snapshot
 /** What each agent knows (loaded when its chip is clicked). */
 interface KnKnown {
   facts: {id: string; fact: string; by: string | null; circle: string; color: string; personal: boolean}[];
@@ -6415,7 +6415,7 @@ const knResetImport = (): void => {
   knRecall.clear();
   knImportAgent = null;
   knImportFilter = '';
-  knImportMode = 'selected';
+  knImportMode = 'live';
   knKnown.clear();
 };
 const knBusy = new Map<string, string>(); // target -> what is happening
@@ -6475,13 +6475,13 @@ function renderKnSync(): void {
   const names = stale.map((a) => esc(a.name)).join(', ');
   box.hidden = false;
   box.innerHTML = `<span class="kn-sync-ico" aria-hidden="true">🧠</span>
-    <div><b>${stale.length === 1 ? '1 agent has' : `${stale.length} agents have`} new knowledge to learn:</b> ${names}.
+    <div><b>${stale.length === 1 ? '1 agent has' : `${stale.length} agents have`} new knowledge to sync:</b> ${names}.
       <div class="muted small">${running.length > 0
-        ? 'They restart for a few seconds to learn it. Conversations and memory are kept.'
+        ? 'Updates running agents live right away — no restart needed.'
         : learning.length > 0
-          ? 'Learning it now: this takes a few seconds.'
-          : 'They are switched off or failed: they will learn it when they are switched on again.'}</div></div>
-    ${running.length > 0 ? `<button class="btn primary small" type="button" data-kn-sync>Teach them now</button>` : ''}`;
+          ? 'Syncing now: this takes a few seconds.'
+          : 'They are switched off or failed: they will receive it automatically when started.'}</div></div>
+    ${running.length > 0 ? `<button class="btn primary small" type="button" data-kn-sync>Sync now</button>` : ''}`;
 }
 
 /** A constellation: agents on a ring, one coloured line per pair of agents sharing a circle. */
@@ -6633,15 +6633,20 @@ function knMemoryBlock(c: KnCircle, manage: boolean): string {
     </li>`;
   }).join('');
   const sync = c.sync;
-  const syncBadge = sync && (sync.pending > 0 || sync.error > 0)
-    ? `<span class="kn-badge ${sync.error > 0 ? 'bad' : 'warn'}">${sync.error > 0 ? `${sync.error} retrying` : `syncing ${sync.pending}`}</span>`
-    : (c.live === false ? '<span class="kn-badge">selected only</span>' : `<span class="kn-live">live</span>`);
+  const offlineCount = sync?.offline ?? 0;
+  const syncBadge = sync && sync.error > 0
+    ? `<span class="kn-badge bad">${sync.error} retrying</span>`
+    : sync && sync.pending > 0
+      ? `<span class="kn-badge warn">syncing ${sync.pending}</span>`
+      : offlineCount > 0
+        ? `<span class="kn-badge" title="Stopped agents sync automatically when switched on">${offlineCount} offline</span>`
+        : (c.live === false ? '<span class="kn-badge">snapshot</span>' : '<span class="kn-live">live</span>');
   return `<div class="kn-memory">
-    <h4>🧠 Shared memory ${syncBadge}${manage && sync && (sync.pending > 0 || sync.error > 0) ? ` <button type="button" class="link-btn small" data-kn-circle-sync="${esc(c.id)}">Retry sync</button>` : ''}</h4>
+    <h4>🧠 Shared memory ${syncBadge}${manage && sync && sync.error > 0 ? ` <button type="button" class="link-btn small" data-kn-circle-sync="${esc(c.id)}">Retry sync</button>` : ''}</h4>
     <p class="small kn-mem-scope">${c.memory_personal ? '👥 Internal team: also what people say about themselves' : '🏢 Business knowledge only (nothing personal about customers)'}</p>
     <p class="muted small">${c.live === false
-      ? 'Only the facts and files chosen for this circle are shared with its members; nothing new is learned from conversations.'
-      : `What ${c.agents.length > 1 ? 'these agents learn' : 'this agent learns'} in conversations is shared asynchronously with the others in parallel within seconds, without restarting them.`}</p>
+      ? 'Snapshot mode: only the facts and files chosen for this circle are shared; nothing new is learned from conversations.'
+      : `Live mode: what ${c.agents.length > 1 ? 'these agents learn' : 'this agent learns'} in conversations syncs to the others in seconds without restarting.`}</p>
     <ul class="kn-facts">${facts || '<li class="muted small">Nothing learned yet. Talk to one of these agents: the others will know it soon.</li>'}</ul>
     ${c.facts_total > c.facts.length ? `<p class="muted small">… and ${c.facts_total - c.facts.length} older facts.</p>` : ''}
     ${manage ? `<form class="kn-fact-form" data-kn-fact-form="${esc(c.id)}">
@@ -6651,7 +6656,29 @@ function knMemoryBlock(c: KnCircle, manage: boolean): string {
 }
 
 function renderKnAgents(): void {
-  // Replaced by the embedded Fine Tuning section (#kn-ft-section) below Circles.
+  const box = document.getElementById('kn-own-files');
+  if (!box || !knData) return;
+  const withDocs = knData.agents.filter((a) => a.docs.length > 0);
+  if (withDocs.length === 0) {
+    box.innerHTML = '';
+    return;
+  }
+  box.innerHTML = `<section class="panel kn-own-panel" style="margin-top:16px">
+    <div class="kn-map-head">
+      <h3>Agent knowledge files <span class="muted small">(${withDocs.reduce((n, a) => n + a.docs.length, 0)})</span></h3>
+      <p class="muted small">Files attached directly to an agent (including files shared from Fine Tuning). Agents in a pooling circle share these live with teammates.</p>
+    </div>
+    <div class="kn-grid">
+      ${withDocs.map((a) => `<article class="panel kn-card" style="--kn-c:#7ab0ff">
+        <header class="kn-card-head">
+          <span class="state-dot ${esc(a.state)}" aria-hidden="true"></span>
+          <h3>${esc(a.name)}</h3>
+          <span class="muted small">${esc(knChars(a.used))}</span>
+        </header>
+        <ul class="kn-docs">${a.docs.map((doc) => knDocRow(doc, true, a.learns.find((l) => l.id === doc.id))).join('')}</ul>
+      </article>`).join('')}
+    </div>
+  </section>`;
 }
 
 /** What an agent knows, once loaded (null while loading or if it failed). */
@@ -6818,16 +6845,16 @@ function knImportSyncUi(d: KnOverview): void {
   const share = document.querySelector<HTMLButtonElement>('#kn-circle-form button[type=submit]');
   if (share && knEditCircle === 'new') {
     const n = knImportDocs.size + knImportSelected.size + knImportNew.size;
-    share.textContent = knImportMode === 'selected' ? (n ? `Share ${n} selected` : 'Share') : 'Create and share live';
+    share.textContent = knImportMode === 'selected' ? (n ? `Share ${n} selected` : 'Share') : 'Create live circle';
   }
 }
 
 function knModeHtml(): string {
-  return `<fieldset class="kn-mode"><legend>What to share</legend>
-      <label><input type="radio" name="share_mode" value="selected" ${knImportMode === 'selected' ? 'checked' : ''}>
-        <span><b>Only what I select</b><small>Click an agent below, tick the files and facts you want, click another agent and tick more, then Share. Only those are shared; nothing new is learned automatically.</small></span></label>
+  return `<fieldset class="kn-mode"><legend>Sharing preset</legend>
       <label><input type="radio" name="share_mode" value="live" ${knImportMode === 'live' ? 'checked' : ''}>
-        <span><b>Everything, live</b><small>Members share all their files and everything they already know (also from their recent conversations), and what one learns from now on the others know within seconds.</small></span></label>
+        <span><b>Live team sharing (recommended)</b><small>Members share files and new facts automatically in seconds without restarting.</small></span></label>
+      <label><input type="radio" name="share_mode" value="selected" ${knImportMode === 'selected' ? 'checked' : ''}>
+        <span><b>One-time snapshot</b><small>Pick specific existing files or facts to share once. Nothing new is auto-learned from conversations.</small></span></label>
     </fieldset>`;
 }
 
@@ -6852,26 +6879,27 @@ function renderKnCircleForm(): void {
     ${c ? '' : knModeHtml()}
     <fieldset class="kn-pick"><legend>Agents in this circle${c ? '' : ` <span class="kn-import-count" id="kn-import-count">${knSelectedText()}</span>`}</legend>
       ${d.agents.map((a) => `<label class="kn-pick-opt${!c && knImportAgent === a.id ? ' kn-pick-active' : ''}" ${c ? '' : `data-kn-member="${esc(a.id)}"`}><input type="checkbox" name="agents" value="${esc(a.id)}" ${members.has(a.id) ? 'checked' : ''}>
-        <span><b>${esc(a.name)}</b><small>${esc(a.job)}</small></span>${c ? '' : `<em class="kn-pick-cnt" ${knAgentBadgeText(a.id) ? '' : 'hidden'}>${knAgentBadgeText(a.id)}</em>`}</label>`).join('') || '<p class="muted small">No agents yet.</p>'}
+        <span><b>${esc(a.name)}</b><small>${esc(a.job)}</small></span>${c ? '' : `<button type="button" class="link-btn small" data-kn-browse-agent="${esc(a.id)}">Browse</button><em class="kn-pick-cnt" ${knAgentBadgeText(a.id) ? '' : 'hidden'}>${knAgentBadgeText(a.id)}</em>`}</label>`).join('') || '<p class="muted small">No agents yet.</p>'}
     </fieldset>
-    ${c ? '' : `<p class="muted small kn-import-sub">Click an agent to add it to the circle and see everything it knows (files, shared facts, its conversations). Tick what to share, then click another agent. Click the open agent again to take it out.</p>
+    ${c ? '' : `<p class="muted small kn-import-sub">Check the agents to include in the circle. Click <b>Browse</b> on any agent to pick specific files or facts to import.</p>
     <div id="kn-import-panel-wrap">${knImportPanelHtml(d)}</div>`}
-    <div id="kn-live-opts" ${!c && knImportMode === 'selected' ? 'hidden' : ''}>
-    <label class="tog team-invite-tog"><input type="checkbox" name="pool" ${c ? (c.pool ? 'checked' : '') : 'checked'}>
-      <span>Members also share their own files with each other <small class="muted">(otherwise they only share the circle's files and know each other)</small></span></label>
-    <label class="tog team-invite-tog"><input type="checkbox" name="memory" ${c ? (c.memory ? 'checked' : '') : 'checked'}>
-      <span>🧠 Shared memory <small class="muted">(what one member learns in its conversations, the others know too: shared live, no restart)</small></span></label>
-    ${c ? `<label class="tog team-invite-tog"><input type="checkbox" name="live" ${c.live !== false ? 'checked' : ''}>
-      <span>🔴 Live <small class="muted">(keeps learning from conversations; off: only the facts and files already in the circle)</small></span></label>` : ''}
-    <fieldset class="kn-scope"><legend>What the shared memory keeps</legend>
-      <label><input type="radio" name="memory_personal" value="no" ${c?.memory_personal ? '' : 'checked'}>
-        <span><b>Business knowledge only</b><small>Prices, offers, hours, procedures, what the team decides. For agents that talk to customers: nothing a person says about themselves is shared.</small></span></label>
-      <label><input type="radio" name="memory_personal" value="yes" ${c?.memory_personal ? 'checked' : ''}>
-        <span><b>Everything, including what people say about themselves</b><small>For an internal team: “my favourite colour is blue” told to one agent, the others know it too.</small></span></label>
-    </fieldset>
-    </div>
+    <details id="kn-live-opts" class="kn-advanced" ${!c && knImportMode === 'selected' ? 'hidden' : (c ? ' open' : '')}>
+      <summary class="muted small" style="cursor:pointer;margin:8px 0">Advanced sharing rules</summary>
+      <label class="tog team-invite-tog"><input type="checkbox" name="pool" ${c ? (c.pool ? 'checked' : '') : 'checked'}>
+        <span>Members also share their own files with each other <small class="muted">(otherwise they only share the circle's files and know each other)</small></span></label>
+      <label class="tog team-invite-tog"><input type="checkbox" name="memory" ${c ? (c.memory ? 'checked' : '') : 'checked'}>
+        <span>🧠 Shared memory <small class="muted">(sync learned facts live between members, no restart)</small></span></label>
+      ${c ? `<label class="tog team-invite-tog"><input type="checkbox" name="live" ${c.live !== false ? 'checked' : ''}>
+        <span>🔴 Auto-learn from conversations <small class="muted">(off = snapshot only)</small></span></label>` : ''}
+      <fieldset class="kn-scope"><legend>Privacy scope</legend>
+        <label><input type="radio" name="memory_personal" value="no" ${c?.memory_personal ? '' : 'checked'}>
+          <span><b>Business knowledge only</b><small>Prices, hours, procedures, offers. Personal customer details are never shared.</small></span></label>
+        <label><input type="radio" name="memory_personal" value="yes" ${c?.memory_personal ? 'checked' : ''}>
+          <span><b>Internal team (includes personal preferences)</b><small>Also share what team members say about themselves.</small></span></label>
+      </fieldset>
+    </details>
     <div class="row-btns">
-      <button class="btn primary" type="submit">${c ? 'Save' : (knImportMode === 'selected' ? 'Share' : 'Create and share live')}</button>
+      <button class="btn primary" type="submit">${c ? 'Save' : (knImportMode === 'selected' ? 'Share' : 'Create live circle')}</button>
       <button class="btn" type="button" data-kn-cancel>Cancel</button>
       ${c ? `<button class="btn kn-danger" type="button" data-kn-delete="${esc(c.id)}">Delete circle</button>` : ''}
     </div>`;
@@ -6986,7 +7014,7 @@ $('#kn-circle-form').addEventListener('submit', (e) => {
     // Only what was ticked: the facts are shared (memory on) but nothing new is learned (not live).
     Object.assign(body, {pool: false, memory: true, live: false});
     if (!knImportSelected.size && !knImportDocs.size && !knImportNew.size) {
-      showKnError('Tick at least one file or fact to share, or choose “Everything, live”.');
+      showKnError('Tick at least one file or fact to share, or choose “Live team sharing”.');
       return;
     }
   } else body.live = true;
@@ -7010,21 +7038,13 @@ knView.addEventListener('click', (e) => {
   const hit = <T extends HTMLElement = HTMLElement>(sel: string): T | null => el.closest<T>(sel);
   if (hit('[data-kn-new]')) { knResetImport(); knEditCircle = 'new'; renderKnCircleForm(); return; }
   if (hit('[data-kn-cancel]')) { knResetImport(); knEditCircle = null; renderKnCircleForm(); return; }
-  // New circle: clicking an agent card adds it and opens what it knows; clicking the open one takes it out.
-  const member = knEditCircle === 'new' ? hit('.kn-pick-opt[data-kn-member]') : null;
-  if (member && knData) {
-    const input = member.querySelector<HTMLInputElement>('input[name=agents]');
-    if (!input || el === input) return; // the checkbox itself: its change event does it
+  // Clear separation: clicking "Browse" opens what an agent knows; clicking the card toggles membership cleanly.
+  const browseAgent = hit('[data-kn-browse-agent]');
+  if (browseAgent && knData) {
     e.preventDefault();
-    const id = member.dataset.knMember ?? '';
-    if (!input.checked) {
-      input.checked = true;
-      knOpenAgent(id);
-    } else if (knImportAgent !== id) knOpenAgent(id);
-    else {
-      input.checked = false;
-      knOpenAgent(null);
-    }
+    e.stopPropagation();
+    const id = browseAgent.dataset.knBrowseAgent ?? '';
+    knOpenAgent(knImportAgent === id ? null : id);
     return;
   }
   // "Read <agent>'s conversations": the agent lists what it learned.
@@ -7139,16 +7159,14 @@ knView.addEventListener('click', (e) => {
   const sync = hit<HTMLButtonElement>('[data-kn-sync]');
   if (sync) {
     sync.disabled = true;
-    sync.textContent = 'Teaching…';
+    sync.textContent = 'Syncing…';
     void api<{synced: string[]; skipped: {name: string; reason: string}[]}>('/knowledge/sync', {method: 'POST'})
       .then((r) => {
         showKnError(r.skipped.length ? `Not updated: ${r.skipped.map((x) => `${x.name} (${x.reason})`).join(', ')}` : null);
         void refresh();
-        // The agents restart; they are up to date once their new container is created.
-        for (const ms of [4000, 12000, 25000]) setTimeout(() => { if (currentView === 'knowledge') void loadKnowledge(); }, ms);
         return loadKnowledge();
       })
-      .catch((err) => { showKnError((err as Error).message); sync.disabled = false; sync.textContent = 'Teach them now'; });
+      .catch((err) => { showKnError((err as Error).message); sync.disabled = false; sync.textContent = 'Sync now'; });
     return;
   }
   const focus = hit('[data-kn-focus]');
@@ -8091,8 +8109,8 @@ async function ftShareDoc(runId: string, docId: string): Promise<void> {
   try {
     const res = await api<{doc: {title: string}; already_shared?: boolean}>(`/fine-tuning/runs/${encodeURIComponent(runId)}/docs/${encodeURIComponent(docId)}/share`, {method: 'POST'});
     showFtNotice(res.already_shared
-      ? `“${res.doc.title}” is already shared in this agent's circle files.`
-      : `“${res.doc.title}” copied to this agent's circle files. Use “Teach them now” at the top to sync teammates.`);
+      ? `“${res.doc.title}” is already shared in this agent's knowledge files.`
+      : `“${res.doc.title}” copied to this agent's knowledge files (shown under Circles) and queued for live sync to teammates.`);
     void loadKnowledge();
   } catch (e) {
     showFtError((e as Error).message);

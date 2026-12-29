@@ -25,9 +25,11 @@ const KNOWLEDGE_MEMORY_SHOW = 60;          // facts listed per circle on the pag
 const KNOWLEDGE_MEMORY_PROMPT_FACTS = 80;  // newest facts written into one agent's instructions
 const KNOWLEDGE_MEMORY_PROMPT_CHARS = 12000;
 const KNOWLEDGE_MEMORY_INDEX_FACTS = 500;  // facts indexed for query-relevant recall on Hermes
+const KNOWLEDGE_MEMORY_INDEX_CHARS = 110000; // hard ceiling kept below broker's 120,000-char limit
 const KNOWLEDGE_MEMORY_FACT_MAX = 300;
 const KNOWLEDGE_MEMORY_INTERVAL = 20;      // seconds between two reviews of the same agent (was 180)
 const KNOWLEDGE_MEMORY_QUIET = 8;          // seconds of silence before a conversation is reviewed (was 60)
+const KNOWLEDGE_MAX_REVIEWS_PER_TICK = 2;  // cap sequential LLM reviews so sync queue never stalls
 const KNOWLEDGE_SYNC_BATCH = 25;           // max agents pushed concurrently per drain cycle
 const KNOWLEDGE_SYNC_TIMEOUT = 20;         // per-agent broker timeout during parallel fan-out
 const KNOWLEDGE_SYNC_MAX_ATTEMPTS = 8;     // exponential backoff retries before pausing as error
@@ -496,62 +498,92 @@ function knowledge_for_agent(string $tenantId, string $agentId): ?array
 
 /**
  * Accessible Knowledge documents for one agent (own + circle shared + pooled teammate docs)
- * for live RAG retrieval without requiring a container restart.
+ * using scoped SQL so interactive messages never load unrelated tenant documents into RAM.
  * @return list<array{id: string, title: string, filename: string, source: string, content: string}>
  */
 function knowledge_docs_for_agent(string $tenantId, string $agentId): array
 {
-    $data = knowledge_tenant_data($tenantId);
-    $agents = $data['agents'];
-    if (!isset($agents[$agentId])) {
-        return [];
-    }
-    $myCircles = array_filter($data['circles'], fn($c) => in_array($agentId, $c['agent_ids'], true));
-    $candidates = [];
-    foreach ($data['docs'] as $d) {
-        if (($d['agent_id'] ?? '') === $agentId) {
-            $candidates[] = [$d, 'own'];
+    $circles = q(
+        'SELECT c.id, c.name, c.pool FROM knowledge_circles c
+         JOIN knowledge_circle_agents ca ON ca.circle_id = c.id
+         WHERE c.tenant_id=? AND ca.agent_id=? ORDER BY c.created_at',
+        $tenantId, $agentId
+    );
+    $circleIds = [];
+    $circleNames = [];
+    $poolCircleIds = [];
+    foreach ($circles as $c) {
+        $cid = (string)$c['id'];
+        $circleIds[] = $cid;
+        $circleNames[$cid] = (string)$c['name'];
+        if (knowledge_bool($c['pool'] ?? false)) {
+            $poolCircleIds[] = $cid;
         }
     }
-    foreach ($myCircles as $cid => $c) {
-        foreach ($data['docs'] as $d) {
-            if (($d['circle_id'] ?? '') === $cid) {
-                $candidates[] = [$d, "circle \"{$c['name']}\""];
-            }
-        }
-    }
-    $seenPeers = [];
-    foreach ($myCircles as $c) {
-        if (!$c['pool']) {
-            continue;
-        }
-        foreach ($c['agent_ids'] as $peer) {
-            if ($peer === $agentId || !isset($agents[$peer]) || isset($seenPeers[$peer])) {
-                continue;
-            }
-            $seenPeers[$peer] = true;
-            foreach ($data['docs'] as $d) {
-                if (($d['agent_id'] ?? '') === $peer) {
-                    $candidates[] = [$d, "teammate {$agents[$peer]['name']}"];
-                }
-            }
-        }
-    }
+
     $out = [];
     $seenIds = [];
-    foreach ($candidates as [$d, $source]) {
-        if (isset($seenIds[$d['id']])) {
-            continue;
+    $append = static function (array $d, string $source) use (&$out, &$seenIds): void {
+        $id = (string)($d['id'] ?? '');
+        if ($id === '' || isset($seenIds[$id])) {
+            return;
         }
-        $seenIds[$d['id']] = true;
+        $seenIds[$id] = true;
         $out[] = [
-            'id' => (string)$d['id'],
-            'title' => (string)$d['title'],
+            'id' => $id,
+            'title' => (string)($d['title'] ?? ''),
             'filename' => (string)($d['filename'] ?? ''),
             'source' => $source,
-            'content' => (string)$d['content'],
+            'content' => (string)($d['content'] ?? ''),
         ];
+    };
+
+    // 1. Agent's own files
+    foreach (q(
+        'SELECT id, agent_id, circle_id, title, filename, content, chars, created_at
+         FROM knowledge_docs WHERE tenant_id=? AND agent_id=? ORDER BY created_at',
+        $tenantId, $agentId
+    ) as $d) {
+        $append($d, 'own');
     }
+
+    // 2. Circle shared files
+    if ($circleIds !== []) {
+        $ph = implode(',', array_fill(0, count($circleIds), '?'));
+        foreach (q(
+            "SELECT id, agent_id, circle_id, title, filename, content, chars, created_at
+             FROM knowledge_docs WHERE tenant_id=? AND circle_id IN ($ph) ORDER BY created_at",
+            $tenantId, ...$circleIds
+        ) as $d) {
+            $cid = (string)($d['circle_id'] ?? '');
+            $append($d, 'circle "' . ($circleNames[$cid] ?? 'circle') . '"');
+        }
+    }
+
+    // 3. Teammates' pooled own files
+    if ($poolCircleIds !== []) {
+        $ph = implode(',', array_fill(0, count($poolCircleIds), '?'));
+        $peers = q(
+            "SELECT DISTINCT a.id, a.name FROM knowledge_circle_agents ca
+             JOIN agents a ON a.id = ca.agent_id
+             WHERE ca.tenant_id=? AND ca.circle_id IN ($ph) AND ca.agent_id <> ? AND a.state <> 'deleted'",
+            $tenantId, ...[...$poolCircleIds, $agentId]
+        );
+        if ($peers !== []) {
+            $peerNames = array_column($peers, 'name', 'id');
+            $peerIds = array_keys($peerNames);
+            $pph = implode(',', array_fill(0, count($peerIds), '?'));
+            foreach (q(
+                "SELECT id, agent_id, circle_id, title, filename, content, chars, created_at
+                 FROM knowledge_docs WHERE tenant_id=? AND agent_id IN ($pph) ORDER BY created_at",
+                $tenantId, ...$peerIds
+            ) as $d) {
+                $pid = (string)($d['agent_id'] ?? '');
+                $append($d, 'teammate ' . ($peerNames[$pid] ?? 'teammate'));
+            }
+        }
+    }
+
     return $out;
 }
 
@@ -604,8 +636,31 @@ function knowledge_overview(array $u): array
         ];
     }
     $facts = [];
-    foreach (q('SELECT m.id, m.circle_id, m.agent_id, m.fact, m.hidden_from, m.created_at, a.name AS agent_name FROM knowledge_memories m
-                LEFT JOIN agents a ON a.id = m.agent_id WHERE m.tenant_id=? ORDER BY m.created_at DESC', $u['tenant_id']) as $f) {
+    $factTotals = [];
+    try {
+        foreach (q('SELECT circle_id, count(*) AS n FROM knowledge_memories WHERE tenant_id=? GROUP BY circle_id', $u['tenant_id']) as $cnt) {
+            $factTotals[(string)$cnt['circle_id']] = (int)$cnt['n'];
+        }
+        $factRows = q(
+            'SELECT id, circle_id, agent_id, fact, hidden_from, created_at, agent_name FROM (
+                SELECT m.id, m.circle_id, m.agent_id, m.fact, m.hidden_from, m.created_at, a.name AS agent_name,
+                       ROW_NUMBER() OVER (PARTITION BY m.circle_id ORDER BY m.created_at DESC) AS rn
+                FROM knowledge_memories m
+                LEFT JOIN agents a ON a.id = m.agent_id
+                WHERE m.tenant_id=?
+             ) ranked WHERE rn <= ? ORDER BY created_at DESC',
+            $u['tenant_id'],
+            KNOWLEDGE_MEMORY_SHOW
+        );
+    } catch (Throwable) {
+        $factRows = q(
+            'SELECT m.id, m.circle_id, m.agent_id, m.fact, m.hidden_from, m.created_at, a.name AS agent_name
+             FROM knowledge_memories m LEFT JOIN agents a ON a.id = m.agent_id
+             WHERE m.tenant_id=? ORDER BY m.created_at DESC',
+            $u['tenant_id']
+        );
+    }
+    foreach ($factRows as $f) {
         $circleMembers = $data['circles'][$f['circle_id']]['agent_ids'] ?? [];
         $hidden = array_values(array_intersect(knowledge_hidden_ids($f['hidden_from'] ?? null), $circleMembers));
         $facts[$f['circle_id']][] = [
@@ -618,21 +673,27 @@ function knowledge_overview(array $u): array
         if (!$manager && !array_intersect($c['agent_ids'], array_keys($visible))) {
             continue;
         }
-        $syncCounts = ['synced' => 0, 'pending' => 0, 'error' => 0];
+        $syncCounts = ['synced' => 0, 'pending' => 0, 'offline' => 0, 'error' => 0];
         foreach ($c['agent_ids'] as $aid) {
+            $agentState = $data['agents'][$aid]['state'] ?? 'inactive';
+            $isRunning = in_array($agentState, ['active', 'unhealthy'], true);
             $sr = $syncRows[$aid] ?? null;
             if (!$sr || ($sr['status'] === 'synced' && (int)$sr['version'] <= (int)$sr['synced_version'])) {
                 $syncCounts['synced']++;
+            } elseif (!$isRunning) {
+                // Stopped/starting agents sync automatically when online — never show fake "syncing" or "retrying".
+                $syncCounts['offline']++;
             } elseif ($sr['status'] === 'error') {
                 $syncCounts['error']++;
             } else {
                 $syncCounts['pending']++;
             }
         }
+        $circleFacts = array_slice($facts[$cid] ?? [], 0, KNOWLEDGE_MEMORY_SHOW);
         $circlesOut[] = [
             'id' => $cid, 'name' => $c['name'], 'color' => $c['color'], 'pool' => $c['pool'], 'memory' => $c['memory'], 'memory_personal' => $c['memory_personal'],
             'live' => $c['live'],
-            'facts' => array_slice($facts[$cid] ?? [], 0, KNOWLEDGE_MEMORY_SHOW), 'facts_total' => count($facts[$cid] ?? []),
+            'facts' => $circleFacts, 'facts_total' => $factTotals[$cid] ?? count($facts[$cid] ?? []),
             'agents' => array_values(array_map(fn($id) => ['id' => $id, 'name' => $data['agents'][$id]['name']], $c['agent_ids'])),
             'docs' => array_values(array_map('knowledge_doc_out', array_filter($data['docs'], fn($d) => ($d['circle_id'] ?? '') === $cid))),
             'sync' => $syncCounts,
@@ -682,6 +743,28 @@ function knowledge_doc_input(array $b): array
     return [$title, $filename, $text];
 }
 
+/** Agent IDs affected when an own or circle knowledge document changes. */
+function knowledge_affected_agents_for_doc(string $tenantId, ?string $agentId, ?string $circleId): array
+{
+    if (!empty($circleId)) {
+        return knowledge_circle_member_ids([$circleId]);
+    }
+    if (empty($agentId)) {
+        return [];
+    }
+    $ids = [$agentId];
+    $poolCircles = q(
+        'SELECT c.id FROM knowledge_circles c
+         JOIN knowledge_circle_agents ca ON ca.circle_id = c.id
+         WHERE c.tenant_id=? AND ca.agent_id=? AND c.pool',
+        $tenantId, $agentId
+    );
+    if ($poolCircles !== []) {
+        $ids = array_merge($ids, knowledge_circle_member_ids(array_column($poolCircles, 'id')));
+    }
+    return array_values(array_unique(array_filter(array_map('strval', $ids))));
+}
+
 function knowledge_add_doc(array $u, ?string $agentId, ?string $circleId, array $b): array
 {
     if ($agentId !== null) {
@@ -703,7 +786,11 @@ function knowledge_add_doc(array $u, ?string $agentId, ?string $circleId, array 
         $id, $u['tenant_id'], $agentId, $circleId, $title, $filename, $text, mb_strlen($text), $u['id'] ?? null
     );
     $row = q1('SELECT id, agent_id, circle_id, title, filename, chars, created_at FROM knowledge_docs WHERE id=?', $id);
-    return ['doc' => knowledge_doc_out($row), 'preview' => mb_substr($text, 0, 400)];
+    $affected = knowledge_affected_agents_for_doc($u['tenant_id'], $agentId, $circleId);
+    if ($affected !== []) {
+        knowledge_enqueue_sync($u['tenant_id'], $affected, true);
+    }
+    return ['doc' => knowledge_doc_out($row), 'preview' => mb_substr($text, 0, 400), 'sync_queued' => count($affected)];
 }
 
 function knowledge_doc_row(array $u, string $docId): array
@@ -738,8 +825,12 @@ function knowledge_delete_doc(array $u, string $docId): array
     if (!empty($d['circle_id'])) {
         require_manager($u, 'remove files from a knowledge circle');
     }
+    $affected = knowledge_affected_agents_for_doc($u['tenant_id'], $d['agent_id'] ?: null, $d['circle_id'] ?: null);
     q('DELETE FROM knowledge_docs WHERE id=? AND tenant_id=?', $d['id'], $u['tenant_id']);
-    return ['ok' => true];
+    if ($affected !== []) {
+        knowledge_enqueue_sync($u['tenant_id'], $affected, true);
+    }
+    return ['ok' => true, 'sync_queued' => count($affected)];
 }
 
 function knowledge_circle_row(array $u, string $id): array
@@ -896,9 +987,20 @@ function knowledge_circle_create(array $u, array $b): array
         if ($importIds !== []) {
             $ph = implode(',', array_fill(0, count($importIds), '?'));
             $srcFacts = q(
-                "SELECT id, agent_id, fact, fact_key, personal FROM knowledge_memories WHERE tenant_id=? AND id IN ($ph) ORDER BY created_at ASC",
+                "SELECT id, agent_id, fact, fact_key, personal, hidden_from FROM knowledge_memories WHERE tenant_id=? AND id IN ($ph) ORDER BY created_at ASC",
                 $u['tenant_id'], ...$importIds
             );
+            $hasPersonal = false;
+            foreach ($srcFacts as $sf) {
+                if (knowledge_bool($sf['personal'] ?? false)) {
+                    $hasPersonal = true;
+                    break;
+                }
+            }
+            if ($hasPersonal && !$f['memory_personal']) {
+                q('UPDATE knowledge_circles SET memory_personal=true WHERE id=? AND tenant_id=?', $id, $u['tenant_id']);
+                $f['memory_personal'] = true;
+            }
             $seenKeys = [];
             foreach ($srcFacts as $sf) {
                 $fk = ($sf['fact_key'] ?? '') !== '' ? (string)$sf['fact_key'] : knowledge_fact_key((string)$sf['fact']);
@@ -908,11 +1010,14 @@ function knowledge_circle_create(array $u, array $b): array
                 if ($fk !== '') {
                     $seenKeys[$fk] = true;
                 }
+                // Preserve per-agent hide rules for any member carried into the new circle.
+                $hiddenCarry = array_values(array_intersect(knowledge_hidden_ids($sf['hidden_from'] ?? null), $ids));
                 q(
-                    'INSERT INTO knowledge_memories(id, tenant_id, circle_id, agent_id, fact, fact_key, personal, created_by)
-                     VALUES (?,?,?,?,?,?,?,?)
+                    'INSERT INTO knowledge_memories(id, tenant_id, circle_id, agent_id, fact, fact_key, personal, hidden_from, created_by)
+                     VALUES (?,?,?,?,?,?,?,?::jsonb,?)
                      ON CONFLICT (circle_id, fact_key) WHERE fact_key <> \'\' DO NOTHING',
-                    uuid4(), $u['tenant_id'], $id, $sf['agent_id'] ?: null, (string)$sf['fact'], $fk, knowledge_bool($sf['personal'] ?? false), $u['id'] ?? null
+                    uuid4(), $u['tenant_id'], $id, $sf['agent_id'] ?: null, (string)$sf['fact'], $fk, knowledge_bool($sf['personal'] ?? false),
+                    json_encode($hiddenCarry, JSON_UNESCAPED_UNICODE), $u['id'] ?? null
                 );
                 $importedCount++;
             }
@@ -920,16 +1025,16 @@ function knowledge_circle_create(array $u, array $b): array
         if ($f['memory'] && $f['live']) {
             $importedCount += knowledge_circle_bootstrap($u['tenant_id'], $id, $ids, $f['memory_personal']);
         }
-        if ($f['memory'] || $importedCount > 0) {
+        if ($ids !== [] && ($f['memory'] || $f['pool'] || $docsCopied > 0 || $importedCount > 0)) {
             knowledge_enqueue_sync($u['tenant_id'], $ids, false);
         }
         return $importedCount;
     });
-    if (($f['memory'] || $imported > 0) && $ids !== []) {
+    if ($ids !== [] && ($f['memory'] || $f['pool'] || $docsCopied > 0 || $imported > 0)) {
         knowledge_notify_sync();
     }
     return ['id' => $id, 'imported_facts' => $imported, 'imported_files' => $docsCopied,
-        'sync_queued' => ($f['memory'] || $imported > 0) ? count($ids) : 0];
+        'sync_queued' => ($ids !== [] && ($f['memory'] || $f['pool'] || $docsCopied > 0 || $imported > 0)) ? count($ids) : 0];
 }
 
 function knowledge_circle_update(array $u, string $id, array $b): array
@@ -941,7 +1046,17 @@ function knowledge_circle_update(array $u, string $id, array $b): array
         api_fail(409, 'A circle with this name already exists.');
     }
     $affected = tx(function () use ($u, $c, $f, $b): array {
+        $semanticChanged = false;
         foreach ($f as $k => $v) {
+            if ($k === 'color') {
+                // Visual-only update: never force container syncs on colour edits.
+            } elseif (in_array($k, ['pool', 'memory', 'memory_personal', 'live'], true)) {
+                if (knowledge_bool($c[$k] ?? ($k === 'live')) !== (bool)$v) {
+                    $semanticChanged = true;
+                }
+            } elseif ((string)($c[$k] ?? '') !== (string)$v) {
+                $semanticChanged = true;
+            }
             q("UPDATE knowledge_circles SET $k=? WHERE id=? AND tenant_id=?", $v, $c['id'], $u['tenant_id']);
         }
         $before = array_column(q('SELECT agent_id FROM knowledge_circle_agents WHERE circle_id=?', $c['id']), 'agent_id');
@@ -949,16 +1064,21 @@ function knowledge_circle_update(array $u, string $id, array $b): array
             knowledge_set_circle_agents($u, $c['id'], knowledge_circle_agents_in($u, $b['agents']));
         }
         $after = array_column(q('SELECT agent_id FROM knowledge_circle_agents WHERE circle_id=?', $c['id']), 'agent_id');
+        $membersChanged = (bool)(array_diff($before, $after) || array_diff($after, $before));
         $isLive = ($f['memory'] ?? knowledge_bool($c['memory'])) && ($f['live'] ?? knowledge_bool($c['live'] ?? true));
         if ($isLive) {
             $wasLive = knowledge_bool($c['memory']) && knowledge_bool($c['live'] ?? true);
             // Newly added members (or everyone, if it just became live) share what they already know.
             $joining = $wasLive ? array_values(array_diff($after, $before)) : $after;
-            knowledge_circle_bootstrap($u['tenant_id'], $c['id'], $joining, $f['memory_personal'] ?? knowledge_bool($c['memory_personal']));
+            if ($joining !== []) {
+                knowledge_circle_bootstrap($u['tenant_id'], $c['id'], $joining, $f['memory_personal'] ?? knowledge_bool($c['memory_personal']));
+            }
             knowledge_memory_start($after);
         }
+        if (!$semanticChanged && !$membersChanged) {
+            return [];
+        }
         $all = array_values(array_unique([...$before, ...$after]));
-        // Who knows what changed: queue async shared-memory rewrite for every agent that was or is in the circle.
         knowledge_enqueue_sync($u['tenant_id'], $all, false);
         return $all;
     });
@@ -1004,8 +1124,8 @@ function knowledge_agent_known(array $u, string $agentId): array
     foreach (q(
         "SELECT m.id, m.fact, m.fact_key, m.personal, m.hidden_from, m.created_at, c.name AS circle, c.color, b.name AS by_name
          FROM knowledge_memories m JOIN knowledge_circles c ON c.id = m.circle_id LEFT JOIN agents b ON b.id = m.agent_id
-         WHERE m.tenant_id = ? AND (m.agent_id = ? OR (c.memory AND EXISTS (
-           SELECT 1 FROM knowledge_circle_agents ca WHERE ca.circle_id = m.circle_id AND ca.agent_id = ?)))
+         WHERE m.tenant_id = ? AND c.memory AND (m.agent_id = ? OR EXISTS (
+           SELECT 1 FROM knowledge_circle_agents ca WHERE ca.circle_id = m.circle_id AND ca.agent_id = ?))
          ORDER BY m.created_at DESC LIMIT 1000",
         $u['tenant_id'], $a['id'], $a['id']
     ) as $r) {
@@ -1154,34 +1274,59 @@ function knowledge_circle_sync_now(array $u, string $id): array
 }
 
 /**
- * Redeploys the person's agents whose knowledge changed since their last deploy (running ones only:
- * a stopped agent learns it when it is switched on). Their conversations and memory are kept.
+ * Syncs each visible agent's Knowledge documents & teammates live (ZERO container restart!).
+ * Falls back to redeploy only if an older broker/container lacks live knowledge support.
  */
 function knowledge_sync(array $u): array
 {
     $data = knowledge_tenant_data($u['tenant_id']);
     $synced = [];
     $skipped = [];
+    $liveRequests = [];
+    $liveMeta = [];
     foreach ($data['agents'] as $id => $a) {
         if (!agent_visible_to($a + ['tenant_id' => $u['tenant_id']], $u)) {
             continue;
         }
         $k = knowledge_compile($id, $data)['knowledge'];
-        if ((string)($a['knowledge_hash'] ?? '') === knowledge_hash($k)) {
+        $targetHash = knowledge_hash($k);
+        if ((string)($a['knowledge_hash'] ?? '') === $targetHash) {
             continue;
         }
         if (!in_array($a['state'], ['active', 'unhealthy'], true)) {
             $skipped[] = ['name' => $a['name'], 'reason' => $a['state'] === 'inactive' ? 'off: learns it when switched on' : 'not running'];
             continue;
         }
-        try {
-            redeploy_agent($id, $u);
-            $synced[] = $a['name'];
-        } catch (HttpError $e) {
-            $skipped[] = ['name' => $a['name'], 'reason' => $e->getMessage()];
+        $liveMeta[$id] = ['name' => $a['name'], 'hash' => $targetHash];
+        $liveRequests[$id] = [
+            'method' => 'PUT',
+            'path' => "/agents/$id/knowledge",
+            'json' => $k ?? ['docs' => [], 'team' => [], 'circles' => []],
+        ];
+    }
+    if ($liveRequests !== []) {
+        $results = broker_multi($liveRequests, KNOWLEDGE_SYNC_TIMEOUT);
+        foreach ($results as $id => $res) {
+            $name = $liveMeta[$id]['name'];
+            if ($res['ok']) {
+                q('UPDATE agents SET knowledge_hash=? WHERE id=? AND tenant_id=?', $liveMeta[$id]['hash'], $id, $u['tenant_id']);
+                $synced[] = $name;
+                continue;
+            }
+            $code = (int)($res['code'] ?? 0);
+            if ($code === 404 || $code === 405) {
+                try {
+                    redeploy_agent($id, $u);
+                    $synced[] = $name;
+                } catch (HttpError $e) {
+                    $skipped[] = ['name' => $name, 'reason' => $e->getMessage()];
+                }
+            } else {
+                $skipped[] = ['name' => $name, 'reason' => (string)($res['error'] ?? 'sync failed')];
+            }
         }
     }
-    return ['synced' => $synced, 'skipped' => $skipped];
+    return ['synced' => $synced, 'skipped' => $skipped, 'live' => true];
 }
 
 // ---------------------------------------------------------------- shared memory (circles with "memory" on)
@@ -1491,7 +1636,8 @@ function knowledge_memory_for_agent(
 function knowledge_memory_payload(string $tenantId, string $agentId): array
 {
     $circles = knowledge_memory_circles_of($agentId);
-    $allFacts = knowledge_memory_for_agent($tenantId, $agentId, KNOWLEDGE_MEMORY_INDEX_FACTS, 0);
+    // Cap total characters safely below broker's 120,000 ceiling so large circles never fail with HTTP 422.
+    $allFacts = knowledge_memory_for_agent($tenantId, $agentId, KNOWLEDGE_MEMORY_INDEX_FACTS, KNOWLEDGE_MEMORY_INDEX_CHARS);
     $promptFacts = [];
     $chars = 0;
     foreach (array_reverse($allFacts) as $f) {
@@ -1636,13 +1782,16 @@ function knowledge_sync_drain(int $batchSize = KNOWLEDGE_SYNC_BATCH): array
     }
 
     $requests = [];
+    $docRequests = [];
+    $docHashes = [];
     $meta = [];
     $skipped = 0;
+    $tenantDataCache = [];
     foreach ($claimed as $row) {
         $aid = (string)$row['agent_id'];
         $tid = (string)$row['tenant_id'];
         $ver = (int)$row['version'];
-        $a = q1('SELECT id, state FROM agents WHERE id=? AND tenant_id=?', $aid, $tid);
+        $a = q1('SELECT id, state, knowledge_hash FROM agents WHERE id=? AND tenant_id=?', $aid, $tid);
         if (!$a || $a['state'] === 'deleted') {
             q("UPDATE knowledge_sync_queue SET synced_version=GREATEST(synced_version, ?), status='synced', locked_until=NULL, last_error=NULL, last_synced_at=now(), updated_at=now() WHERE agent_id=?",
                 $ver, $aid);
@@ -1655,22 +1804,48 @@ function knowledge_sync_drain(int $batchSize = KNOWLEDGE_SYNC_BATCH): array
             $skipped++;
             continue;
         }
-        $meta[$aid] = ['version' => $ver, 'attempts' => (int)$row['attempts']];
+        $meta[$aid] = ['version' => $ver, 'attempts' => (int)$row['attempts'], 'tenant_id' => $tid];
         $requests[$aid] = [
             'method' => 'PUT',
             'path' => "/agents/$aid/shared-memory",
             'json' => knowledge_memory_payload($tid, $aid),
         ];
+        // Also sync Knowledge docs & teammates live when their hash drifted (zero restart!).
+        try {
+            if (!isset($tenantDataCache[$tid])) {
+                $tenantDataCache[$tid] = knowledge_tenant_data($tid);
+            }
+            $k = knowledge_compile($aid, $tenantDataCache[$tid])['knowledge'];
+            $targetHash = knowledge_hash($k);
+            if ((string)($a['knowledge_hash'] ?? '') !== $targetHash) {
+                $docHashes[$aid] = $targetHash;
+                $docRequests["doc:$aid"] = [
+                    'method' => 'PUT',
+                    'path' => "/agents/$aid/knowledge",
+                    'json' => $k ?? ['docs' => [], 'team' => [], 'circles' => []],
+                ];
+            }
+        } catch (Throwable) {
+            // Keep shared-memory push flowing even if doc compile hits an unexpected edge case.
+        }
     }
 
     if ($requests === []) {
         return ['synced' => 0, 'failed' => 0, 'skipped' => $skipped];
     }
 
-    $results = broker_multi($requests, KNOWLEDGE_SYNC_TIMEOUT);
+    $results = broker_multi($requests + $docRequests, KNOWLEDGE_SYNC_TIMEOUT);
+    foreach ($docHashes as $aid => $targetHash) {
+        if (!empty($results["doc:$aid"]['ok'])) {
+            q('UPDATE agents SET knowledge_hash=? WHERE id=? AND tenant_id=?', $targetHash, $aid, $meta[$aid]['tenant_id']);
+        }
+    }
     $synced = 0;
     $failed = 0;
     foreach ($results as $aid => $res) {
+        if (str_starts_with((string)$aid, 'doc:')) {
+            continue;
+        }
         $ver = $meta[$aid]['version'];
         if ($res['ok']) {
             // If version bumped again while this push was in flight, status automatically returns to 'pending'!
@@ -1798,6 +1973,8 @@ function knowledge_memory_tick(): int
 
     $interval = max(5, KNOWLEDGE_MEMORY_INTERVAL);
     $quiet = max(2, KNOWLEDGE_MEMORY_QUIET);
+    $maxReviews = max(1, KNOWLEDGE_MAX_REVIEWS_PER_TICK);
+    // Only select agents that ACTUALLY have unread conversation rows (zero N+1 leases on idle agents!).
     $agents = q(
         "SELECT DISTINCT a.id, a.tenant_id, a.name FROM agents a
          JOIN knowledge_circle_agents ca ON ca.agent_id = a.id
@@ -1806,11 +1983,19 @@ function knowledge_memory_tick(): int
          WHERE a.state = 'active'
            AND (k.reviewed_at IS NULL OR k.reviewed_at < now() - (? * interval '1 second'))
            AND (k.locked_until IS NULL OR k.locked_until < now())
-         LIMIT 10",
+           AND EXISTS (
+               SELECT 1 FROM agent_activity act
+               WHERE act.agent_id = a.id
+                 AND act.id > COALESCE(k.last_id, 0)
+                 AND act.kind IN ('task.started', 'agent.completed')
+           )
+         LIMIT " . (int)$maxReviews,
         $interval
     );
     $learned = 0;
     foreach ($agents as $a) {
+        // Keep manual facts/hides/deletes flowing in sub-second even during back-to-back reviews.
+        knowledge_sync_drain();
         knowledge_memory_start([$a['id']]);
         // Acquire a short DB lease on this agent's cursor so concurrent learners skip it.
         $leased = q1(
@@ -1859,7 +2044,7 @@ function knowledge_memory_tick(): int
             continue;
         }
         $known = array_column(q(
-            'SELECT fact FROM knowledge_memories WHERE circle_id IN (' . implode(',', array_fill(0, count($circles), '?')) . ') ORDER BY created_at DESC LIMIT 60',
+            'SELECT fact FROM knowledge_memories WHERE circle_id IN (' . implode(',', array_fill(0, count($circles), '?')) . ') ORDER BY created_at DESC LIMIT 120',
             ...array_column($circles, 'id')
         ), 'fact');
         $personalIds = array_column(array_filter($circles, fn($c) => knowledge_bool($c['memory_personal'] ?? false)), 'id');

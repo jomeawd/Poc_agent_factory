@@ -365,6 +365,12 @@ function run_job(array $job): void
                 set_agent($aid, ['container_id' => $res['container_id'], 'knowledge_hash' => $knowledgeHash, 'fine_tune_hash' => $fineTuneHash]);
                 $step('start_and_health_check', fn() => broker('POST', "/agents/$aid/start"));
                 set_agent($aid, ['state' => 'active', 'state_reason' => null]);
+                // Keep full >80-fact Hermes recall index fresh after restart via an immediate async sync.
+                if ($memoryCircles !== [] && count($knowledge['memory'] ?? []) >= KNOWLEDGE_MEMORY_PROMPT_FACTS) {
+                    knowledge_enqueue_sync($a['tenant_id'], [$aid], true);
+                } else {
+                    q("UPDATE knowledge_sync_queue SET synced_version=version, status='synced', attempts=0, locked_until=NULL, last_error=NULL, last_synced_at=now(), updated_at=now() WHERE agent_id=?", $aid);
+                }
                 break;
             case 'disable':
                 set_agent($aid, ['state' => 'stopping']);
@@ -377,6 +383,7 @@ function run_job(array $job): void
                 q('DELETE FROM knowledge_docs WHERE agent_id=?', $aid);
                 q('DELETE FROM knowledge_circle_agents WHERE agent_id=?', $aid);
                 q('DELETE FROM knowledge_memory_cursor WHERE agent_id=?', $aid);
+                q('DELETE FROM knowledge_sync_queue WHERE agent_id=?', $aid);
                 if (function_exists('fine_tune_cleanup_agent')) {
                     fine_tune_cleanup_agent($tenant, $aid);
                 }

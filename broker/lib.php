@@ -668,6 +668,9 @@ function replace_shared_memory(string $doc, array $facts, array $circleNames = [
 const HERMES_MEMORY_PLUGIN = 'af-shared-memory';
 const HERMES_MEMORY_FILE = 'shared_memory.md';
 const HERMES_MEMORY_INDEX_FILE = 'shared_memory_facts.json';
+const HERMES_KNOWLEDGE_FILE = 'shared_knowledge.md';
+const KNOWLEDGE_START = '<!-- knowledge:start -->';
+const KNOWLEDGE_END = '<!-- knowledge:end -->';
 const HERMES_FINE_TUNE_PLUGIN = 'af-fine-tune';
 const HERMES_FINE_TUNE_CHUNKS = 'fine_tune_chunks.json';
 const HERMES_FINE_TUNE_FILE = 'fine_tune.md';
@@ -1050,13 +1053,13 @@ PY,
     ];
 }
 
-/** The Hermes plugin that injects shared memory + relevant older facts into every message (read fresh each turn). */
+/** The Hermes plugin that injects shared memory + live Knowledge docs/teammates + bilingual recall (mtime-cached). */
 function hermes_memory_plugin_files(): array
 {
     $dir = 'plugins/' . HERMES_MEMORY_PLUGIN;
     return [
-        "$dir/plugin.yaml" => "name: " . HERMES_MEMORY_PLUGIN . "\nversion: \"1.1.0\"\n"
-            . "description: Agent Factory shared memory of the agent's knowledge circles with bilingual relevance recall, added to every message.\nhooks: [pre_llm_call]\n",
+        "$dir/plugin.yaml" => "name: " . HERMES_MEMORY_PLUGIN . "\nversion: \"1.2.0\"\n"
+            . "description: Agent Factory live shared knowledge & memory with mtime caching, Arabic light-stemming, word-boundary recall, and char budgets.\nhooks: [pre_llm_call]\n",
         "$dir/__init__.py" => <<<'PY'
 import json
 import os
@@ -1064,15 +1067,23 @@ import re
 
 _BASE = os.environ.get("HERMES_HOME") or "/opt/data"
 _PATH = os.path.join(_BASE, "shared_memory.md")
+_KNOWLEDGE_PATH = os.path.join(_BASE, "shared_knowledge.md")
 _INDEX_PATH = os.path.join(_BASE, "shared_memory_facts.json")
 
 _AR_DIACRITICS = re.compile(r"[\u0610-\u061A\u064B-\u065F\u0670\u0640]")
 _NON_WORD = re.compile(r"[^\w\u0600-\u06FF]+", re.UNICODE)
+_AR_RE = re.compile(r"^[\u0600-\u06ff]+$")
 _STOP = {
     "the", "and", "for", "are", "but", "not", "you", "all", "can", "had", "her", "was", "one", "our",
     "this", "that", "with", "from", "have", "what", "when", "where", "who", "how", "is", "in", "on", "at", "to", "of",
     "في", "من", "على", "الى", "عن", "مع", "هذا", "هذه", "ذلك", "التي", "الذي", "كان", "هو", "هي", "ما", "هل", "او", "ثم", "ان", "لا",
 }
+_CACHE = {
+    "mem_key": None, "mem_text": "",
+    "kn_key": None, "kn_text": "",
+    "idx_key": None, "idx_facts": [],
+}
+_MAX_RECALL_CHARS = 3500
 
 
 def _norm(s):
@@ -1083,9 +1094,88 @@ def _norm(s):
     return s
 
 
-def _tokens(s):
-    parts = [p for p in _NON_WORD.split(_norm(s)) if len(p) >= 2 and p not in _STOP]
-    return list(dict.fromkeys(parts))
+def _ar_stem(t):
+    if len(t) < 4 or not _AR_RE.match(t):
+        return t
+    for p in ("وال", "بال", "كال", "فال", "لل", "ال"):
+        if t.startswith(p) and len(t) - len(p) >= 3:
+            t = t[len(p):]
+            break
+    if len(t) >= 5 and t[0] in "وفبلك":
+        t = t[1:]
+    for sfx in ("ات", "ون", "ين", "ان", "ها", "هم", "هن", "كم", "نا"):
+        if t.endswith(sfx) and len(t) - len(sfx) >= 3:
+            t = t[:-len(sfx)]
+            break
+    return t
+
+
+def _tokens(s, expand=False):
+    out = []
+    seen = set()
+    for p in _NON_WORD.split(_norm(s)):
+        if len(p) < 2 or p in _STOP:
+            continue
+        if p not in seen:
+            seen.add(p)
+            out.append(p)
+        if expand:
+            st = _ar_stem(p)
+            if st != p and st not in seen:
+                seen.add(st)
+                out.append(st)
+    return out
+
+
+def _read_cached_text(path, key_name, val_name):
+    try:
+        st = os.stat(path)
+        sig = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        _CACHE[key_name] = None
+        _CACHE[val_name] = ""
+        return ""
+    if _CACHE[key_name] == sig:
+        return _CACHE[val_name]
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read().strip()
+    except OSError:
+        text = ""
+    _CACHE[key_name] = sig
+    _CACHE[val_name] = text
+    return text
+
+
+def _read_cached_index():
+    try:
+        st = os.stat(_INDEX_PATH)
+        sig = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        _CACHE["idx_key"] = None
+        _CACHE["idx_facts"] = []
+        return []
+    if _CACHE["idx_key"] == sig:
+        return _CACHE["idx_facts"]
+    try:
+        with open(_INDEX_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        data = []
+    prepared = []
+    if isinstance(data, list):
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            fact = str(item.get("fact", "")).strip()
+            if not fact:
+                continue
+            f_norm = _norm(fact)
+            f_toks = set(_tokens(fact, expand=True))
+            prepared.append((item, fact, f_norm, f_toks))
+    _CACHE["idx_key"] = sig
+    _CACHE["idx_facts"] = prepared
+    return prepared
 
 
 def _extract_query(kwargs):
@@ -1106,61 +1196,59 @@ def _extract_query(kwargs):
 def _recall_extra(query, base_text):
     if not query:
         return ""
-    try:
-        with open(_INDEX_PATH, encoding="utf-8") as f:
-            facts = json.load(f)
-    except (OSError, ValueError):
-        return ""
-    if not isinstance(facts, list) or not facts:
+    facts = _read_cached_index()
+    if not facts:
         return ""
     q_norm = _norm(query)
-    q_toks = _tokens(query)
+    q_toks = _tokens(query, expand=True)
     if not q_toks:
         return ""
     base_norm = _norm(base_text)
     scored = []
-    for item in facts:
-        if not isinstance(item, dict):
-            continue
-        fact = str(item.get("fact", "")).strip()
-        if not fact:
-            continue
-        f_norm = _norm(fact)
+    for item, fact, f_norm, f_toks in facts:
         if f_norm in base_norm:
             continue  # already shown in shared_memory.md
         score = 0.0
-        if q_norm and q_norm in f_norm:
+        if q_norm and len(q_norm) >= 4 and q_norm in f_norm:
             score += 8.0
-        hits = sum(1 for t in q_toks if t in f_norm)
+        hits = sum(1 for t in q_toks if t in f_toks)
         if hits == 0:
             continue
         score += hits * 2.0 + (3.0 if hits == len(q_toks) else 0.0)
-        scored.append((score, item))
+        at = str(item.get("at", "")).strip()
+        scored.append((score, at, item, fact))
     if not scored:
         return ""
-    scored.sort(key=lambda x: x[0], reverse=True)
-    lines = ["", "### Relevant earlier shared notes"]
-    for _, item in scored[:12]:
+    # Prefer higher relevance, then newer timestamps (latest version wins ties).
+    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    lines = ["", "### Relevant earlier shared notes (newest wins when notes disagree)"]
+    used = len(lines[1])
+    for _, at, item, fact in scored[:12]:
         by = str(item.get("by", "your team")).strip()
         circle = str(item.get("circle", "")).strip()
-        at = str(item.get("at", "")).strip()
         when = f" on {at}" if at else ""
         suffix = f" ({circle}, learned by {by}{when})" if circle else f" (learned by {by}{when})"
-        lines.append(f"- {item.get('fact', '').strip()} _{suffix}_")
-    return "\n".join(lines)
+        line = f"- {fact} _{suffix}_"
+        if used + len(line) + 1 > _MAX_RECALL_CHARS:
+            break
+        lines.append(line)
+        used += len(line) + 1
+    return "\n".join(lines) if len(lines) > 2 else ""
 
 
 def _inject(**kwargs):
-    # Written live by the Agent Factory platform when the agent's circle learns something.
-    try:
-        with open(_PATH, encoding="utf-8") as f:
-            text = f.read().strip()
-    except OSError:
-        text = ""
-    extra = _recall_extra(_extract_query(kwargs), text)
+    parts = []
+    kn_text = _read_cached_text(_KNOWLEDGE_PATH, "kn_key", "kn_text")
+    if kn_text:
+        parts.append(kn_text)
+    mem_text = _read_cached_text(_PATH, "mem_key", "mem_text")
+    if mem_text:
+        parts.append(mem_text)
+    extra = _recall_extra(_extract_query(kwargs), mem_text)
     if extra:
-        text = (text + "\n" + extra).strip()
-    return {"context": text} if text else None
+        parts.append(extra.strip())
+    combined = "\n\n".join(parts).strip()
+    return {"context": combined} if combined else None
 
 
 def register(ctx):
@@ -1209,7 +1297,50 @@ function knowledge_md(array $k): array
             array_push($lines, '### 📄 ' . $flat($d['title']), '_Source: ' . $flat($d['source']) . '_', '', $content, '');
         }
     }
-    return $lines;
+    if ($lines === []) {
+        return [];
+    }
+    return [KNOWLEDGE_START, ...$lines, KNOWLEDGE_END];
+}
+
+/** Replaces the marker-bounded Knowledge section (or removes it when empty) without touching other sections. */
+function replace_knowledge(string $doc, ?array $k): string
+{
+    $re = '/\n*' . preg_quote(KNOWLEDGE_START, '/') . '.*?' . preg_quote(KNOWLEDGE_END, '/') . '\n*/s';
+    $base = preg_match($re, $doc) ? (string)preg_replace($re, "\n\n", $doc) : $doc;
+    $base = rtrim($base) . "\n";
+    if ($k === null || (($k['docs'] ?? []) === [] && ($k['team'] ?? []) === [])) {
+        return $base;
+    }
+    $lines = knowledge_md($k);
+    return $lines === [] ? $base : $base . "\n" . implode("\n", $lines) . "\n";
+}
+
+/** Ensures a running Hermes agent's config.yaml enables af-shared-memory for live Knowledge & Memory sync. */
+function ensure_hermes_memory_config(string $cfgRaw): string
+{
+    $cfgNext = $cfgRaw;
+    if (!str_contains($cfgNext, 'context_file_max_chars:')) {
+        $cfgNext = rtrim($cfgNext) . "\ncontext_file_max_chars: 70000\n";
+    }
+    if (!str_contains($cfgNext, HERMES_MEMORY_PLUGIN)) {
+        if (preg_match('/(enabled:\s*\[)([^\]]*)(\])/', $cfgNext)) {
+            $cfgNext = (string)preg_replace_callback(
+                '/(enabled:\s*\[)([^\]]*)(\])/',
+                static function (array $m): string {
+                    $inner = trim($m[2]);
+                    return $inner === ''
+                        ? $m[1] . HERMES_MEMORY_PLUGIN . $m[3]
+                        : $m[1] . $inner . ', ' . HERMES_MEMORY_PLUGIN . $m[3];
+                },
+                $cfgNext,
+                1
+            );
+        } else {
+            $cfgNext = rtrim($cfgNext) . "\nplugins:\n  enabled: [" . HERMES_MEMORY_PLUGIN . ", " . HERMES_FINE_TUNE_PLUGIN . "]\n";
+        }
+    }
+    return $cfgNext;
 }
 
 /** Characters of the instructions file the runtimes may load without cutting it. */
@@ -1447,7 +1578,7 @@ function agents_md(array $m): string
         );
     }
     array_push($lines, '## Instructions', '', $m['instructions'], '');
-    if (isset($m['knowledge'])) {
+    if (isset($m['knowledge']) && ($m['runtime'] ?? '') !== 'hermes') {
         $lines = [...$lines, ...knowledge_md($m['knowledge'])];
     }
     if (isset($m['fine_tune'])) {
@@ -2186,6 +2317,7 @@ function runtime_spec(array $m, string $vname): array
     if ($m['runtime'] === 'hermes') {
         $files = ['config.yaml' => hermes_config($m), 'SOUL.md' => agents_md($m), ...hermes_memory_plugin_files(),
             ...hermes_fine_tune_plugin_files(),
+            HERMES_KNOWLEDGE_FILE => isset($m['knowledge']) ? implode("\n", knowledge_md($m['knowledge'])) . "\n" : '',
             HERMES_MEMORY_FILE => shared_memory_md($m['knowledge']['memory'] ?? [], $m['knowledge']['memory_circles'] ?? [], $m['knowledge']['memory_personal'] ?? false),
             HERMES_MEMORY_INDEX_FILE => json_encode($m['knowledge']['memory'] ?? [], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
             HERMES_FINE_TUNE_CHUNKS => isset($m['fine_tune']) ? json_encode($m['fine_tune']['chunks'] ?? [], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) : '[]',
