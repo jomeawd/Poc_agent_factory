@@ -6409,6 +6409,7 @@ const knImportHidden = new Map<string, Set<string>>(); // source memory id -> hi
 const knImportNewHidden = new Map<string, Set<string>>(); // "agentId|fact" -> hidden agent ids
 let knImportVisOpen: string | null = null; // "mem:<id>" or "new:<agentId|fact>"
 const knEditMembers = new Set<string>(); // currently checked agents inside the circuit modal
+let knPickMoreOpen = false; // expands unselected agents inside the compact member picker
 /** What each agent knows (loaded when its chip is clicked). */
 interface KnKnown {
   facts: {id: string; fact: string; by: string | null; circle: string; color: string; personal: boolean; hidden_from?: string[]}[];
@@ -6428,6 +6429,7 @@ const knResetImport = (): void => {
   knImportNewHidden.clear();
   knImportVisOpen = null;
   knEditMembers.clear();
+  knPickMoreOpen = false;
   knRecall.clear();
   knImportAgent = null;
   knImportFilter = '';
@@ -7101,9 +7103,8 @@ function knImportPanelHtml(d: KnOverview): string {
   if (!agent) return '';
   const raw = knKnown.get(agent.id);
   const head = (extra: string) => `<div class="kn-import-panel-head">
-      <span class="kn-import-panel-title">What <b>${esc(agent.name)}</b> knows ${extra}</span>
-      <div class="kn-import-actions">${raw && raw !== 'loading' && !('error' in raw) && (raw.facts.length + raw.docs.length + knRecalledOf(agent.id).length) ? `<button type="button" class="btn small" data-kn-import-agent-all="${esc(agent.id)}">${knAgentAllSelected(agent.id) ? 'Clear' : 'Select all'}</button>` : ''}
-        <button type="button" class="kn-doc-x" data-kn-import-close aria-label="Close">✕</button></div>
+      <span class="kn-import-panel-title"><b dir="auto">${esc(agent.name)}</b>'s knowledge ${extra}</span>
+      <div class="kn-import-actions">${raw && raw !== 'loading' && !('error' in raw) && (raw.facts.length + raw.docs.length + knRecalledOf(agent.id).length) ? `<button type="button" class="btn small" data-kn-import-agent-all="${esc(agent.id)}">${knAgentAllSelected(agent.id) ? 'Clear' : 'Select all'}</button>` : ''}</div>
     </div>`;
   if (!raw || raw === 'loading') return `<div class="kn-import-panel">${head('')}<p class="muted small kn-import-empty">Loading…</p></div>`;
   if ('error' in raw) return `<div class="kn-import-panel">${head('')}<p class="small kn-import-empty">${esc(raw.error)}</p></div>`;
@@ -7128,11 +7129,13 @@ function knAgentAllSelected(agentId: string): boolean {
 function knImportSyncUi(d: KnOverview): void {
   const cnt = document.getElementById('kn-import-count');
   if (cnt) cnt.textContent = knSelectedText();
-  // Agent cards: which one is open, and how much is ticked in each.
-  document.querySelectorAll<HTMLElement>('#kn-circle-form .kn-pick-opt[data-kn-member]').forEach((card) => {
-    const id = card.dataset.knMember ?? '';
-    card.classList.toggle('kn-pick-active', knImportAgent === id);
-    const badge = card.querySelector<HTMLElement>('.kn-pick-cnt');
+  const footSum = document.getElementById('kn-dlg-summary');
+  if (footSum) footSum.textContent = knSelectedText();
+  // Update browse tab active state & selected/loaded counts.
+  document.querySelectorAll<HTMLElement>('#kn-circle-form .kn-share-tab[data-kn-browse-agent]').forEach((tab) => {
+    const id = tab.dataset.knBrowseAgent ?? '';
+    tab.classList.toggle('active', knImportAgent === id);
+    const badge = tab.querySelector<HTMLElement>('.kn-pick-cnt');
     if (badge) {
       const t = knAgentBadgeText(id);
       badge.textContent = t;
@@ -7149,12 +7152,58 @@ function knImportSyncUi(d: KnOverview): void {
   }
 }
 
+function knMembersHtml(d: KnOverview, isEdit: boolean): string {
+  const selected = d.agents.filter((a) => knEditMembers.has(a.id));
+  const unselected = d.agents.filter((a) => !knEditMembers.has(a.id));
+  const chip = (a: KnAgent, isChecked: boolean): string => {
+    const isSrc = !isEdit && knConnectSource === a.id;
+    const isDst = !isEdit && knConnectTarget === a.id;
+    const roleTag = isSrc ? '<em class="kn-role-tag src">Source</em>' : isDst ? '<em class="kn-role-tag dst">Target</em>' : '';
+    return `<label class="kn-member-chip${isChecked ? ' checked' : ''}" title="${esc(a.job || a.name)}">
+      <input type="checkbox" name="agents" value="${esc(a.id)}" ${isChecked ? 'checked' : ''}>
+      <b dir="auto">${esc(a.name)}</b>${roleTag}</label>`;
+  };
+  const moreBtn = unselected.length
+    ? `<button type="button" class="kn-add-more-btn" data-kn-more-agents aria-expanded="${knPickMoreOpen ? 'true' : 'false'}">${knPickMoreOpen ? 'Done' : `+ Add agent (${unselected.length})`}</button>`
+    : '';
+  const extraBox = unselected.length && knPickMoreOpen
+    ? `<div class="kn-extra-agents">${unselected.map((a) => chip(a, false)).join('')}</div>`
+    : '';
+  return `<div class="kn-members-field" id="kn-members-wrap">
+    <div class="kn-field-head">
+      <span class="kn-field-label">Agents <span class="kn-import-count">${selected.length} selected</span></span>
+    </div>
+    <div class="kn-member-chips">${selected.map((a) => chip(a, true)).join('')}${moreBtn}${!d.agents.length ? '<span class="muted small">No agents yet.</span>' : ''}</div>
+    ${extraBox}
+  </div>`;
+}
+
+function knShareTabsHtml(d: KnOverview): string {
+  const members = d.agents.filter((a) => knEditMembers.has(a.id));
+  const order = members.length ? members : d.agents;
+  return order.map((a) => {
+    const t = knAgentBadgeText(a.id);
+    return `<button type="button" class="kn-share-tab${knImportAgent === a.id ? ' active' : ''}" data-kn-browse-agent="${esc(a.id)}" title="Browse ${esc(a.name)}'s files and facts">
+      <span dir="auto">${esc(a.name)}</span>
+      <em class="kn-pick-cnt${t.includes('/') ? ' has-sel' : ''}" ${t ? '' : 'hidden'}>${esc(t)}</em>
+    </button>`;
+  }).join('');
+}
+
+function knAdvancedSummary(f: HTMLFormElement | null, c: KnCircle | null): string {
+  const pool = f ? (f.querySelector<HTMLInputElement>('input[name=pool]')?.checked ?? true) : (c ? c.pool : true);
+  const mem = f ? (f.querySelector<HTMLInputElement>('input[name=memory]')?.checked ?? true) : (c ? c.memory : true);
+  const personal = f ? (f.querySelector<HTMLInputElement>('input[name=memory_personal]:checked')?.value === 'yes') : !!c?.memory_personal;
+  const parts = [pool ? 'Pool files' : 'Circuit files only', mem ? 'Shared memory' : 'No memory', personal ? 'Includes personal' : 'Business only'];
+  return parts.join(' · ');
+}
+
 function knModeHtml(): string {
-  return `<fieldset class="kn-mode"><legend>Sharing preset</legend>
+  return `<fieldset class="kn-mode"><legend>Sharing mode</legend>
       <label><input type="radio" name="share_mode" value="live" ${knImportMode === 'live' ? 'checked' : ''}>
-        <span><b>Live circuit (recommended)</b><small>Members share files and new facts automatically in seconds without restarting.</small></span></label>
+        <span><b>Live circuit</b><small>Sync files &amp; new facts automatically in seconds.</small></span></label>
       <label><input type="radio" name="share_mode" value="selected" ${knImportMode === 'selected' ? 'checked' : ''}>
-        <span><b>One-time snapshot</b><small>Pick specific existing files or facts to share once. Nothing new is auto-learned from conversations.</small></span></label>
+        <span><b>One-time snapshot</b><small>Share only selected items once. No auto-learning.</small></span></label>
     </fieldset>`;
 }
 
@@ -7251,7 +7300,7 @@ function renderKnCircleForm(): void {
   const routeBadge = srcAgent && dstAgent
     ? `<div class="kn-route-badge" style="--kn-c:${knColor(color)}">
         <span class="kn-route-node src" dir="auto">${esc(srcAgent.name)}</span>
-        <span class="kn-route-arrow" aria-hidden="true">━━▶</span>
+        <span class="kn-route-arrow" aria-hidden="true">→</span>
         <span class="kn-route-node dst" dir="auto">${esc(dstAgent.name)}</span>
       </div>`
     : '';
@@ -7261,6 +7310,7 @@ function renderKnCircleForm(): void {
         <button type="button" class="btn small" data-kn-edit="${esc(sharedExisting[0].id)}">Edit existing</button>
       </div>`
     : '';
+  const nSel = knImportDocs.size + knImportSelected.size + knImportNew.size;
   f.innerHTML = `<div class="kn-dialog-head">
       <div class="kn-dialog-head-text">
         <h3>${c ? `Configure “${esc(c.name)}”` : 'Configure new circuit'}</h3>
@@ -7268,44 +7318,48 @@ function renderKnCircleForm(): void {
       </div>
       <button type="button" class="kn-doc-x" data-kn-cancel aria-label="Close">✕</button>
     </div>
-    <p class="error" id="kn-dlg-err" hidden></p>
-    ${existingNote}
-    <div class="kn-form-row">
-      <label>Circuit name<input name="name" dir="auto" required minlength="2" maxlength="40" value="${esc(c?.name ?? defaultName)}" placeholder="e.g. Sales → Support"></label>
-      <fieldset class="kn-colors"><legend>Colour</legend>${d.colors.map((k) => `<label class="kn-swatch" style="--kn-c:${knColor(k)}">
-        <input type="radio" name="color" value="${esc(k)}" ${k === color ? 'checked' : ''}><span aria-label="${esc(k)}"></span></label>`).join('')}</fieldset>
+    <div class="kn-dlg-body">
+      <p class="error" id="kn-dlg-err" hidden></p>
+      ${existingNote}
+      <div class="kn-form-row">
+        <label>Circuit name<input name="name" dir="auto" required minlength="2" maxlength="40" value="${esc(c?.name ?? defaultName)}" placeholder="e.g. Sales → Support"></label>
+        <fieldset class="kn-colors"><legend>Colour</legend>${d.colors.map((k) => `<label class="kn-swatch" style="--kn-c:${knColor(k)}">
+          <input type="radio" name="color" value="${esc(k)}" ${k === color ? 'checked' : ''}><span aria-label="${esc(k)}"></span></label>`).join('')}</fieldset>
+      </div>
+      ${c ? '' : knModeHtml()}
+      ${knMembersHtml(d, !!c)}
+      ${c ? knEditFactsHtml(c) : `<div class="kn-share-section">
+        <div class="kn-field-head">
+          <span class="kn-field-label">What to share <span class="kn-import-count" id="kn-import-count">${knSelectedText()}</span></span>
+          <span class="muted small">Use <b>Hide</b> on any fact to hide it from specific agents</span>
+        </div>
+        <div class="kn-share-tabs" id="kn-share-tabs">${knShareTabsHtml(d)}</div>
+        <div id="kn-import-panel-wrap">${knImportPanelHtml(d)}</div>
+      </div>`}
+      <details id="kn-live-opts" class="kn-advanced" ${!c && knImportMode === 'selected' ? 'hidden' : ''}>
+        <summary><span>Advanced rules</span><span class="kn-advanced-meta" id="kn-advanced-meta">${knAdvancedSummary(null, c)}</span></summary>
+        <div class="kn-advanced-body">
+          <label class="tog team-invite-tog"><input type="checkbox" name="pool" ${c ? (c.pool ? 'checked' : '') : 'checked'}>
+            <span>Pool agents' own files <small class="muted">(off = share only circuit files)</small></span></label>
+          <label class="tog team-invite-tog"><input type="checkbox" name="memory" ${c ? (c.memory ? 'checked' : '') : 'checked'}>
+            <span>Shared memory <small class="muted">(sync learned facts live, no restart)</small></span></label>
+          ${c ? `<label class="tog team-invite-tog"><input type="checkbox" name="live" ${c.live !== false ? 'checked' : ''}>
+            <span>Auto-learn from conversations <small class="muted">(off = snapshot only)</small></span></label>` : ''}
+          <fieldset class="kn-scope"><legend>Privacy scope</legend>
+            <label><input type="radio" name="memory_personal" value="no" ${c?.memory_personal ? '' : 'checked'}>
+              <span><b>Business only</b><small>Prices, hours, procedures — no personal customer details.</small></span></label>
+            <label><input type="radio" name="memory_personal" value="yes" ${c?.memory_personal ? 'checked' : ''}>
+              <span><b>Internal team</b><small>Also share what team members say about themselves.</small></span></label>
+          </fieldset>
+        </div>
+      </details>
     </div>
-    ${c ? '' : knModeHtml()}
-    <fieldset class="kn-pick"><legend>Agents in this circuit${c ? '' : ` <span class="kn-import-count" id="kn-import-count">${knSelectedText()}</span>`}</legend>
-      ${d.agents.map((a) => {
-        const isSrc = !c && knConnectSource === a.id;
-        const isDst = !c && knConnectTarget === a.id;
-        const roleTag = isSrc ? '<em class="kn-role-tag src">Source</em>' : isDst ? '<em class="kn-role-tag dst">Target</em>' : '';
-        return `<label class="kn-pick-opt${!c && knImportAgent === a.id ? ' kn-pick-active' : ''}" ${c ? '' : `data-kn-member="${esc(a.id)}"`}><input type="checkbox" name="agents" value="${esc(a.id)}" ${knEditMembers.has(a.id) ? 'checked' : ''}>
-          <span><b>${esc(a.name)}</b><small>${esc(a.job)}</small></span>${roleTag}${c ? '' : `<button type="button" class="link-btn small" data-kn-browse-agent="${esc(a.id)}">Browse</button><em class="kn-pick-cnt" ${knAgentBadgeText(a.id) ? '' : 'hidden'}>${knAgentBadgeText(a.id)}</em>`}</label>`;
-      }).join('') || '<p class="muted small">No agents yet.</p>'}
-    </fieldset>
-    ${c ? knEditFactsHtml(c) : `<p class="muted small kn-import-sub">Pick files or facts to share — use <b>Hide</b> on any fact to hide it from specific agents in this circuit. Click <b>Browse</b> to switch agents.</p>
-    <div id="kn-import-panel-wrap">${knImportPanelHtml(d)}</div>`}
-    <details id="kn-live-opts" class="kn-advanced" ${!c && knImportMode === 'selected' ? 'hidden' : (c ? ' open' : '')}>
-      <summary class="muted small" style="cursor:pointer;margin:8px 0">Advanced sharing rules</summary>
-      <label class="tog team-invite-tog"><input type="checkbox" name="pool" ${c ? (c.pool ? 'checked' : '') : 'checked'}>
-        <span>Members also share their own files with each other <small class="muted">(otherwise they only share the circuit's files and know each other)</small></span></label>
-      <label class="tog team-invite-tog"><input type="checkbox" name="memory" ${c ? (c.memory ? 'checked' : '') : 'checked'}>
-        <span>🧠 Shared memory <small class="muted">(sync learned facts live between members, no restart)</small></span></label>
-      ${c ? `<label class="tog team-invite-tog"><input type="checkbox" name="live" ${c.live !== false ? 'checked' : ''}>
-        <span>🔴 Auto-learn from conversations <small class="muted">(off = snapshot only)</small></span></label>` : ''}
-      <fieldset class="kn-scope"><legend>Privacy scope</legend>
-        <label><input type="radio" name="memory_personal" value="no" ${c?.memory_personal ? '' : 'checked'}>
-          <span><b>Business knowledge only</b><small>Prices, hours, procedures, offers. Personal customer details are never shared.</small></span></label>
-        <label><input type="radio" name="memory_personal" value="yes" ${c?.memory_personal ? 'checked' : ''}>
-          <span><b>Internal team (includes personal preferences)</b><small>Also share what team members say about themselves.</small></span></label>
-      </fieldset>
-    </details>
-    <div class="row-btns">
-      <button class="btn primary" type="submit">${c ? 'Save changes' : (knImportMode === 'selected' ? 'Create snapshot' : 'Create circuit')}</button>
-      <button class="btn" type="button" data-kn-cancel>Cancel</button>
-      ${c ? `<button class="btn kn-danger" type="button" data-kn-delete="${esc(c.id)}">Delete circuit</button>` : ''}
+    <div class="kn-dlg-foot">
+      ${c ? `<button class="btn kn-danger" type="button" data-kn-delete="${esc(c.id)}">Delete circuit</button>` : `<span class="kn-dlg-summary" id="kn-dlg-summary">${knSelectedText()}</span>`}
+      <div class="kn-dlg-foot-btns">
+        <button class="btn" type="button" data-kn-cancel>Cancel</button>
+        <button class="btn primary" type="submit">${c ? 'Save changes' : (knImportMode === 'selected' ? (nSel ? `Share ${nSel} selected` : 'Create snapshot') : 'Create circuit')}</button>
+      </div>
     </div>`;
   f.querySelector<HTMLInputElement>('input[name=name]')?.focus();
 }
@@ -7386,13 +7440,24 @@ $('#kn-circle-form').addEventListener('change', (e) => {
     knImportSyncUi(knData);
     return;
   }
+  if (input.name === 'pool' || input.name === 'memory' || input.name === 'memory_personal') {
+    const meta = document.getElementById('kn-advanced-meta');
+    if (meta) meta.textContent = knAdvancedSummary(document.getElementById('kn-circle-form') as HTMLFormElement | null, null);
+    return;
+  }
   if (input.name === 'agents') {
     if (input.checked) knEditMembers.add(input.value);
     else knEditMembers.delete(input.value);
+    const mw = document.getElementById('kn-members-wrap');
+    if (mw) mw.outerHTML = knMembersHtml(knData, knEditCircle !== 'new');
     if (knEditCircle === 'new') {
+      const tabs = document.getElementById('kn-share-tabs');
+      if (tabs) tabs.innerHTML = knShareTabsHtml(knData);
       if (input.checked) knOpenAgent(input.value);
-      else if (knImportAgent === input.value) knOpenAgent(null);
-      else knImportSyncUi(knData);
+      else if (knImportAgent === input.value) {
+        const nextMember = knData.agents.find((a) => knEditMembers.has(a.id))?.id ?? null;
+        knOpenAgent(nextMember);
+      } else knImportSyncUi(knData);
     } else {
       const c = knData.circles.find((x) => x.id === knEditCircle);
       const wrap = document.getElementById('kn-edit-facts-wrap');
@@ -7566,7 +7631,13 @@ knView.addEventListener('click', (e) => {
     knCancelConnect();
     return;
   }
-  // Clear separation: clicking "Browse" opens what an agent knows; clicking the card toggles membership cleanly.
+  if (hit('[data-kn-more-agents]') && knData) {
+    knPickMoreOpen = !knPickMoreOpen;
+    const mw = document.getElementById('kn-members-wrap');
+    if (mw) mw.outerHTML = knMembersHtml(knData, knEditCircle !== 'new');
+    return;
+  }
+  // Clear separation: clicking a share tab opens what that agent knows without toggling membership.
   const browseAgent = hit('[data-kn-browse-agent]');
   if (browseAgent && knData) {
     e.preventDefault();
