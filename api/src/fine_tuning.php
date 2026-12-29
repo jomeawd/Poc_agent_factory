@@ -2442,7 +2442,13 @@ function fine_tune_share_doc_to_knowledge(array $u, string $runId, string $docId
         (string)$d['content'], (int)$d['chars'], $u['id'] ?? null
     );
     $row = q1('SELECT id, agent_id, circle_id, title, filename, chars, created_at FROM knowledge_docs WHERE id=?', $id);
-    return ['doc' => knowledge_doc_out($row), 'already_shared' => false];
+    $affected = function_exists('knowledge_affected_agents_for_doc')
+        ? knowledge_affected_agents_for_doc($u['tenant_id'], (string)$run['agent_id'], null)
+        : [(string)$run['agent_id']];
+    if ($affected !== [] && function_exists('knowledge_enqueue_sync')) {
+        knowledge_enqueue_sync($u['tenant_id'], $affected, true);
+    }
+    return ['doc' => knowledge_doc_out($row), 'already_shared' => false, 'sync_queued' => count($affected)];
 }
 
 /** Adds a manager-authored Q&A verification check to a training run and evaluates it immediately. */

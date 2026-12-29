@@ -579,6 +579,55 @@ if ($route('PUT', '/agents/([0-9a-f-]+)/fine-tune')) {
     out(['ok' => true, 'chunks' => count($ft['chunks'] ?? []), 'changed' => $write !== []]);
 }
 
+// Updates the agent's Knowledge documents and teammates live (zero container restart!).
+// For Hermes, writes shared_knowledge.md read fresh on every turn by the mtime-cached af-shared-memory plugin.
+if ($route('PUT', '/agents/([0-9a-f-]+)/knowledge')) {
+    $id = agent_id($m[1]);
+    [$cname] = names($id);
+    $b = body();
+    $k = validate_knowledge([
+        'docs' => $b['docs'] ?? [],
+        'team' => $b['team'] ?? [],
+        'circles' => $b['circles'] ?? [],
+    ]);
+    $c = container($cname);
+    if (!$c || !$c['State']['Running']) {
+        fail(409, 'Agent is not running');
+    }
+    $runtime = $c['Config']['Labels']['af.runtime'] ?? 'openclaw';
+    $user = $c['Config']['User'] ?: '1000:1000';
+    [$dir, $file] = instructions_path($runtime);
+    $doc = exec_stdout($cname, ['cat', "$dir/$file"], $user, false);
+    if (!str_contains($doc, '## Instructions')) {
+        fail(409, 'The agent instructions file is missing: redeploy the agent.');
+    }
+    $uid = (int)explode(':', $user)[0];
+    $write = [];
+    if ($runtime === 'hermes') {
+        $write += hermes_memory_plugin_files();
+        $knLines = knowledge_md($k);
+        $write[HERMES_KNOWLEDGE_FILE] = $knLines === [] ? '' : implode("\n", $knLines) . "\n";
+        $cfgRaw = exec_stdout($cname, ['cat', "$dir/config.yaml"], $user, false);
+        if ($cfgRaw !== '') {
+            $cfgNext = ensure_hermes_memory_config($cfgRaw);
+            if ($cfgNext !== $cfgRaw) {
+                $write['config.yaml'] = $cfgNext;
+            }
+        }
+        // Hermes reads shared_knowledge.md fresh on every turn via af-shared-memory; keep no duplicate copy in SOUL.md.
+        $next = replace_knowledge($doc, null);
+    } else {
+        $next = replace_knowledge($doc, $k);
+    }
+    if ($next !== $doc) {
+        $write[$file] = $next;
+    }
+    if ($write !== []) {
+        docker_ok('PUT', "/containers/{$c['Id']}/archive?path=" . rawurlencode($dir), tar($write, $uid), 'application/x-tar');
+    }
+    out(['ok' => true, 'docs' => count($k['docs']), 'team' => count($k['team']), 'changed' => $write !== []]);
+}
+
 // Rewrites the agent's shared memory (facts learned by its circle) in its instructions, live: both
 // runtimes read the file again for the next message. Written in one piece (archive), never truncated.
 if ($route('PUT', '/agents/([0-9a-f-]+)/shared-memory')) {
