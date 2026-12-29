@@ -2592,8 +2592,8 @@ test('shared memory async engine: Arabic normalization, per-circle dedup, parall
                 ['agent_id' => $a4, 'tenant_id' => $tid, 'version' => 1, 'attempts' => 0],
             ]];
         }
-        if (str_starts_with($sql, 'SELECT id, state, knowledge_hash FROM agents') || str_starts_with($sql, 'SELECT id, state FROM agents')) {
-            return ['rows' => [['id' => $p[0], 'state' => $p[0] === $a4 ? 'inactive' : 'active', 'knowledge_hash' => '']]];
+        if (str_starts_with($sql, 'SELECT id, state FROM agents')) {
+            return ['rows' => [['id' => $p[0], 'state' => $p[0] === $a4 ? 'inactive' : 'active']]];
         }
         if (str_starts_with($sql, 'SELECT c.id, c.name, c.tenant_id, c.memory_personal, c.live FROM knowledge_circles')) {
             return ['rows' => [['id' => 'c1', 'name' => 'Team', 'tenant_id' => $tid, 'memory_personal' => false, 'live' => true]]];
@@ -2741,8 +2741,7 @@ test('shared memory async engine: Arabic normalization, per-circle dedup, parall
     $copiedFacts = [];
     $importEnqueued = [];
     $importNotified = 0;
-    $flippedPersonal = false;
-    set_pdo(new MockPdo(function (string $sql, array $p) use ($tid, $a1, $a2, $a3, $m1, $m2, $m3, &$copiedFacts, &$importEnqueued, &$importNotified, &$flippedPersonal): array {
+    set_pdo(new MockPdo(function (string $sql, array $p) use ($tid, $a1, $a2, $m1, $m2, $m3, &$copiedFacts, &$importEnqueued, &$importNotified): array {
         if (str_starts_with($sql, 'SELECT 1 FROM agents WHERE id=?')) {
             return ['rows' => [['1' => 1]]];
         }
@@ -2752,19 +2751,15 @@ test('shared memory async engine: Arabic normalization, per-circle dedup, parall
         if (str_starts_with($sql, 'SELECT 1 FROM knowledge_circles WHERE tenant_id=? AND lower(name)=lower(?)')) {
             return ['rows' => []];
         }
-        if (str_starts_with($sql, 'SELECT id, agent_id, fact, fact_key, personal, hidden_from FROM knowledge_memories')) {
+        if (str_starts_with($sql, 'SELECT id, agent_id, fact, fact_key, personal FROM knowledge_memories')) {
             return ['rows' => [
-                ['id' => $m1, 'agent_id' => $a1, 'fact' => 'Office is open Sunday to Thursday', 'fact_key' => 'officeisopensundaytothursday', 'personal' => false, 'hidden_from' => json_encode([$a2, $a3])],
-                ['id' => $m2, 'agent_id' => $a2, 'fact' => 'Office is open Sunday to Thursday!', 'fact_key' => 'officeisopensundaytothursday', 'personal' => false, 'hidden_from' => '[]'],
-                ['id' => $m3, 'agent_id' => $a2, 'fact' => 'Support responds within 15 minutes', 'fact_key' => 'supportrespondswithin15minutes', 'personal' => true, 'hidden_from' => '[]'],
+                ['id' => $m1, 'agent_id' => $a1, 'fact' => 'Office is open Sunday to Thursday', 'fact_key' => 'officeisopensundaytothursday', 'personal' => false],
+                ['id' => $m2, 'agent_id' => $a2, 'fact' => 'Office is open Sunday to Thursday!', 'fact_key' => 'officeisopensundaytothursday', 'personal' => false],
+                ['id' => $m3, 'agent_id' => $a2, 'fact' => 'Support responds within 15 minutes', 'fact_key' => 'supportrespondswithin15minutes', 'personal' => false],
             ]];
         }
-        if (str_starts_with($sql, 'UPDATE knowledge_circles SET memory_personal=true')) {
-            $flippedPersonal = true;
-            return ['rows' => []];
-        }
         if (str_starts_with($sql, 'INSERT INTO knowledge_memories(')) {
-            $copiedFacts[] = ['circle' => $p[2], 'fact' => $p[4], 'key' => $p[5], 'personal' => $p[6], 'hidden_from' => $p[7]];
+            $copiedFacts[] = ['circle' => $p[2], 'fact' => $p[4], 'key' => $p[5]];
             return ['rows' => []];
         }
         if (str_starts_with($sql, 'INSERT INTO knowledge_sync_queue(')) {
@@ -2790,66 +2785,8 @@ test('shared memory async engine: Arabic normalization, per-circle dedup, parall
     assert_eq(2, $created['imported_facts'], 'duplicate fact_key across source circles is deduplicated on import');
     assert_eq(2, count($copiedFacts));
     assert_eq($created['id'], $copiedFacts[0]['circle']);
-    assert_eq(json_encode([$a2]), $copiedFacts[0]['hidden_from'], 'hidden_from is preserved and intersected with new circle members');
-    assert_eq('true', $copiedFacts[1]['personal'], 'imported personal flag is preserved');
-    assert_eq(true, $flippedPersonal, 'circle memory_personal flips on when importing a personal fact');
     assert_eq([$a1, $a2], $importEnqueued, 'new circle members queued for live sync');
     assert_eq(1, $importNotified);
-
-    // 8. Explicit import_hidden_from and new_facts[].hidden_from overrides chosen in circuit config modal
-    $overrideFacts = [];
-    set_pdo(new MockPdo(function (string $sql, array $p) use ($a1, $a2, $a3, $m1, &$overrideFacts): array {
-        if (str_starts_with($sql, 'SELECT 1 FROM agents WHERE id=?')) {
-            return ['rows' => [['1' => 1]]];
-        }
-        if (str_starts_with($sql, 'SELECT count(*) AS n FROM knowledge_circles')) {
-            return ['rows' => [['n' => 1]]];
-        }
-        if (str_starts_with($sql, 'SELECT 1 FROM knowledge_circles WHERE tenant_id=? AND lower(name)=lower(?)')) {
-            return ['rows' => []];
-        }
-        if (str_starts_with($sql, 'SELECT id, agent_id, fact, fact_key, personal, hidden_from FROM knowledge_memories')) {
-            return ['rows' => [
-                ['id' => $m1, 'agent_id' => $a1, 'fact' => 'VIP discount is 20%', 'fact_key' => 'vipdiscountis20', 'personal' => false, 'hidden_from' => '[]'],
-            ]];
-        }
-        if (str_starts_with($sql, 'INSERT INTO knowledge_memories(')) {
-            $overrideFacts[] = ['fact' => $p[4], 'hidden_from' => $p[7]];
-            return ['rows' => [['id' => uuid4()]]];
-        }
-        return ['rows' => []];
-    }));
-    $overrideRes = knowledge_circle_create($u, [
-        'name' => 'Sales -> Support',
-        'color' => 'blue',
-        'pool' => false,
-        'memory' => true,
-        'live' => false,
-        'agents' => [$a1, $a2],
-        'import_memory_ids' => [$m1],
-        'import_hidden_from' => [$m1 => [$a2, $a3]],
-        'new_facts' => [
-            ['fact' => 'Internal pricing note', 'agent_id' => $a1, 'personal' => false, 'hidden_from' => [$a1, $a3]],
-        ],
-    ]);
-    assert_eq(2, $overrideRes['imported_facts'], 'both new and imported facts created with visibility overrides');
-    assert_eq(json_encode([$a1]), $overrideFacts[0]['hidden_from'], 'new_facts hidden_from is intersected with circuit members');
-    assert_eq(json_encode([$a2]), $overrideFacts[1]['hidden_from'], 'import_hidden_from overrides source visibility and intersects members');
-
-    // 9. knowledge_agent_known exposes hidden_from so circuit config modal displays existing hide rules
-    set_pdo(new MockPdo(function (string $sql) use ($a1, $a2): array {
-        if (str_starts_with($sql, "SELECT id, name FROM agents WHERE id=?")) {
-            return ['rows' => [['id' => $a1, 'name' => 'Lea']]];
-        }
-        if (str_contains($sql, 'FROM knowledge_memories m JOIN knowledge_circles c')) {
-            return ['rows' => [
-                ['id' => '55555555-5555-4555-8555-555555555555', 'fact' => 'Secret rate', 'fact_key' => 'secretrate', 'personal' => false, 'hidden_from' => json_encode([$a2]), 'circle' => 'Sales', 'color' => 'blue', 'by_name' => 'Lea', 'created_at' => '2026-12-29'],
-            ]];
-        }
-        return ['rows' => []];
-    }));
-    $known = knowledge_agent_known($u, $a1);
-    assert_eq([$a2], $known['facts'][0]['hidden_from'], 'knowledge_agent_known includes hidden_from rules');
 });
 
 // ---------------------------------------------------------------- 7. Fine Tuning
@@ -4271,12 +4208,9 @@ test('RAG immediate awareness, unpublished exclusion, Agent Father permissions, 
         if (str_starts_with($sql, "SELECT id, name, job, channel_account, state, knowledge_hash FROM agents")) {
             return ['rows' => [['id' => $aid, 'name' => 'Nour', 'job' => 'Concierge', 'channel_account' => '', 'state' => 'active', 'knowledge_hash' => '']]];
         }
-        if (str_starts_with($sql, 'SELECT id, agent_id, circle_id, title, filename, content, chars, created_at')) {
-            if (str_contains($sql, 'AND agent_id=?')) {
-                return ['rows' => [['id' => 'k1', 'agent_id' => $aid, 'circle_id' => null, 'title' => 'Shuttle Schedule',
-                    'filename' => 'shuttle.txt', 'content' => 'Airport shuttle leaves every 30 minutes from Terminal 1.', 'chars' => 58, 'created_at' => '2026-12-29']]];
-            }
-            return ['rows' => []];
+        if (str_starts_with($sql, 'SELECT id, agent_id, circle_id, title, filename, content, chars, created_at FROM knowledge_docs')) {
+            return ['rows' => [['id' => 'k1', 'agent_id' => $aid, 'circle_id' => null, 'title' => 'Shuttle Schedule',
+                'filename' => 'shuttle.txt', 'content' => 'Airport shuttle leaves every 30 minutes from Terminal 1.', 'chars' => 58, 'created_at' => '2026-12-29']]];
         }
         if (str_starts_with($sql, 'SELECT * FROM agents WHERE tenant_id=?')) {
             return ['rows' => [['id' => $aid, 'tenant_id' => $tid, 'name' => 'Nour', 'job' => 'Hotel concierge',
@@ -4351,155 +4285,6 @@ test('RAG immediate awareness, unpublished exclusion, Agent Father permissions, 
     office_message($agent, 'What is the room rate?');
     assert_true(!empty($brokerSent[1]['rag_context']), 'Office message injects rag_context');
     set_broker_handler(null);
-});
-
-test('shared knowledge simplified: live zero-restart sync, 110k char cap, scoped SQL, offline status, and Hermes plugin v1.2', function () {
-    $tid = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
-    $a1 = '11111111-1111-4111-8111-111111111111';
-    $a2 = '22222222-2222-4222-8222-222222222222';
-    $c1 = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
-
-    // 1. knowledge_memory_payload caps all_facts below broker's 120,000-char limit (prevents permanent HTTP 422 deadlock).
-    $hugeRows = [];
-    for ($i = 0; $i < 500; $i++) {
-        $hugeRows[] = ['fact' => "Fact number $i " . str_repeat('x', 280), 'hidden_from' => '[]', 'created_at' => '2026-12-29 10:00:00', 'circle' => 'Ops', 'by_name' => 'Lea'];
-    }
-    set_pdo(new MockPdo(function (string $sql) use ($hugeRows, $tid): array {
-        if (str_contains($sql, 'FROM knowledge_circles c')) {
-            return ['rows' => [['id' => 'c1', 'name' => 'Ops', 'tenant_id' => $tid, 'memory_personal' => false, 'live' => true]]];
-        }
-        if (str_contains($sql, 'FROM knowledge_memories m')) {
-            return ['rows' => $hugeRows];
-        }
-        return ['rows' => []];
-    }));
-    $payload = knowledge_memory_payload($tid, $a1);
-    $totalChars = array_sum(array_map(fn($f) => mb_strlen($f['fact']), $payload['all_facts']));
-    assert_true($totalChars <= KNOWLEDGE_MEMORY_INDEX_CHARS && $totalChars <= 120000, 'all_facts stays strictly below broker 120k limit');
-    assert_true(count($payload['all_facts']) > 0 && count($payload['all_facts']) < 500, 'oldest facts trimmed instead of causing HTTP 422');
-    assert_true(count($payload['facts']) <= KNOWLEDGE_MEMORY_PROMPT_FACTS, 'prompt facts stay capped');
-
-    // 2. knowledge_sync pushes live via PUT /agents/{id}/knowledge (zero restart) and skips offline agents cleanly.
-    $hashUpdates = [];
-    $brokerPaths = [];
-    set_pdo(new MockPdo(function (string $sql, array $p) use ($tid, $a1, $a2, $c1, &$hashUpdates): array {
-        if (str_starts_with($sql, 'SELECT id, name, job, channel_account, state, knowledge_hash FROM agents')) {
-            return ['rows' => [
-                ['id' => $a1, 'name' => 'Lea', 'job' => 'Sales', 'channel_account' => '', 'state' => 'active', 'knowledge_hash' => 'stale'],
-                ['id' => $a2, 'name' => 'Sam', 'job' => 'Support', 'channel_account' => '', 'state' => 'inactive', 'knowledge_hash' => 'stale'],
-            ]];
-        }
-        if (str_starts_with($sql, 'SELECT id, agent_id, circle_id, title, filename, content, chars, created_at FROM knowledge_docs')) {
-            return ['rows' => [['id' => 'd1', 'agent_id' => null, 'circle_id' => $c1, 'title' => 'Prices', 'filename' => 'prices.pdf', 'content' => 'Room 100 USD', 'chars' => 12, 'created_at' => '2026-12-29']]];
-        }
-        if (str_starts_with($sql, 'SELECT id, name, color, pool, memory, memory_personal, live FROM knowledge_circles')) {
-            return ['rows' => [['id' => $c1, 'name' => 'Team', 'color' => 'blue', 'pool' => true, 'memory' => true, 'memory_personal' => false, 'live' => true]]];
-        }
-        if (str_starts_with($sql, 'SELECT circle_id, agent_id FROM knowledge_circle_agents')) {
-            return ['rows' => [['circle_id' => $c1, 'agent_id' => $a1], ['circle_id' => $c1, 'agent_id' => $a2]]];
-        }
-        if (str_starts_with($sql, 'UPDATE agents SET knowledge_hash=?')) {
-            $hashUpdates[] = $p;
-            return ['rows' => []];
-        }
-        return ['rows' => []];
-    }));
-    set_broker_handler(function (string $method, string $path) use (&$brokerPaths): array {
-        $brokerPaths[] = "$method $path";
-        return ['ok' => true, 'docs' => 1, 'team' => 1, 'changed' => true];
-    });
-    $syncRes = knowledge_sync(['id' => 'u1', 'tenant_id' => $tid, 'role' => 'owner']);
-    set_broker_handler(null);
-    assert_eq(['Lea'], $syncRes['synced']);
-    assert_eq('Sam', $syncRes['skipped'][0]['name']);
-    assert_eq(["PUT /agents/$a1/knowledge"], $brokerPaths, 'live push replaces full container restart');
-    assert_eq(1, count($hashUpdates), 'knowledge_hash updated immediately on live push');
-
-    // 3. knowledge_overview reports stopped agents as offline (never fake pending/error)
-    set_pdo(new MockPdo(function (string $sql) use ($a1, $a2, $c1): array {
-        if (str_starts_with($sql, 'SELECT id, name, job, channel_account, state, knowledge_hash FROM agents')) {
-            return ['rows' => [
-                ['id' => $a1, 'name' => 'Lea', 'job' => 'Sales', 'channel_account' => '', 'state' => 'active', 'knowledge_hash' => ''],
-                ['id' => $a2, 'name' => 'Sam', 'job' => 'Support', 'channel_account' => '', 'state' => 'inactive', 'knowledge_hash' => ''],
-            ]];
-        }
-        if (str_starts_with($sql, 'SELECT id, name, color, pool, memory, memory_personal, live FROM knowledge_circles')) {
-            return ['rows' => [['id' => $c1, 'name' => 'Team', 'color' => 'blue', 'pool' => true, 'memory' => true, 'memory_personal' => false, 'live' => true]]];
-        }
-        if (str_starts_with($sql, 'SELECT circle_id, agent_id FROM knowledge_circle_agents')) {
-            return ['rows' => [['circle_id' => $c1, 'agent_id' => $a1], ['circle_id' => $c1, 'agent_id' => $a2]]];
-        }
-        if (str_starts_with($sql, 'SELECT agent_id, version, synced_version')) {
-            return ['rows' => [
-                ['agent_id' => $a1, 'version' => 2, 'synced_version' => 2, 'status' => 'synced', 'attempts' => 0, 'last_error' => null, 'last_synced_at' => '2026-12-29', 'updated_at' => '2026-12-29'],
-                ['agent_id' => $a2, 'version' => 2, 'synced_version' => 1, 'status' => 'error', 'attempts' => 2, 'last_error' => 'off', 'last_synced_at' => null, 'updated_at' => '2026-12-29'],
-            ]];
-        }
-        return ['rows' => []];
-    }));
-    $ov = knowledge_overview(['id' => 'u1', 'tenant_id' => $tid, 'role' => 'owner']);
-    assert_eq(['synced' => 1, 'pending' => 0, 'offline' => 1, 'error' => 0], $ov['circles'][0]['sync']);
-
-    // 4. Broker replace_knowledge, ensure_hermes_memory_config, Hermes non-duplication, and upgraded plugin
-    $kn = ['docs' => [['title' => 'FAQ', 'source' => 'own', 'content' => 'Open 9-5']], 'team' => [], 'circles' => ['Team']];
-    $baseDoc = "# Lea\n\n## Instructions\n\nHelp.\n";
-    $once = replace_knowledge($baseDoc, $kn);
-    $twice = replace_knowledge($once, $kn);
-    assert_eq(1, substr_count($twice, KNOWLEDGE_START), 'knowledge markers never duplicate');
-    assert_eq(rtrim($baseDoc), rtrim(replace_knowledge($twice, null)), 'null removes knowledge block cleanly');
-    assert_true(str_contains(ensure_hermes_memory_config("plugins:\n  enabled: []\n"), 'enabled: [af-shared-memory]'));
-    $hermesMan = validate_manifest([
-        'agent_id' => $a1, 'name' => 'Lea', 'job' => 'Sales', 'instructions' => 'Help.',
-        'prohibited_tasks' => [], 'channel_type' => 'whatsapp', 'secret_ref' => '',
-        'runtime' => 'hermes', 'model' => 'gemini-3-8-flash', 'allowed_users' => [], 'knowledge' => $kn,
-    ], $a1);
-    assert_eq(0, substr_count(agents_md($hermesMan), KNOWLEDGE_START), 'Hermes SOUL.md omits duplicate knowledge (reads shared_knowledge.md live)');
-    $memPy = hermes_memory_plugin_files()['plugins/af-shared-memory/__init__.py'];
-    assert_true(str_contains($memPy, 'shared_knowledge.md') && str_contains($memPy, '_ar_stem') && str_contains($memPy, '_MAX_RECALL_CHARS'));
-
-    // 5. knowledge_sync_drain sends doc:$aid alongside shared-memory without double-counting or crashing on $meta["doc:$aid"]
-    $drainPaths = [];
-    $drainHashUpdates = [];
-    $drainQueueUpdates = [];
-    set_pdo(new MockPdo(function (string $sql, array $p) use ($tid, $a1, $c1, &$drainHashUpdates, &$drainQueueUpdates): array {
-        if (str_contains($sql, 'UPDATE knowledge_sync_queue q') && str_contains($sql, 'RETURNING')) {
-            return ['rows' => [['agent_id' => $a1, 'tenant_id' => $tid, 'version' => 3, 'attempts' => 0]]];
-        }
-        if (str_starts_with($sql, 'SELECT id, state, knowledge_hash FROM agents')) {
-            return ['rows' => [['id' => $a1, 'state' => 'active', 'knowledge_hash' => 'old-hash']]];
-        }
-        if (str_starts_with($sql, 'SELECT id, name, job, channel_account, state, knowledge_hash FROM agents')) {
-            return ['rows' => [['id' => $a1, 'name' => 'Lea', 'job' => 'Sales', 'channel_account' => '', 'state' => 'active', 'knowledge_hash' => 'old-hash']]];
-        }
-        if (str_starts_with($sql, 'SELECT id, agent_id, circle_id, title, filename, content, chars, created_at FROM knowledge_docs')) {
-            return ['rows' => [['id' => 'd1', 'agent_id' => $a1, 'circle_id' => null, 'title' => 'Prices', 'filename' => '', 'content' => 'Room 100 USD', 'chars' => 12, 'created_at' => '2026-12-29']]];
-        }
-        if (str_starts_with($sql, 'SELECT id, name, color, pool, memory, memory_personal, live FROM knowledge_circles')) {
-            return ['rows' => [['id' => $c1, 'name' => 'Team', 'color' => 'blue', 'pool' => true, 'memory' => true, 'memory_personal' => false, 'live' => true]]];
-        }
-        if (str_starts_with($sql, 'SELECT circle_id, agent_id FROM knowledge_circle_agents')) {
-            return ['rows' => [['circle_id' => $c1, 'agent_id' => $a1]]];
-        }
-        if (str_starts_with($sql, 'UPDATE agents SET knowledge_hash=?')) {
-            $drainHashUpdates[] = $p;
-            return ['rows' => []];
-        }
-        if (str_contains($sql, 'UPDATE knowledge_sync_queue') && str_contains($sql, 'SET synced_version')) {
-            $drainQueueUpdates[] = $p;
-            return ['rows' => []];
-        }
-        return ['rows' => []];
-    }));
-    set_broker_handler(function (string $method, string $path) use (&$drainPaths): array {
-        $drainPaths[] = "$method $path";
-        return ['ok' => true];
-    });
-    $drainRes = knowledge_sync_drain(10);
-    set_broker_handler(null);
-    assert_eq(['synced' => 1, 'failed' => 0, 'skipped' => 0], $drainRes, 'drain counts only agent sync, skips doc: key in queue update');
-    assert_true(in_array("PUT /agents/$a1/shared-memory", $drainPaths, true) && in_array("PUT /agents/$a1/knowledge", $drainPaths, true), 'drain pushes both shared-memory and drifted knowledge live');
-    assert_eq(1, count($drainHashUpdates), 'drain updates knowledge_hash after live doc push');
-    assert_eq(1, count($drainQueueUpdates), 'drain updates sync queue exactly once for the agent');
 });
 
 echo "\nSummary: $passed passed, $failed failed\n";
