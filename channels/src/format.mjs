@@ -75,6 +75,47 @@ export function markdownToTelegramHtml(raw) {
   return escaped;
 }
 
+/** Converts simple Markdown tables (outside code fences) into compact WhatsApp bullet cards. */
+function convertMarkdownTablesToWhatsApp(text) {
+  const lines = text.split('\n');
+  const out = [];
+  const isSep = (l) => /^\s*\|?\s*:?-{2,}:?(?:\s*\|\s*:?-{2,}:?)*\s*\|?\s*$/.test(l) && l.includes('-');
+  const splitRow = (l) => {
+    let s = l.trim();
+    if (s.startsWith('|')) s = s.slice(1);
+    if (s.endsWith('|')) s = s.slice(0, -1);
+    return s.split('|').map((c) => c.trim());
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    if (i + 1 < lines.length && lines[i].includes('|') && isSep(lines[i + 1])) {
+      const headers = splitRow(lines[i]);
+      i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].includes('|') && lines[i].trim() !== '') {
+        rows.push(splitRow(lines[i]));
+        i++;
+      }
+      i--; // loop will increment
+      if (headers.length >= 2 && rows.length > 0) {
+        for (const r of rows) {
+          const pairs = [];
+          for (let col = 0; col < Math.max(headers.length, r.length); col++) {
+            const val = r[col] ?? '';
+            if (!val) continue;
+            const hdr = headers[col] || '';
+            pairs.push(col === 0 ? `*${val}*` : (hdr ? `${hdr}: ${val}` : val));
+          }
+          if (pairs.length > 0) out.push(`• ${pairs.join(' — ')}`);
+        }
+        continue;
+      }
+    }
+    out.push(lines[i]);
+  }
+  return out.join('\n');
+}
+
 /** Converts common Markdown formatting into WhatsApp formatting. */
 export function markdownToWhatsApp(raw) {
   const saved = [];
@@ -87,8 +128,10 @@ export function markdownToWhatsApp(raw) {
   let text = String(raw ?? '').replace(/\r\n/g, '\n');
   text = text.replace(/```(?:[a-zA-Z0-9_+-]+)?\n?([\s\S]*?)```/g, (_, code) => stash(`\`\`\`\n${code.trimEnd()}\n\`\`\``));
   text = text.replace(/`([^`\n]+)`/g, (_, code) => stash(`\`${code}\``));
+  text = convertMarkdownTablesToWhatsApp(text);
   text = text.replace(/^#{1,6}\s+(.+)$/gm, (_, title) => `*${title.replace(/\*+/g, '').trim()}*`);
   text = text.replace(/\*\*([^*\n]+)\*\*/g, '*$1*');
+  text = text.replace(/~~([^~\n]+)~~/g, '~$1~');
   text = text.replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, '$1 ($2)');
 
   for (let i = 0; i < saved.length; i++) {

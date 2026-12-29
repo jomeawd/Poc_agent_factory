@@ -494,6 +494,67 @@ function knowledge_for_agent(string $tenantId, string $agentId): ?array
     return knowledge_compile($agentId, knowledge_tenant_data($tenantId))['knowledge'];
 }
 
+/**
+ * Accessible Knowledge documents for one agent (own + circle shared + pooled teammate docs)
+ * for live RAG retrieval without requiring a container restart.
+ * @return list<array{id: string, title: string, filename: string, source: string, content: string}>
+ */
+function knowledge_docs_for_agent(string $tenantId, string $agentId): array
+{
+    $data = knowledge_tenant_data($tenantId);
+    $agents = $data['agents'];
+    if (!isset($agents[$agentId])) {
+        return [];
+    }
+    $myCircles = array_filter($data['circles'], fn($c) => in_array($agentId, $c['agent_ids'], true));
+    $candidates = [];
+    foreach ($data['docs'] as $d) {
+        if (($d['agent_id'] ?? '') === $agentId) {
+            $candidates[] = [$d, 'own'];
+        }
+    }
+    foreach ($myCircles as $cid => $c) {
+        foreach ($data['docs'] as $d) {
+            if (($d['circle_id'] ?? '') === $cid) {
+                $candidates[] = [$d, "circle \"{$c['name']}\""];
+            }
+        }
+    }
+    $seenPeers = [];
+    foreach ($myCircles as $c) {
+        if (!$c['pool']) {
+            continue;
+        }
+        foreach ($c['agent_ids'] as $peer) {
+            if ($peer === $agentId || !isset($agents[$peer]) || isset($seenPeers[$peer])) {
+                continue;
+            }
+            $seenPeers[$peer] = true;
+            foreach ($data['docs'] as $d) {
+                if (($d['agent_id'] ?? '') === $peer) {
+                    $candidates[] = [$d, "teammate {$agents[$peer]['name']}"];
+                }
+            }
+        }
+    }
+    $out = [];
+    $seenIds = [];
+    foreach ($candidates as [$d, $source]) {
+        if (isset($seenIds[$d['id']])) {
+            continue;
+        }
+        $seenIds[$d['id']] = true;
+        $out[] = [
+            'id' => (string)$d['id'],
+            'title' => (string)$d['title'],
+            'filename' => (string)($d['filename'] ?? ''),
+            'source' => $source,
+            'content' => (string)$d['content'],
+        ];
+    }
+    return $out;
+}
+
 function knowledge_doc_out(array $d): array
 {
     return [

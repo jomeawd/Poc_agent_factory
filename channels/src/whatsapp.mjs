@@ -19,14 +19,18 @@ import {
 } from './format.mjs';
 import {
   classifyInboundWhatsAppMessage,
+  normalizeWhatsAppJid,
   phoneFromJid,
   SELF_CHAT_REPLY_PREFIX,
 } from './whatsapp_gate.mjs';
 import {
   agentReplyPrefix,
   createAgentRouteStore,
+  createKeyedWorkQueue,
   isExitText,
   parseAgentCode,
+  parseAgentCommand,
+  parseAgentFatherMention,
   parseAgentMention,
   stripAgentCode,
 } from './wa_agents.mjs';
@@ -48,31 +52,29 @@ class BoundedSet {
   }
 }
 
-/** Manages Agent Father's Baileys WhatsApp Web gateway, QR pairing, and chat loop. */
+function setBoundedMap(map, key, val, max = 500) {
+  map.delete(key);
+  map.set(key, val);
+  while (map.size > max) {
+    map.delete(map.keys().next().value);
+  }
+}
+
+/** Manages Agent Father's Baileys WhatsApp Web gateway, QR pairing, and isolated multi-agent chat loop. */
 export function createWhatsAppController({ dataDir, apiClient, channelsToken, onLog = console.error }) {
   const authDir = join(dataDir, 'whatsapp-auth');
   const logger = pino({ level: 'silent' });
-  const recentlySentIds = new BoundedSet(512);
-  const seenMessageIds = new BoundedSet(1024);
-  const chatQueues = new Map();
+  const recentlySentIds = new BoundedSet(1024);
+  const seenMessageIds = new BoundedSet(2048);
+  const workQueue = createKeyedWorkQueue();
+  const typingState = new Map(); // sendChatId → { count, timer }
   const pendingQuestionByChat = new Map();
   const pendingProposalByChat = new Map();
-  const failedCodeChats = new Map(); // chatId → timestamp of last failed #code attempt (non-self-chat)
+  const failedCodeChats = new Map(); // canonicalChatId → timestamp of last failed #code attempt
   const FAILED_CODE_TTL_MS = 15 * 60 * 1000;
-  const resolveCache = new Map(); // key → { route, at } (short TTL to keep switching snappy)
+  const resolveCache = new Map(); // key → { route, at }
   const RESOLVE_CACHE_TTL_MS = 30 * 1000;
   const agentRoutes = createAgentRouteStore(dataDir);
-
-  function startTypingKeepAlive(chatId) {
-    sock?.sendPresenceUpdate('composing', chatId).catch(() => {});
-    const timer = setInterval(() => {
-      sock?.sendPresenceUpdate('composing', chatId).catch(() => {});
-    }, 7000);
-    return () => {
-      clearInterval(timer);
-      sock?.sendPresenceUpdate('paused', chatId).catch(() => {});
-    };
-  }
 
   let sock = null;
   let status = 'disconnected'; // disconnected | pairing | connecting | connected | expired | error
@@ -90,6 +92,71 @@ export function createWhatsAppController({ dataDir, apiClient, channelsToken, on
   let allowedUsers = [];
 
   const safeLog = (msg) => onLog(`[whatsapp] ${redactSecrets(msg, [channelsToken])}`);
+
+  function hasRecentFailedCode(canonicalChatId) {
+    const at = failedCodeChats.get(canonicalChatId) || 0;
+    if (!at) return false;
+    if (Date.now() - at >= FAILED_CODE_TTL_MS) {
+      failedCodeChats.delete(canonicalChatId);
+      return false;
+    }
+    return true;
+  }
+
+  function evictResolveCacheForAgent(agentId) {
+    for (const [k, v] of [...resolveCache.entries()]) {
+      if (v?.route?.agent_id === agentId) resolveCache.delete(k);
+    }
+  }
+
+  function canonicalize(chatId, altChatId, senderId) {
+    if (altChatId) {
+      const canonicalChatId = agentRoutes.setAlias(chatId, altChatId);
+      const pn = phoneFromJid(altChatId);
+      return { canonicalChatId, canonicalSenderId: pn || senderId };
+    }
+    const canonicalChatId = agentRoutes.canonicalChatId(chatId);
+    const canonicalSenderId = canonicalChatId.endsWith('@s.whatsapp.net')
+      ? (phoneFromJid(canonicalChatId) || senderId)
+      : senderId;
+    return { canonicalChatId, canonicalSenderId };
+  }
+
+  /** Ref-counted typing indicator so parallel agents in one chat don't cancel each other's presence. */
+  function startTypingKeepAlive(sendChatId) {
+    const cur = typingState.get(sendChatId);
+    if (cur) {
+      cur.count += 1;
+    } else {
+      const sendComposing = () => {
+        sock?.sendPresenceUpdate('composing', sendChatId).catch(() => {});
+      };
+      sendComposing();
+      const timer = setInterval(sendComposing, 7000);
+      timer.unref?.();
+      typingState.set(sendChatId, { count: 1, timer });
+    }
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const st = typingState.get(sendChatId);
+      if (!st) return;
+      st.count -= 1;
+      if (st.count <= 0) {
+        clearInterval(st.timer);
+        typingState.delete(sendChatId);
+        sock?.sendPresenceUpdate('paused', sendChatId).catch(() => {});
+      }
+    };
+  }
+
+  function clearAllTyping() {
+    for (const st of typingState.values()) {
+      clearInterval(st.timer);
+    }
+    typingState.clear();
+  }
 
   function notifyWaiters() {
     const list = waiters;
@@ -122,6 +189,7 @@ export function createWhatsAppController({ dataDir, apiClient, channelsToken, on
 
   async function closeSocket(logoutFirst = false) {
     clearReconnect();
+    clearAllTyping();
     generation++;
     const current = sock;
     sock = null;
@@ -143,23 +211,45 @@ export function createWhatsAppController({ dataDir, apiClient, channelsToken, on
     }
   }
 
-  async function sendWhatsAppReply(chatId, rawText, isSelfChat) {
-    if (!sock) return;
+  async function sendFormattedMessage(sendChatId, rawText, prefix, target = null) {
+    const activeSock = sock;
+    if (!activeSock) return;
     const formatted = markdownToWhatsApp(rawText);
-    const prefix = isSelfChat ? SELF_CHAT_REPLY_PREFIX : '';
     const maxBody = Math.max(1000, 3900 - prefix.length);
     const chunks = chunkText(formatted, maxBody);
     for (const chunk of chunks) {
       const payload = `${prefix}${chunk}`;
-      const sent = await sock.sendMessage(chatId, { text: payload });
+      const sent = await activeSock.sendMessage(sendChatId, { text: payload });
       if (sent?.key?.id) {
         recentlySentIds.add(sent.key.id);
+        if (target) agentRoutes.rememberMessageTarget(sent.key.id, target);
       }
     }
   }
 
-  function resolveNumberedQuestionReply(chatId, text) {
-    const pq = pendingQuestionByChat.get(chatId);
+  async function sendWhatsAppReply(sendChatId, canonicalChatId, rawText, isSelfChat, { target = null, forcePrefix = false } = {}) {
+    const labelAf = target?.kind === 'af' && (isSelfChat || forcePrefix || agentRoutes.isMultiAgent(canonicalChatId));
+    const prefix = (isSelfChat || labelAf) ? SELF_CHAT_REPLY_PREFIX : '';
+    if (target?.kind === 'af') {
+      agentRoutes.recordTarget(canonicalChatId, 'af');
+    }
+    await sendFormattedMessage(sendChatId, rawText, prefix, target);
+  }
+
+  async function sendAgentReply(sendChatId, canonicalChatId, route, rawText, isSelfChat, { forcePrefix = false } = {}) {
+    agentRoutes.recordTarget(canonicalChatId, `agent:${route.agent_id}`);
+    const prefix = (isSelfChat || forcePrefix || agentRoutes.isMultiAgent(canonicalChatId))
+      ? agentReplyPrefix(route.name)
+      : '';
+    await sendFormattedMessage(sendChatId, rawText, prefix, {
+      kind: 'agent',
+      agent_id: route.agent_id,
+      name: route.name,
+    });
+  }
+
+  function resolveNumberedQuestionReply(canonicalChatId, text) {
+    const pq = pendingQuestionByChat.get(canonicalChatId);
     if (!pq || !Array.isArray(pq.questions) || pq.questions.length !== 1) return text;
     const q = pq.questions[0];
     if (!Array.isArray(q?.options) || q.options.length === 0) return text;
@@ -180,11 +270,11 @@ export function createWhatsAppController({ dataDir, apiClient, channelsToken, on
     return text;
   }
 
-  async function handleInboundText({ chatId, senderId, isSelfChat, text, pushName }) {
+  async function handleAgentFatherTurn({ sendChatId, canonicalChatId, senderId, isSelfChat, text, pushName, forcePrefix = false }) {
     if (!sock) return;
-    const stopTyping = startTypingKeepAlive(chatId);
+    const stopTyping = startTypingKeepAlive(sendChatId);
     try {
-      const pendingProp = pendingProposalByChat.get(chatId);
+      const pendingProp = pendingProposalByChat.get(canonicalChatId);
       if (pendingProp && pendingProp.status === 'pending') {
         if (pendingProp.action_type === 'create' && isBotTokenLike(text)) {
           try {
@@ -194,20 +284,24 @@ export function createWhatsAppController({ dataDir, apiClient, channelsToken, on
               is_self_chat: isSelfChat,
               telegram_token: text.trim(),
             });
-            pendingProposalByChat.delete(chatId);
+            pendingProposalByChat.delete(canonicalChatId);
             const acct = res.agent?.channel_account || '';
             const uname = acct.replace(/^@/, '');
             const linkLine = uname ? `\n🔗 https://t.me/${uname}` : '';
             await sendWhatsAppReply(
-              chatId,
+              sendChatId,
+              canonicalChatId,
               `✅ ${res.proposal?.result_note || 'Agent created and deployment started.'}${linkLine}`,
-              isSelfChat
+              isSelfChat,
+              { target: { kind: 'af' }, forcePrefix }
             );
           } catch (err) {
             await sendWhatsAppReply(
-              chatId,
+              sendChatId,
+              canonicalChatId,
               `❌ Could not deploy agent: ${err?.message || 'Validation failed.'}`,
-              isSelfChat
+              isSelfChat,
+              { target: { kind: 'af' }, forcePrefix }
             );
           }
           return;
@@ -220,17 +314,21 @@ export function createWhatsAppController({ dataDir, apiClient, channelsToken, on
               sender_id: senderId,
               is_self_chat: isSelfChat,
             });
-            pendingProposalByChat.delete(chatId);
+            pendingProposalByChat.delete(canonicalChatId);
             await sendWhatsAppReply(
-              chatId,
+              sendChatId,
+              canonicalChatId,
               `✅ Applied: ${res.proposal?.result_note || res.proposal?.title || 'Done.'}`,
-              isSelfChat
+              isSelfChat,
+              { target: { kind: 'af' }, forcePrefix }
             );
           } catch (err) {
             await sendWhatsAppReply(
-              chatId,
+              sendChatId,
+              canonicalChatId,
               `❌ Could not apply action: ${err?.message || 'Error.'}`,
-              isSelfChat
+              isSelfChat,
+              { target: { kind: 'af' }, forcePrefix }
             );
           }
           return;
@@ -243,208 +341,522 @@ export function createWhatsAppController({ dataDir, apiClient, channelsToken, on
               sender_id: senderId,
               is_self_chat: isSelfChat,
             });
-            pendingProposalByChat.delete(chatId);
-            await sendWhatsAppReply(chatId, '❌ Action dismissed.', isSelfChat);
+            pendingProposalByChat.delete(canonicalChatId);
+            await sendWhatsAppReply(sendChatId, canonicalChatId, '❌ Action dismissed.', isSelfChat, { target: { kind: 'af' }, forcePrefix });
           } catch (err) {
-            await sendWhatsAppReply(chatId, `⚠️ ${err?.message || 'Could not dismiss.'}`, isSelfChat);
+            await sendWhatsAppReply(sendChatId, canonicalChatId, `⚠️ ${err?.message || 'Could not dismiss.'}`, isSelfChat, { target: { kind: 'af' }, forcePrefix });
           }
           return;
         }
       }
 
-      const resolvedMessage = resolveNumberedQuestionReply(chatId, text);
+      const resolvedMessage = resolveNumberedQuestionReply(canonicalChatId, text);
+      if (/^\/(new|newchat|reset)\b/i.test(resolvedMessage.trim())) {
+        pendingQuestionByChat.delete(canonicalChatId);
+        pendingProposalByChat.delete(canonicalChatId);
+      }
+
       const res = await apiClient.sendTurn({
         channel: 'whatsapp',
-        external_chat_id: chatId,
+        external_chat_id: canonicalChatId,
         sender_id: senderId,
         sender_name: pushName || '',
         is_self_chat: isSelfChat,
         message: resolvedMessage,
       });
 
-      pendingQuestionByChat.delete(chatId);
-      pendingProposalByChat.delete(chatId);
+      pendingQuestionByChat.delete(canonicalChatId);
+      pendingProposalByChat.delete(canonicalChatId);
 
       const parts = [];
       if (res.reply) parts.push(res.reply);
       if (res.pending_question && Array.isArray(res.pending_question.questions) && res.pending_question.questions.length > 0) {
-        pendingQuestionByChat.set(chatId, res.pending_question);
+        setBoundedMap(pendingQuestionByChat, canonicalChatId, res.pending_question, 500);
         parts.push(formatPendingQuestionForWhatsApp(res.pending_question));
       }
       const pendingList = Array.isArray(res.pending_proposals) ? res.pending_proposals : [];
       const latestPending = pendingList.find((p) => p && p.status === 'pending');
       if (latestPending) {
-        pendingProposalByChat.set(chatId, latestPending);
+        setBoundedMap(pendingProposalByChat, canonicalChatId, latestPending, 500);
         parts.push(formatProposalForWhatsApp(latestPending));
       }
 
       if (parts.length > 0) {
-        await sendWhatsAppReply(chatId, parts.join('\n\n'), isSelfChat);
+        await sendWhatsAppReply(sendChatId, canonicalChatId, parts.join('\n\n'), isSelfChat, { target: { kind: 'af' }, forcePrefix });
       }
     } catch (err) {
       await sendWhatsAppReply(
-        chatId,
+        sendChatId,
+        canonicalChatId,
         `⚠️ ${err?.message || 'Agent Father could not answer right now.'}`,
-        isSelfChat
+        isSelfChat,
+        { target: { kind: 'af' }, forcePrefix }
       ).catch(() => {});
     } finally {
       stopTyping();
     }
   }
 
-  async function sendAgentReply(chatId, name, rawText, isSelfChat) {
-    if (!sock) return;
-    const prefix = isSelfChat ? agentReplyPrefix(name) : '';
-    for (const chunk of chunkText(markdownToWhatsApp(rawText), Math.max(1000, 3900 - prefix.length))) {
-      const sent = await sock.sendMessage(chatId, { text: `${prefix}${chunk}` });
-      if (sent?.key?.id) recentlySentIds.add(sent.key.id);
+  async function resolveCodeFast(code) {
+    const cacheKey = `code:${code}`;
+    const cached = resolveCache.get(cacheKey);
+    if (cached && Date.now() - cached.at < RESOLVE_CACHE_TTL_MS) {
+      return cached.route;
     }
+    const res = await apiClient.resolveAgent({ code });
+    const route = { agent_id: res.agent_id, name: res.name };
+    setBoundedMap(resolveCache, cacheKey, { route, at: Date.now() }, 500);
+    return route;
   }
 
-  /**
-   * Picks the agent a message asks for: its code (anyone with the agent's link) or "@Name" (only people
-   * allowed to use Agent Father). Returns { route, body } or null when the message names no agent.
-   */
-  async function pickAgent(text, canUseAgentFather, chatId = null) {
-    const code = parseAgentCode(text);
-    if (code) {
-      const cached = resolveCache.get(`code:${code}`);
-      if (cached && Date.now() - cached.at < RESOLVE_CACHE_TTL_MS) {
-        return { route: cached.route, body: stripAgentCode(text) };
-      }
+  async function resolveCodeWithRetry(code, sendChatId) {
+    const stopTyping = startTypingKeepAlive(sendChatId);
+    try {
       let lastErr = null;
-      // If a newly created agent is still starting up, retry quietly for a few seconds so the user
-      // connects smoothly without seeing a premature "not running" error.
-      for (let attempt = 0; attempt < 6; attempt += 1) {
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        await new Promise((r) => setTimeout(r, 2000));
         try {
           const res = await apiClient.resolveAgent({ code });
           const route = { agent_id: res.agent_id, name: res.name };
-          resolveCache.set(`code:${code}`, { route, at: Date.now() });
-          return { route, body: stripAgentCode(text) };
+          setBoundedMap(resolveCache, `code:${code}`, { route, at: Date.now() }, 500);
+          return route;
         } catch (err) {
           lastErr = err;
-          if (err?.status === 409 && /starting up/i.test(String(err?.message || '')) && attempt < 5) {
-            if (chatId) await sock?.sendPresenceUpdate('composing', chatId).catch(() => {});
-            await new Promise((r) => setTimeout(r, 2000));
+          if (err?.status === 409 && /starting up/i.test(String(err?.message || '')) && attempt < 4) {
             continue;
           }
           throw err;
         }
       }
       throw lastErr;
-    }
-    const mention = canUseAgentFather ? parseAgentMention(text) : null;
-    if (mention) {
-      const mKey = `name:${mention.name.toLowerCase()}`;
-      const cached = resolveCache.get(mKey);
-      if (cached && Date.now() - cached.at < RESOLVE_CACHE_TTL_MS) {
-        return { route: cached.route, body: mention.rest };
-      }
-      try {
-        const res = await apiClient.resolveAgent({ name: mention.name, owner: true });
-        const route = { agent_id: res.agent_id, name: res.name };
-        resolveCache.set(mKey, { route, at: Date.now() });
-        return { route, body: mention.rest };
-      } catch (err) {
-        if (err?.status === 404) return null; // not an agent name: the message goes to Agent Father
-        throw err;
-      }
-    }
-    return null;
-  }
-
-  /**
-   * A message for an agent on the shared number. Returns false when it is not for an agent
-   * (then Agent Father handles it, if the sender may use it).
-   */
-  async function handleAgentText({ chatId, senderId, isSelfChat, text, canUseAgentFather }) {
-    const current = agentRoutes.get(chatId);
-    if (current && isExitText(text)) {
-      agentRoutes.delete(chatId);
-      failedCodeChats.delete(chatId);
-      const back = canUseAgentFather ? ' You are back with Agent Father.' : ' Open an agent link to talk again.';
-      await sendWhatsAppReply(chatId, `👋 You left the chat with *${current.name}*.${back}`, isSelfChat);
-      return true;
-    }
-    const explicitCode = parseAgentCode(text);
-    const trimmedLower = String(text ?? '').trim().toLowerCase();
-    const isAfCommand = /^\/(start|help|agents|new|newchat|reset)\b/.test(trimmedLower);
-    let picked = null;
-    try {
-      picked = await pickAgent(text, canUseAgentFather, chatId);
-    } catch (err) {
-      // Unknown code from someone who may not use Agent Father: stay silent (it may not be meant for us,
-      // e.g. another Agent Factory linked to the same number).
-      if (err?.status === 404 && !canUseAgentFather && !current) return true;
-      // The user explicitly tried to switch to another agent code that isn't ready: clear the stale
-      // previous route so their next message ("Hi") doesn't get answered by the wrong old agent.
-      if (explicitCode) {
-        agentRoutes.delete(chatId);
-        if (!isSelfChat) failedCodeChats.set(chatId, Date.now());
-      }
-      // The sender explicitly asked for an agent: say why it is not available.
-      await sendWhatsAppReply(chatId, `⚠️ ${err?.message || 'This agent is not available right now.'}`, isSelfChat);
-      return true;
-    }
-    const route = picked?.route || current;
-    if (!route) {
-      if (!isSelfChat && !isAfCommand) {
-        const failedAt = failedCodeChats.get(chatId) || 0;
-        if (failedAt && Date.now() - failedAt < FAILED_CODE_TTL_MS) {
-          if (isExitText(text)) {
-            failedCodeChats.delete(chatId);
-            return true;
-          }
-          await sendWhatsAppReply(chatId, '⚠️ No agent is active in this chat. Send a valid agent link (#code) to start chatting.', isSelfChat);
-          return true;
-        }
-        if (failedAt) failedCodeChats.delete(chatId);
-      }
-      if (isAfCommand) failedCodeChats.delete(chatId);
-      return false;
-    }
-
-    failedCodeChats.delete(chatId);
-    const stopTyping = startTypingKeepAlive(chatId);
-    try {
-      let body = text;
-      let introHeader = '';
-      if (picked) {
-        agentRoutes.set(chatId, route);
-        body = picked.body;
-        const switched = !current || current.agent_id !== route.agent_id;
-        if (!body) {
-          if (switched) {
-            await sendAgentReply(chatId, route.name, `💬 You are now chatting with *${route.name}*. Send *exit* to leave.`, isSelfChat);
-          }
-          return true;
-        }
-        if (switched) {
-          introHeader = `💬 _Connected to *${route.name}* (send *exit* to leave)_\n\n`;
-        }
-      }
-      const res = await apiClient.agentMessage({ agent_id: route.agent_id, sender_id: senderId, text: body });
-      await sendAgentReply(chatId, route.name, `${introHeader}${res.reply || '…'}`, isSelfChat);
-    } catch (err) {
-      if (err?.status === 404) {
-        agentRoutes.delete(chatId);
-        resolveCache.clear();
-      }
-      await sendAgentReply(chatId, route.name, `⚠️ ${err?.message || `${route.name} could not answer right now.`}`, isSelfChat).catch(() => {});
     } finally {
       stopTyping();
     }
-    return true;
   }
 
-  function enqueueChatWork(chatId, fn) {
-    const prev = chatQueues.get(chatId) || Promise.resolve();
-    const next = prev.then(fn, fn).finally(() => {
-      if (chatQueues.get(chatId) === next) {
-        chatQueues.delete(chatId);
+  async function resolveMentionFast(agentName) {
+    const mKey = `name:${agentName.toLowerCase()}`;
+    const cached = resolveCache.get(mKey);
+    if (cached && Date.now() - cached.at < RESOLVE_CACHE_TTL_MS) {
+      return cached.route;
+    }
+    try {
+      const res = await apiClient.resolveAgent({ name: agentName, owner: true });
+      const route = { agent_id: res.agent_id, name: res.name };
+      setBoundedMap(resolveCache, mKey, { route, at: Date.now() }, 500);
+      return route;
+    } catch (err) {
+      if (err?.status === 404) return null;
+      throw err;
+    }
+  }
+
+  async function runAgentTurn({ sendChatId, canonicalChatId, senderId, isSelfChat, route, body, introHeader = '', via = 'sticky', forcePrefix = false }) {
+    if (!sock) return;
+    const stopTyping = startTypingKeepAlive(sendChatId);
+    try {
+      const epoch = agentRoutes.getEpoch(canonicalChatId, route.agent_id);
+      const payload = { agent_id: route.agent_id, sender_id: senderId, text: body };
+      if (epoch) payload.session_epoch = epoch;
+      const res = await apiClient.agentMessage(payload);
+      await sendAgentReply(
+        sendChatId,
+        canonicalChatId,
+        route,
+        `${introHeader}${res.reply || '…'}`,
+        isSelfChat,
+        { forcePrefix }
+      );
+    } catch (err) {
+      if (err?.status === 404 || err?.status === 409) {
+        evictResolveCacheForAgent(route.agent_id);
+      }
+      if (err?.status === 404 && via === 'sticky' && agentRoutes.get(canonicalChatId)?.agent_id === route.agent_id) {
+        agentRoutes.delete(canonicalChatId);
+      }
+      await sendAgentReply(
+        sendChatId,
+        canonicalChatId,
+        route,
+        `⚠️ ${err?.message || `${route.name} could not answer right now.`}`,
+        isSelfChat,
+        { forcePrefix }
+      ).catch(() => {});
+    } finally {
+      stopTyping();
+    }
+  }
+
+  /**
+   * Routes one inbound message in a fast serialized per-chat lane, then dispatches the slow
+   * LLM turn onto an isolated per-(canonicalChatId, targetKey) lane so talking to multiple
+   * agents (and Agent Father) happens concurrently with zero cross-talk or head-of-line blocking.
+   */
+  function dispatchInboundMessage({ sendChatId, altChatId, senderId, isSelfChat, text, quotedId, pushName, canUseAgentFather }) {
+    const { canonicalChatId, canonicalSenderId } = canonicalize(sendChatId, altChatId, senderId);
+    const runTarget = (targetKey, fn) => {
+      workQueue.enqueueTarget(canonicalChatId, targetKey, fn);
+    };
+
+    workQueue.enqueueRoute(canonicalChatId, async () => {
+      const current = agentRoutes.get(canonicalChatId);
+      const explicitCode = parseAgentCode(text);
+      const afMention = canUseAgentFather ? parseAgentFatherMention(text) : null;
+      const cmdInfo = parseAgentCommand(text);
+      const quotedTarget = quotedId ? agentRoutes.getMessageTarget(quotedId) : null;
+
+      // 1. Explicit exit command
+      if (isExitText(text) || cmdInfo?.cmd === 'exit') {
+        if (current) {
+          agentRoutes.delete(canonicalChatId);
+          failedCodeChats.delete(canonicalChatId);
+          const back = canUseAgentFather ? ' You are back with Agent Father.' : ' Open an agent link to talk again.';
+          runTarget('sys', () => sendWhatsAppReply(sendChatId, canonicalChatId, `👋 You left the chat with *${current.name}*.${back}`, isSelfChat));
+          return;
+        }
+        if (hasRecentFailedCode(canonicalChatId)) {
+          failedCodeChats.delete(canonicalChatId);
+          return;
+        }
+        if (!canUseAgentFather) return;
+      }
+
+      // 2. Explicit @AgentFather mention (owner/allowlisted only)
+      if (afMention) {
+        failedCodeChats.delete(canonicalChatId);
+        if (!afMention.rest) {
+          if (current) agentRoutes.delete(canonicalChatId);
+          runTarget('af', () => sendWhatsAppReply(
+            sendChatId,
+            canonicalChatId,
+            current
+              ? `⚡ Switched back from *${current.name}* to *Agent Father*.`
+              : '⚡ You are chatting with *Agent Father*.',
+            isSelfChat,
+            { target: { kind: 'af' }, forcePrefix: true }
+          ));
+          return;
+        }
+        runTarget('af', () => handleAgentFatherTurn({
+          sendChatId,
+          canonicalChatId,
+          senderId: canonicalSenderId,
+          isSelfChat,
+          text: afMention.rest,
+          pushName,
+          forcePrefix: true,
+        }));
+        return;
+      }
+
+      // 3. Slash commands handled cleanly without triggering agent 422 errors
+      if (cmdInfo) {
+        if (cmdInfo.cmd === 'agents') {
+          if (canUseAgentFather) {
+            failedCodeChats.delete(canonicalChatId);
+            runTarget('af', () => handleAgentFatherTurn({
+              sendChatId,
+              canonicalChatId,
+              senderId: canonicalSenderId,
+              isSelfChat,
+              text: '/agents',
+              pushName,
+              forcePrefix: Boolean(current),
+            }));
+          } else {
+            const msg = current
+              ? `💬 Active agent: *${current.name}*. Send another agent link (#code) to switch, or *exit* to leave.`
+              : 'Send an agent link (#code) to start chatting with an agent.';
+            runTarget('sys', () => sendWhatsAppReply(sendChatId, canonicalChatId, msg, isSelfChat));
+          }
+          return;
+        }
+
+        if (cmdInfo.cmd === 'status' || cmdInfo.cmd === 'whoami') {
+          const recent = agentRoutes.recentTargets(canonicalChatId);
+          const lines = [];
+          lines.push(current
+            ? `💬 Active agent: *${current.name}*`
+            : (canUseAgentFather ? '⚡ Active assistant: *Agent Father*' : 'No active agent in this chat.'));
+          if (recent.length > 1) {
+            lines.push(`Threads in this chat: ${recent.length} (swipe-reply to any message to talk directly to that agent without switching).`);
+          }
+          lines.push(canUseAgentFather
+            ? 'Tips: `@Name: message` to message in parallel · `/new` to reset current thread · `exit` to leave active agent · `/agents` to list all.'
+            : 'Tips: send `#code` to switch agents · swipe-reply to continue a previous agent thread · `/new` to reset · `exit` to leave.');
+          runTarget('sys', () => sendWhatsAppReply(sendChatId, canonicalChatId, lines.join('\n'), isSelfChat));
+          return;
+        }
+
+        if (cmdInfo.cmd === 'new' || cmdInfo.cmd === 'newchat' || cmdInfo.cmd === 'reset') {
+          const resetAgent = quotedTarget?.kind === 'agent'
+            ? { agent_id: quotedTarget.agent_id, name: quotedTarget.name }
+            : current;
+          if (resetAgent && quotedTarget?.kind !== 'af') {
+            agentRoutes.bumpEpoch(canonicalChatId, resetAgent.agent_id);
+            runTarget(`agent:${resetAgent.agent_id}`, () => sendAgentReply(
+              sendChatId,
+              canonicalChatId,
+              resetAgent,
+              `🆕 Started a fresh conversation with *${resetAgent.name}*. Other agents and chats are unaffected.`,
+              isSelfChat,
+              { forcePrefix: quotedTarget?.kind === 'agent' }
+            ));
+            return;
+          }
+          if (canUseAgentFather) {
+            failedCodeChats.delete(canonicalChatId);
+            runTarget('af', () => handleAgentFatherTurn({
+              sendChatId,
+              canonicalChatId,
+              senderId: canonicalSenderId,
+              isSelfChat,
+              text: '/new',
+              pushName,
+            }));
+          } else {
+            runTarget('sys', () => sendWhatsAppReply(sendChatId, canonicalChatId, 'Send a valid agent link (#code) to start a conversation.', isSelfChat));
+          }
+          return;
+        }
+
+        if (cmdInfo.cmd === 'help') {
+          if (current || !canUseAgentFather) {
+            const helpLines = [
+              '*WhatsApp Agent Commands*',
+              '• Send `#code` to open or switch to an agent',
+              canUseAgentFather ? '• `@AgentName: question` to message any agent in parallel' : null,
+              '• Swipe-reply to any agent message to respond directly to that agent',
+              '• `/new` — reset only the current agent session',
+              '• `/status` — see active agent & thread tips',
+              canUseAgentFather ? '• `/agents` — list all your agents' : null,
+              '• `exit` — leave the active agent',
+            ].filter(Boolean);
+            runTarget('sys', () => sendWhatsAppReply(sendChatId, canonicalChatId, helpLines.join('\n'), isSelfChat));
+          } else {
+            runTarget('af', () => handleAgentFatherTurn({
+              sendChatId,
+              canonicalChatId,
+              senderId: canonicalSenderId,
+              isSelfChat,
+              text: '/help',
+              pushName,
+            }));
+          }
+          return;
+        }
+      }
+
+      // 4. Explicit #code (anyone with the agent's link)
+      if (explicitCode) {
+        const body = stripAgentCode(text);
+        let route = null;
+        try {
+          route = await resolveCodeFast(explicitCode);
+        } catch (err) {
+          if (err?.status === 409 && /starting up/i.test(String(err?.message || ''))) {
+            // Do NOT block other agents while this newly created agent finishes booting.
+            if (current) agentRoutes.delete(canonicalChatId);
+            failedCodeChats.delete(canonicalChatId);
+            runTarget(`code:${explicitCode}`, async () => {
+              try {
+                const readyRoute = await resolveCodeWithRetry(explicitCode, sendChatId);
+                agentRoutes.set(canonicalChatId, readyRoute);
+                if (!body) {
+                  await sendAgentReply(
+                    sendChatId,
+                    canonicalChatId,
+                    readyRoute,
+                    `💬 You are now chatting with *${readyRoute.name}*. Send *exit* to leave.`,
+                    isSelfChat,
+                    { forcePrefix: true }
+                  );
+                  return;
+                }
+                await runAgentTurn({
+                  sendChatId,
+                  canonicalChatId,
+                  senderId: canonicalSenderId,
+                  isSelfChat,
+                  route: readyRoute,
+                  body,
+                  introHeader: `💬 _Connected to *${readyRoute.name}* (send *exit* to leave)_\n\n`,
+                  via: 'code',
+                  forcePrefix: true,
+                });
+              } catch (retryErr) {
+                if (!isSelfChat) setBoundedMap(failedCodeChats, canonicalChatId, Date.now(), 500);
+                await sendWhatsAppReply(sendChatId, canonicalChatId, `⚠️ ${retryErr?.message || 'This agent is not available right now.'}`, isSelfChat).catch(() => {});
+              }
+            });
+            return;
+          }
+          if (err?.status === 404 && !canUseAgentFather && !current) return;
+          agentRoutes.delete(canonicalChatId);
+          if (!isSelfChat) setBoundedMap(failedCodeChats, canonicalChatId, Date.now(), 500);
+          runTarget('sys', () => sendWhatsAppReply(sendChatId, canonicalChatId, `⚠️ ${err?.message || 'This agent is not available right now.'}`, isSelfChat));
+          return;
+        }
+
+        failedCodeChats.delete(canonicalChatId);
+        const switched = !current || current.agent_id !== route.agent_id;
+        agentRoutes.set(canonicalChatId, route);
+        agentRoutes.recordTarget(canonicalChatId, `agent:${route.agent_id}`);
+        if (!body) {
+          if (switched) {
+            runTarget(`agent:${route.agent_id}`, () => sendAgentReply(
+              sendChatId,
+              canonicalChatId,
+              route,
+              `💬 You are now chatting with *${route.name}*. Send *exit* to leave.`,
+              isSelfChat,
+              { forcePrefix: true }
+            ));
+          }
+          return;
+        }
+        const introHeader = switched ? `💬 _Connected to *${route.name}* (send *exit* to leave)_\n\n` : '';
+        runTarget(`agent:${route.agent_id}`, () => runAgentTurn({
+          sendChatId,
+          canonicalChatId,
+          senderId: canonicalSenderId,
+          isSelfChat,
+          route,
+          body,
+          introHeader,
+          via: 'code',
+          forcePrefix: switched,
+        }));
+        return;
+      }
+
+      // 5. Explicit @AgentName mention (owner/allowlisted only) — runs in parallel across agents!
+      const mention = canUseAgentFather ? parseAgentMention(text) : null;
+      if (mention) {
+        let route = null;
+        try {
+          route = await resolveMentionFast(mention.name);
+        } catch (err) {
+          runTarget('sys', () => sendWhatsAppReply(sendChatId, canonicalChatId, `⚠️ ${err?.message || 'This agent is not available right now.'}`, isSelfChat));
+          return;
+        }
+        if (route) {
+          failedCodeChats.delete(canonicalChatId);
+          agentRoutes.recordTarget(canonicalChatId, `agent:${route.agent_id}`);
+          if (!mention.rest) {
+            const switched = !current || current.agent_id !== route.agent_id;
+            agentRoutes.set(canonicalChatId, route);
+            if (switched) {
+              runTarget(`agent:${route.agent_id}`, () => sendAgentReply(
+                sendChatId,
+                canonicalChatId,
+                route,
+                `💬 You are now chatting with *${route.name}*. Send *exit* to leave.`,
+                isSelfChat,
+                { forcePrefix: true }
+              ));
+            }
+            return;
+          }
+          // Only set sticky route if none is active yet, so parallel "@A: q1" / "@B: q2" never hijack each other!
+          const mentionCmd = parseAgentCommand(mention.rest);
+          if (mentionCmd && (mentionCmd.cmd === 'new' || mentionCmd.cmd === 'newchat' || mentionCmd.cmd === 'reset')) {
+            agentRoutes.bumpEpoch(canonicalChatId, route.agent_id);
+            runTarget(`agent:${route.agent_id}`, () => sendAgentReply(
+              sendChatId,
+              canonicalChatId,
+              route,
+              `🆕 Started a fresh conversation with *${route.name}*. Other agents and chats are unaffected.`,
+              isSelfChat,
+              { forcePrefix: true }
+            ));
+            return;
+          }
+          if (!current) {
+            agentRoutes.set(canonicalChatId, route);
+          }
+          runTarget(`agent:${route.agent_id}`, () => runAgentTurn({
+            sendChatId,
+            canonicalChatId,
+            senderId: canonicalSenderId,
+            isSelfChat,
+            route,
+            body: mention.rest,
+            via: 'mention',
+            forcePrefix: true,
+          }));
+          return;
+        }
+        // Not an agent name: fall through to quoted-reply / Agent Father.
+      }
+
+      // 6. Native WhatsApp swipe-to-reply routing (never alters sticky route!)
+      if (quotedTarget?.kind === 'agent') {
+        const qRoute = { agent_id: quotedTarget.agent_id, name: quotedTarget.name };
+        failedCodeChats.delete(canonicalChatId);
+        runTarget(`agent:${qRoute.agent_id}`, () => runAgentTurn({
+          sendChatId,
+          canonicalChatId,
+          senderId: canonicalSenderId,
+          isSelfChat,
+          route: qRoute,
+          body: text,
+          via: 'quote',
+          forcePrefix: true,
+        }));
+        return;
+      }
+      if (quotedTarget?.kind === 'af' && canUseAgentFather) {
+        runTarget('af', () => handleAgentFatherTurn({
+          sendChatId,
+          canonicalChatId,
+          senderId: canonicalSenderId,
+          isSelfChat,
+          text,
+          pushName,
+          forcePrefix: Boolean(current),
+        }));
+        return;
+      }
+
+      // 7. Sticky agent route
+      if (current) {
+        failedCodeChats.delete(canonicalChatId);
+        runTarget(`agent:${current.agent_id}`, () => runAgentTurn({
+          sendChatId,
+          canonicalChatId,
+          senderId: canonicalSenderId,
+          isSelfChat,
+          route: current,
+          body: text,
+          via: 'sticky',
+        }));
+        return;
+      }
+
+      // 8. Recent failed #code attempt (fixes dead-code UX for external customers)
+      if (!isSelfChat && hasRecentFailedCode(canonicalChatId)) {
+        runTarget('sys', () => sendWhatsAppReply(
+          sendChatId,
+          canonicalChatId,
+          '⚠️ No agent is active in this chat. Send a valid agent link (#code) to start chatting.',
+          isSelfChat
+        ));
+        return;
+      }
+
+      // 9. Agent Father fallback (authorized senders only)
+      if (canUseAgentFather) {
+        runTarget('af', () => handleAgentFatherTurn({
+          sendChatId,
+          canonicalChatId,
+          senderId: canonicalSenderId,
+          isSelfChat,
+          text,
+          pushName,
+        }));
       }
     });
-    chatQueues.set(chatId, next);
   }
 
   async function resolveWaVersion() {
@@ -478,6 +890,7 @@ export function createWhatsAppController({ dataDir, apiClient, channelsToken, on
     sock = nextSock;
 
     nextSock.ev.on('creds.update', () => {
+      if (gen !== generation) return;
       saveCreds().catch((err) => safeLog(`saveCreds error: ${err?.message}`));
     });
 
@@ -499,12 +912,18 @@ export function createWhatsAppController({ dataDir, apiClient, channelsToken, on
         error = null;
         phone = phoneFromJid(nextSock.user?.id || '');
         name = nextSock.user?.name || nextSock.user?.verifiedName || null;
+        const ownPn = normalizeWhatsAppJid(nextSock.user?.id || '');
+        const ownLidNorm = normalizeWhatsAppJid(nextSock.user?.lid || '');
+        if (ownPn && ownLidNorm && ownPn !== ownLidNorm) {
+          agentRoutes.setAlias(ownLidNorm, ownPn);
+        }
         connectedAtSec = Math.floor(Date.now() / 1000) - 5;
         notifyWaiters();
         return;
       }
 
       if (connection === 'close') {
+        clearAllTyping();
         const statusCode = lastDisconnect?.error?.output?.statusCode;
         const msgText = String(lastDisconnect?.error?.message || '');
 
@@ -582,17 +1001,39 @@ export function createWhatsAppController({ dataDir, apiClient, channelsToken, on
           minTimestampSec: connectedAtSec,
         });
         if (!decision.accept) {
-          // Someone who may not use Agent Father: only answered when talking to an agent (code or open route).
           const c = decision.candidate;
-          if (!c || !(agentRoutes.has(c.chatId) || parseAgentCode(c.text))) continue;
+          if (!c) continue;
+          const canon = agentRoutes.canonicalChatId(c.altChatId || c.chatId);
+          const quotedTarget = c.quotedId ? agentRoutes.getMessageTarget(c.quotedId) : null;
+          const relevant = agentRoutes.has(c.chatId)
+            || agentRoutes.has(canon)
+            || Boolean(parseAgentCode(c.text))
+            || hasRecentFailedCode(canon)
+            || quotedTarget?.kind === 'agent';
+          if (!relevant) continue;
           if (msg.key?.id) seenMessageIds.add(msg.key.id);
-          enqueueChatWork(c.chatId, () => handleAgentText({ ...c, canUseAgentFather: false }));
+          dispatchInboundMessage({
+            sendChatId: c.chatId,
+            altChatId: c.altChatId || '',
+            senderId: c.senderId,
+            isSelfChat: false,
+            text: c.text,
+            quotedId: c.quotedId || null,
+            pushName: msg.pushName || '',
+            canUseAgentFather: false,
+          });
           continue;
         }
         if (msg.key?.id) seenMessageIds.add(msg.key.id);
-        enqueueChatWork(decision.chatId, async () => {
-          if (await handleAgentText({ ...decision, canUseAgentFather: true })) return;
-          await handleInboundText({ ...decision, pushName: msg.pushName || '' });
+        dispatchInboundMessage({
+          sendChatId: decision.chatId,
+          altChatId: decision.altChatId || '',
+          senderId: decision.senderId,
+          isSelfChat: decision.isSelfChat,
+          text: decision.text,
+          quotedId: decision.quotedId || null,
+          pushName: msg.pushName || '',
+          canUseAgentFather: true,
         });
       }
     });
@@ -641,6 +1082,11 @@ export function createWhatsAppController({ dataDir, apiClient, channelsToken, on
     return getStatus();
   }
 
+  async function close() {
+    agentRoutes.flush();
+    await closeSocket(false);
+  }
+
   async function disconnect() {
     await closeSocket(true);
     clearAuthDir();
@@ -652,6 +1098,7 @@ export function createWhatsAppController({ dataDir, apiClient, channelsToken, on
     pendingQuestionByChat.clear();
     pendingProposalByChat.clear();
     failedCodeChats.clear();
+    resolveCache.clear();
     agentRoutes.clear();
     notifyWaiters();
     return getStatus();
@@ -683,8 +1130,9 @@ export function createWhatsAppController({ dataDir, apiClient, channelsToken, on
       error,
       access_mode: accessMode,
       allowed_users: allowedUsers,
+      in_flight: workQueue.activeCount(),
     };
   }
 
-  return { connect, disconnect, setPolicy, resumeIfPaired, status: getStatus };
+  return { connect, close, disconnect, setPolicy, resumeIfPaired, status: getStatus };
 }

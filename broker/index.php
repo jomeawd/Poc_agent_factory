@@ -512,7 +512,7 @@ if ($route('POST', '/agents/([0-9a-f-]+)/message')) {
     $b = body();
     $text = $b['text'] ?? null;
     $session = $b['session'] ?? 'office';
-    $ragContext = isset($b['rag_context']) && is_string($b['rag_context']) ? mb_substr(trim($b['rag_context']), 0, 6000) : null;
+    $ragContext = isset($b['rag_context']) && is_string($b['rag_context']) ? mb_substr(trim($b['rag_context']), 0, 7500) : null;
     if (!is_string($text) || trim($text) === '' || mb_strlen($text) > 8000 || str_starts_with(ltrim($text), '/')
         || !is_string($session) || !preg_match('/^[a-z0-9-]{1,40}$/', $session)) {
         fail(422, 'Invalid message');
@@ -563,18 +563,7 @@ if ($route('PUT', '/agents/([0-9a-f-]+)/fine-tune')) {
         // Ensure config.yaml enables af-fine-tune and keeps a large context_file_max_chars on older containers.
         $cfgRaw = exec_stdout($cname, ['cat', "$dir/config.yaml"], $user, false);
         if ($cfgRaw !== '') {
-            $cfgNext = $cfgRaw;
-            if (!str_contains($cfgNext, 'context_file_max_chars:')) {
-                $cfgNext = rtrim($cfgNext) . "\ncontext_file_max_chars: 70000\n";
-            }
-            if (!str_contains($cfgNext, HERMES_FINE_TUNE_PLUGIN)) {
-                $cfgNext = (string)preg_replace(
-                    '/(enabled:\s*\[)([^\]]*)(\])/',
-                    '$1$2, ' . HERMES_FINE_TUNE_PLUGIN . '$3',
-                    $cfgNext,
-                    1
-                );
-            }
+            $cfgNext = ensure_hermes_fine_tune_config($cfgRaw);
             if ($cfgNext !== $cfgRaw) {
                 $write['config.yaml'] = $cfgNext;
             }

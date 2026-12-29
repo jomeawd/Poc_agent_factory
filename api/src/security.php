@@ -178,7 +178,8 @@ function active_job(string $agentId, string $tenantId): ?array
 function public_agent(array $a, ?array $job = null): array
 {
     $acct = $a['channel_account'] ?? '';
-    if ($a['channel_type'] === 'whatsapp' && strlen($acct) > 6) {
+    // Keep public WhatsApp routing codes (e.g. "WhatsApp #1a2b3c4d") readable; mask phone numbers only.
+    if ($a['channel_type'] === 'whatsapp' && strlen($acct) > 6 && !preg_match('/^WhatsApp #[0-9a-f]{8}$/i', $acct)) {
         $acct = substr($acct, 0, 4) . str_repeat('•', strlen($acct) - 6) . substr($acct, -2);
     }
     $iso = fn(?string $t) => $t ? (new DateTimeImmutable($t))->format(DATE_ATOM) : null;

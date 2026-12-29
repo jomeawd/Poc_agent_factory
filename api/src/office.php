@@ -341,8 +341,19 @@ function office_message(array $agent, string $text, string $session = 'office'):
         api_fail(429, 'Too many messages in a minute. Wait a moment.');
     }
     event($agent['tenant_id'], $agent['id'], 'office_message', 'requested');
+    $payload = ['text' => $text, 'session' => $session];
+    if (function_exists('agent_build_rag_context')) {
+        try {
+            $rag = agent_build_rag_context($agent, $text, ['channel' => 'office']);
+            if ($rag['context'] !== '') {
+                $payload['rag_context'] = $rag['context'];
+            }
+        } catch (Throwable) {
+            // Soft fail: office message still runs without extra RAG context.
+        }
+    }
     try {
-        $reply = broker('POST', "/agents/{$agent['id']}/message", ['text' => $text, 'session' => $session], [], 170)['reply'] ?? '';
+        $reply = broker('POST', "/agents/{$agent['id']}/message", $payload, [], 170)['reply'] ?? '';
     } catch (StepError $e) {
         event($agent['tenant_id'], $agent['id'], 'office_message', 'failed', $e->getMessage());
         api_fail($e->getCode() === 409 ? 409 : 502, $e->getCode() === 409 ? "{$agent['name']} is not running." : "{$agent['name']} could not answer right now.");
