@@ -928,7 +928,28 @@ function knowledge_circle_create(array $u, array $b): array
             if ($src !== null && !q1('SELECT 1 FROM agents WHERE id=? AND tenant_id=?', $src, $u['tenant_id'])) {
                 api_fail(422, 'One of the selected facts comes from an unknown agent.');
             }
-            $newFacts[] = ['fact' => $text, 'agent_id' => $src, 'personal' => is_array($nf) && ($nf['personal'] ?? false) === true];
+            $nfHidden = is_array($nf) && array_key_exists('hidden_from', $nf) && is_array($nf['hidden_from'])
+                ? array_values(array_intersect(knowledge_hidden_ids($nf['hidden_from']), $ids))
+                : [];
+            $newFacts[] = [
+                'fact' => $text,
+                'agent_id' => $src,
+                'personal' => is_array($nf) && ($nf['personal'] ?? false) === true,
+                'hidden_from' => $nfHidden,
+            ];
+        }
+    }
+    // Optional per-fact visibility overrides chosen when wiring a new circuit: {sourceMemoryId: [hiddenAgentId, ...]}.
+    $importHiddenOverrides = [];
+    if (array_key_exists('import_hidden_from', $b) && $b['import_hidden_from'] !== null) {
+        if (!is_array($b['import_hidden_from'])) {
+            api_fail(422, 'import_hidden_from: a map of fact id to hidden agent ids');
+        }
+        foreach ($b['import_hidden_from'] as $mid => $hids) {
+            if (!is_string($mid) || !is_uuid($mid) || !is_array($hids)) {
+                api_fail(422, 'import_hidden_from: invalid entry');
+            }
+            $importHiddenOverrides[$mid] = array_values(array_intersect(knowledge_hidden_ids($hids), $ids));
         }
     }
     // Files chosen from what the agents know: copied into the new circle's files.
@@ -958,7 +979,7 @@ function knowledge_circle_create(array $u, array $b): array
     }
     $id = uuid4();
     $docsCopied = 0;
-    $imported = tx(function () use ($u, $id, $f, $ids, $importIds, $importDocIds, $newFacts, &$docsCopied): int {
+    $imported = tx(function () use ($u, $id, $f, $ids, $importIds, $importDocIds, $newFacts, $importHiddenOverrides, &$docsCopied): int {
         q('INSERT INTO knowledge_circles(id, tenant_id, name, color, pool, memory, memory_personal, live, created_by) VALUES (?,?,?,?,?,?,?,?,?)',
             $id, $u['tenant_id'], $f['name'], $f['color'], $f['pool'], $f['memory'], $f['memory_personal'], $f['live'], $u['id'] ?? null);
         knowledge_set_circle_agents($u, $id, $ids);
@@ -977,10 +998,11 @@ function knowledge_circle_create(array $u, array $b): array
                 continue;
             }
             $done = q(
-                'INSERT INTO knowledge_memories(id, tenant_id, circle_id, agent_id, fact, fact_key, personal, created_by)
-                 VALUES (?,?,?,?,?,?,?,?)
+                'INSERT INTO knowledge_memories(id, tenant_id, circle_id, agent_id, fact, fact_key, personal, hidden_from, created_by)
+                 VALUES (?,?,?,?,?,?,?,?::jsonb,?)
                  ON CONFLICT (circle_id, fact_key) WHERE fact_key <> \'\' DO NOTHING RETURNING id',
-                uuid4(), $u['tenant_id'], $id, $nf['agent_id'], $nf['fact'], $fk, $nf['personal'], $u['id'] ?? null
+                uuid4(), $u['tenant_id'], $id, $nf['agent_id'], $nf['fact'], $fk, $nf['personal'],
+                json_encode($nf['hidden_from'], JSON_UNESCAPED_UNICODE), $u['id'] ?? null
             );
             $importedCount += count($done);
         }
@@ -1010,8 +1032,11 @@ function knowledge_circle_create(array $u, array $b): array
                 if ($fk !== '') {
                     $seenKeys[$fk] = true;
                 }
-                // Preserve per-agent hide rules for any member carried into the new circle.
-                $hiddenCarry = array_values(array_intersect(knowledge_hidden_ids($sf['hidden_from'] ?? null), $ids));
+                // Apply explicit per-agent hide overrides chosen in the circuit config; otherwise preserve source rules.
+                $srcId = (string)($sf['id'] ?? '');
+                $hiddenCarry = array_key_exists($srcId, $importHiddenOverrides)
+                    ? $importHiddenOverrides[$srcId]
+                    : array_values(array_intersect(knowledge_hidden_ids($sf['hidden_from'] ?? null), $ids));
                 q(
                     'INSERT INTO knowledge_memories(id, tenant_id, circle_id, agent_id, fact, fact_key, personal, hidden_from, created_by)
                      VALUES (?,?,?,?,?,?,?,?::jsonb,?)
@@ -1138,7 +1163,7 @@ function knowledge_agent_known(array $u, string $agentId): array
         }
         $seen[$k] = true;
         $facts[] = ['id' => $r['id'], 'fact' => $r['fact'], 'by' => $r['by_name'], 'circle' => $r['circle'], 'color' => $r['color'],
-            'personal' => knowledge_bool($r['personal'] ?? false), 'created_at' => $r['created_at']];
+            'personal' => knowledge_bool($r['personal'] ?? false), 'hidden_from' => knowledge_hidden_ids($r['hidden_from'] ?? null), 'created_at' => $r['created_at']];
     }
     $data = knowledge_tenant_data($u['tenant_id']);
     $docs = [];

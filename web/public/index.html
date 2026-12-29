@@ -263,22 +263,29 @@
             <header class="page-head">
               <div>
                 <h1 class="page-title">Knowledge</h1>
-                <p class="page-sub">Give your agents files to learn from, and group them into <b>circles</b>: agents in a circle share what they know and know each other, so each one can send a customer to the teammate who handles it.</p>
+                <p class="page-sub">Click an agent node, then click another agent node to draw a knowledge arrow and configure what they share or hide in a <b>circuit</b>.</p>
               </div>
-              <button class="btn primary" id="kn-new-circle" type="button" hidden>+ New circle</button>
             </header>
             <div class="kn-sync" id="kn-sync" hidden></div>
             <p class="error" id="kn-err" hidden></p>
-            <form class="panel kn-circle-form" id="kn-circle-form" hidden></form>
             <section class="panel kn-map-panel" id="kn-map-panel">
               <div class="kn-map-head">
-                <h2>Knowledge map</h2>
-                <p class="muted small">Each dot is an agent (bigger = knows more). A coloured line means two agents share knowledge in that circle.</p>
+                <div class="kn-map-title-wrap">
+                  <h2>Agent circuits</h2>
+                  <span class="kn-map-stats" id="kn-map-stats"></span>
+                </div>
+                <div class="kn-connect-bar" id="kn-connect-bar"></div>
               </div>
-              <svg class="kn-map" id="kn-map" role="img" aria-label="Knowledge map of your agents"></svg>
+              <div class="kn-stage" id="kn-stage" aria-label="Interactive agent knowledge circuits canvas">
+                <svg class="kn-wires" id="kn-wires" aria-hidden="true"></svg>
+                <div class="kn-nodes" id="kn-nodes"></div>
+              </div>
               <div class="kn-legend" id="kn-legend"></div>
             </section>
-            <h2 class="kn-section-title">Circles</h2>
+            <dialog class="panel kn-circle-dialog" id="kn-circle-dialog">
+              <form class="kn-circle-form" id="kn-circle-form"></form>
+            </dialog>
+            <h2 class="kn-section-title">Circuits</h2>
             <div class="kn-grid" id="kn-circles"></div>
             <div id="kn-own-files"></div>
             <section class="kn-ft-section" id="kn-ft-section">
