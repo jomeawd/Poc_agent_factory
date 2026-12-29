@@ -118,6 +118,9 @@ services:
       BROKER_TOKEN: ${BROKER_TOKEN:-}
       OWNER_EMAIL: ${OWNER_EMAIL:-owner@acme.test}
       OWNER_PASSWORD: ${OWNER_PASSWORD:-}
+      QDRANT_URL: ${QDRANT_URL:-http://qdrant:6333}
+      EMBEDDINGS_SERVICE_URL: ${EMBEDDINGS_SERVICE_URL:-http://embeddings:8101}
+      FT_QDRANT_COLLECTION: ${FT_QDRANT_COLLECTION:-ft_chunks}
     depends_on:
       db: { condition: service_healthy }
       broker: { condition: service_healthy }

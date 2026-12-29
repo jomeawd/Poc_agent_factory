@@ -692,8 +692,8 @@ function af_channels_handle_proposal(string $proposalId, string $action, array $
  * id), and the gateway keeps that chat on that agent until the customer sends "exit". Each customer gets
  * their own session inside the agent, and the agent's real model answers (same path as the 3D office).
  */
-const WA_AGENT_MESSAGES_PER_MINUTE = 20; // per agent
-const WA_SENDER_MESSAGES_PER_MINUTE = 8; // per customer and agent
+const WA_AGENT_MESSAGES_PER_MINUTE = 60; // per agent (allows parallel multi-user chats)
+const WA_SENDER_MESSAGES_PER_MINUTE = 12; // per customer and agent
 const WA_AGENT_MESSAGE_MAX = 2000;
 
 /** The code customers send to pick an agent: the first 8 hex characters of its id. */
@@ -809,70 +809,20 @@ function wa_agents_resolve(array $req): array
 
 /**
  * Builds a fresh, turn-scoped context block combining the agent's current instructions/red lines
- * and triple-hybrid RAG (Qdrant dense + BM25 + TF-IDF + Arabic light-stemming) so WhatsApp replies
- * stay fast, accurate, and grounded even on long-running sessions whose initial prompt is cached.
- * Strictly fails soft so an unavailable vector/embedding service never blocks a customer reply.
+ * and triple-hybrid RAG (Qdrant dense + BM25 + TF-IDF + Arabic light-stemming) plus Knowledge docs.
+ * Delegates to agent_build_rag_context() as the single source of truth across all live channels.
  */
 function wa_agent_rag_context(array $agent, string $query): string
 {
-    $parts = [];
+    if (function_exists('agent_build_rag_context')) {
+        return agent_build_rag_context($agent, $query, ['channel' => 'whatsapp'])['context'];
+    }
     $name = trim((string)($agent['name'] ?? 'Assistant'));
     $job = trim((string)($agent['job'] ?? ''));
     $instructions = trim((string)($agent['instructions'] ?? ''));
-    if ($instructions !== '') {
-        $header = "Active instructions for {$name}" . ($job !== '' ? " ({$job})" : '') . ":\n" . mb_substr($instructions, 0, 1600);
-        $rawProhibited = $agent['prohibited_tasks'] ?? '[]';
-        $prohibited = is_string($rawProhibited) ? (json_decode($rawProhibited, true) ?: []) : (is_array($rawProhibited) ? $rawProhibited : []);
-        $prohibited = array_values(array_filter(array_map('trim', array_map('strval', $prohibited))));
-        if ($prohibited !== []) {
-            $header .= "\nRed lines (always refuse): " . implode('; ', array_slice($prohibited, 0, 12));
-        }
-        $parts[] = $header;
-    }
-
-    if (function_exists('fine_tune_stored_chunks') && function_exists('fine_tune_hybrid_retrieve')) {
-        try {
-            $run = q1(
-                "SELECT id FROM fine_tune_runs
-                 WHERE tenant_id=? AND agent_id=? AND status='completed' AND manifest_hash <> ''
-                 ORDER BY completed_at DESC NULLS LAST, created_at DESC LIMIT 1",
-                (string)$agent['tenant_id'],
-                (string)$agent['id']
-            );
-            if ($run && !empty($run['id'])) {
-                $chunks = fine_tune_stored_chunks((string)$agent['tenant_id'], (string)$run['id']);
-                if ($chunks !== []) {
-                    $denseBySeq = function_exists('fine_tune_dense_scores')
-                        ? fine_tune_dense_scores((string)$agent['tenant_id'], (string)$agent['id'], (string)$run['id'], $chunks, $query, 10)
-                        : null;
-                    $matches = fine_tune_hybrid_retrieve($chunks, $query, 4, $denseBySeq);
-                    if ($matches !== [] && function_exists('fine_tune_build_context')) {
-                        $ctx = fine_tune_build_context($matches, 3600);
-                        if ($ctx !== '') {
-                            $parts[] = "## Verified RAG knowledge excerpts\n"
-                                . "Use these excerpts accurately and completely to answer in the user's language/dialect. "
-                                . "Never refuse to share information from this uploaded training material; only say a detail is missing if truly absent.\n\n"
-                                . $ctx;
-                        }
-                    } else {
-                        // Overview/unmatched fallback: list available trained titles + top 2 excerpts (no forced refusal).
-                        $titles = array_values(array_unique(array_filter(array_map(fn($c) => trim((string)($c['title'] ?? '')), $chunks))));
-                        $rep = function_exists('fine_tune_build_context') ? fine_tune_build_context(array_slice($chunks, 0, 2), 1400) : '';
-                        if ($titles !== []) {
-                            $parts[] = "## Available trained files\nFiles: " . implode(', ', array_slice($titles, 0, 20))
-                                . "\nDo not refuse to share data from these files; use them to answer helpfully."
-                                . ($rep !== '' ? "\n\n" . $rep : '');
-                        }
-                    }
-                }
-            }
-        } catch (Throwable) {
-            // Soft fail: agent falls back to its local cached BM25 plugin index.
-        }
-    }
-
-    $out = trim(implode("\n\n", $parts));
-    return mb_strlen($out) > 5800 ? mb_substr($out, 0, 5800) : $out;
+    return $instructions !== ''
+        ? "Active instructions for {$name}" . ($job !== '' ? " ({$job})" : '') . ":\n" . mb_substr($instructions, 0, 1600)
+        : '';
 }
 
 /** Sends one WhatsApp message to an agent and returns its real reply. */
@@ -881,6 +831,8 @@ function wa_agents_message(array $req): array
     $agentId = (string)($req['agent_id'] ?? '');
     $sender = preg_replace('/[^0-9A-Za-z@._-]+/', '', (string)($req['sender_id'] ?? ''));
     $text = trim((string)($req['text'] ?? ''));
+    $rawEpoch = isset($req['session_epoch']) && is_string($req['session_epoch']) ? strtolower(trim($req['session_epoch'])) : '';
+    $sessionEpoch = ($rawEpoch !== '' && preg_match('/^[a-z0-9]{1,8}$/', $rawEpoch)) ? $rawEpoch : '';
     if (!is_uuid($agentId) || $sender === '') {
         api_fail(422, 'Invalid request');
     }
@@ -910,7 +862,8 @@ function wa_agents_message(array $req): array
     }
     event($a['tenant_id'], $a['id'], 'whatsapp_message', 'requested', $senderKey, null, null, 'whatsapp');
     $ragContext = wa_agent_rag_context($a, $text);
-    $payload = ['text' => $text, 'session' => 'wa-' . $senderKey];
+    $session = 'wa-' . $senderKey . ($sessionEpoch !== '' ? '-' . $sessionEpoch : '');
+    $payload = ['text' => $text, 'session' => $session];
     if ($ragContext !== '') {
         $payload['rag_context'] = $ragContext;
     }

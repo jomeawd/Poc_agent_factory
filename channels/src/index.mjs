@@ -169,7 +169,7 @@ server.listen(PORT, '0.0.0.0', () => {
 });
 
 async function shutdown() {
-  await Promise.allSettled([telegram.stop()]);
+  await Promise.allSettled([telegram.stop(), whatsapp.close()]);
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 2000).unref();
 }

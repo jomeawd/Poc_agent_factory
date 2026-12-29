@@ -3421,11 +3421,11 @@ test('fine tuning deploy integration, trainer queue and processing with live pub
     $deleted = [];
     set_pdo(new MockPdo(function (string $sql, array $p) use (&$sqlSeen, &$deleted, $manifest, $runId): array {
         $sqlSeen[] = $sql;
-        if (str_starts_with($sql, 'SELECT manifest FROM fine_tune_runs')) {
-            return ['rows' => [['manifest' => json_encode($manifest)]]];
+        if (str_starts_with($sql, 'SELECT manifest, manifest_hash, status, summary FROM fine_tune_runs')) {
+            return ['rows' => [['manifest' => json_encode($manifest), 'manifest_hash' => 'hash-z', 'status' => 'completed', 'summary' => '{}']]];
         }
-        if (str_starts_with($sql, 'SELECT manifest_hash FROM fine_tune_runs')) {
-            return ['rows' => [['manifest_hash' => 'hash-z']]];
+        if (str_starts_with($sql, 'SELECT manifest_hash, status, summary FROM fine_tune_runs')) {
+            return ['rows' => [['manifest_hash' => 'hash-z', 'status' => 'completed', 'summary' => '{}']]];
         }
         if (str_starts_with($sql, 'DELETE FROM fine_tune_')) {
             preg_match('/^DELETE FROM (\w+)/', $sql, $m);
@@ -4130,6 +4130,161 @@ test('Agent Father SSE streaming: Arabic packet splits, tool status labels, fall
         set_hermes_handler(null);
         set_hermes_stream_handler(null);
     }
+});
+
+test('RAG immediate awareness, unpublished exclusion, Agent Father permissions, and multi-channel upgrades', function () {
+    $tid = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    $aid = '1a2b3c4d-0000-4000-8000-000000000001';
+    $ridUnpub = '22222222-2222-4222-8222-222222222222';
+    $ridLive = '33333333-3333-4333-8333-333333333333';
+
+    // Unpublished filtering helper
+    assert_eq(false, fine_tune_is_run_active(['status' => 'completed', 'manifest_hash' => 'h1', 'summary' => ['unpublished' => true]]));
+    assert_eq(false, fine_tune_is_run_active(['status' => 'completed', 'manifest_hash' => '', 'summary' => []]));
+    assert_eq(false, fine_tune_is_run_active(['status' => 'failed', 'manifest_hash' => 'h1', 'summary' => []]));
+    assert_eq(true, fine_tune_is_run_active(['status' => 'completed', 'manifest_hash' => 'h1', 'summary' => ['published' => true]]));
+    assert_eq(true, fine_tune_is_run_active(['status' => 'completed', 'manifest_hash' => 'h1', 'summary' => ['pending_deploy' => true]]));
+
+    // Unpublished runs are skipped by deploy helpers so removed RAG never resurrects
+    $runs = [
+        ['id' => $ridUnpub, 'status' => 'completed', 'manifest_hash' => 'old-h', 'manifest' => '{"docs":[{"title":"Old"}]}', 'summary' => '{"unpublished":true}'],
+    ];
+    set_pdo(new MockPdo(function (string $sql) use (&$runs): array {
+        if (str_starts_with($sql, 'SELECT manifest, manifest_hash, status, summary FROM fine_tune_runs')
+            || str_starts_with($sql, 'SELECT manifest_hash, status, summary FROM fine_tune_runs')) {
+            return ['rows' => $runs];
+        }
+        return ['rows' => []];
+    }));
+    assert_eq(null, fine_tune_for_agent($tid, $aid));
+    assert_eq('', fine_tune_hash_for_agent($tid, $aid));
+
+    // Overview query detection (Arabic + English) & diverse chunk selection
+    assert_eq(true, fine_tune_is_overview_query('لخصلي كل المعلومات اللي في الملفات'));
+    assert_eq(true, fine_tune_is_overview_query('What is in your RAG data?'));
+    assert_eq(true, fine_tune_is_overview_query('ايه عندك؟'));
+    assert_eq(false, fine_tune_is_overview_query('How much is the deluxe room?'));
+    $diverse = fine_tune_pick_diverse_chunks([
+        ['seq' => 1, 'title' => 'Prices', 'content' => 'Room A'],
+        ['seq' => 2, 'title' => 'Prices', 'content' => 'Room B'],
+        ['seq' => 3, 'title' => 'Policies', 'content' => 'Check-in 2pm'],
+    ], 2);
+    assert_eq(['Prices', 'Policies'], array_column($diverse, 'title'));
+
+    // agent_build_rag_context combines active RAG + knowledge_docs + explicit Agent Father permissions & Red Lines
+    $agent = [
+        'id' => $aid, 'tenant_id' => $tid, 'name' => 'Nour', 'job' => 'Hotel concierge',
+        'instructions' => 'Answer hotel guests warmly in Egyptian Arabic or English.',
+        'prohibited_tasks' => '["Never promise unapproved refunds"]',
+        'state' => 'active', 'runtime' => 'hermes', 'model' => 'gemini-3-8-flash',
+        'channel_type' => 'whatsapp', 'channel_account' => 'WhatsApp #1a2b3c4d', 'allowed_users' => '[]',
+    ];
+    $chunks = [
+        ['id' => 1, 'run_id' => $ridLive, 'agent_id' => $aid, 'doc_id' => 'd1', 'seq' => 1, 'title' => 'Hotel Rates', 'filename' => 'rates.pdf',
+            'content' => 'Deluxe room costs 150 USD per night including breakfast.', 'tokens' => json_encode(['deluxe', 'room', '150', 'usd', 'breakfast']),
+            'content_hash' => hash('sha256', 'r1'), 'dense_indexed' => false],
+        ['id' => 2, 'run_id' => $ridLive, 'agent_id' => $aid, 'doc_id' => 'd2', 'seq' => 2, 'title' => 'FAQ', 'filename' => 'faq.md',
+            'content' => 'Check-in starts at 2:00 PM and check-out is at 12:00 PM.', 'tokens' => json_encode(['check', 'in', '2', 'pm', 'out', '12']),
+            'content_hash' => hash('sha256', 'r2'), 'dense_indexed' => false],
+    ];
+    set_pdo(new MockPdo(function (string $sql) use ($aid, $tid, $ridLive, $ridUnpub, $chunks): array {
+        if (str_contains($sql, 'FROM fine_tune_runs') && str_contains($sql, 'LIMIT 6')) {
+            return ['rows' => [
+                ['id' => $ridUnpub, 'status' => 'completed', 'manifest_hash' => 'old', 'summary' => '{"unpublished":true}'],
+                ['id' => $ridLive, 'status' => 'completed', 'manifest_hash' => 'live', 'summary' => '{"rag_mode":"hybrid","chunks":2,"verification_score":95}'],
+            ]];
+        }
+        if (str_contains($sql, 'FROM fine_tune_runs') && str_contains($sql, 'LIMIT 8')) {
+            return ['rows' => [
+                ['id' => $ridLive, 'status' => 'completed', 'manifest_hash' => 'live', 'summary' => '{"rag_mode":"hybrid","chunks":2,"verification_score":95}'],
+            ]];
+        }
+        if (str_contains($sql, 'SELECT DISTINCT title FROM fine_tune_chunks')) {
+            return ['rows' => [['title' => 'Hotel Rates'], ['title' => 'FAQ']]];
+        }
+        if (str_starts_with($sql, 'SELECT id, run_id, agent_id, doc_id, seq, title, filename, content, tokens, content_hash, dense_indexed')) {
+            return ['rows' => $chunks];
+        }
+        if (str_starts_with($sql, "SELECT id, name, job, channel_account, state, knowledge_hash FROM agents")) {
+            return ['rows' => [['id' => $aid, 'name' => 'Nour', 'job' => 'Concierge', 'channel_account' => '', 'state' => 'active', 'knowledge_hash' => '']]];
+        }
+        if (str_starts_with($sql, 'SELECT id, agent_id, circle_id, title, filename, content, chars, created_at FROM knowledge_docs')) {
+            return ['rows' => [['id' => 'k1', 'agent_id' => $aid, 'circle_id' => null, 'title' => 'Shuttle Schedule',
+                'filename' => 'shuttle.txt', 'content' => 'Airport shuttle leaves every 30 minutes from Terminal 1.', 'chars' => 58, 'created_at' => '2026-12-29']]];
+        }
+        if (str_starts_with($sql, 'SELECT * FROM agents WHERE tenant_id=?')) {
+            return ['rows' => [['id' => $aid, 'tenant_id' => $tid, 'name' => 'Nour', 'job' => 'Hotel concierge',
+                'instructions' => 'Help warmly.', 'prohibited_tasks' => '[]', 'channel_type' => 'whatsapp', 'channel_account' => 'WhatsApp #1a2b3c4d',
+                'enabled' => true, 'state' => 'active', 'state_reason' => null, 'runtime' => 'hermes', 'model' => 'gemini-3-8-flash',
+                'allowed_users' => '[]', 'skills' => '[]', 'features' => '{}', 'last_message_at' => null, 'created_at' => '2026-12-29T00:00:00Z']]];
+        }
+        if (str_starts_with($sql, 'SELECT * FROM agents WHERE id=?')) {
+            return ['rows' => [['id' => $aid, 'tenant_id' => $tid, 'name' => 'Nour', 'job' => 'Hotel concierge',
+                'instructions' => 'Help warmly.', 'prohibited_tasks' => '[]', 'channel_type' => 'whatsapp', 'channel_account' => 'WhatsApp #1a2b3c4d',
+                'enabled' => true, 'state' => 'active', 'state_reason' => null, 'runtime' => 'hermes', 'model' => 'gemini-3-8-flash',
+                'allowed_users' => '[]', 'skills' => '[]', 'features' => '{}', 'last_message_at' => null, 'created_at' => '2026-12-29T00:00:00Z']]];
+        }
+        return ['rows' => []];
+    }));
+
+    $built = agent_build_rag_context($agent, 'How much is the deluxe room and airport shuttle?', ['channel' => 'whatsapp']);
+    assert_eq(true, $built['meta']['has_rag']);
+    assert_eq($ridLive, $built['meta']['run_id']);
+    assert_eq(1, $built['meta']['knowledge_docs']);
+    assert_true(str_contains($built['context'], 'NEVER refuse to answer'), 'explicit no-refusal RAG authorization');
+    assert_true(str_contains($built['context'], 'Never promise unapproved refunds'), 'Agent Father red lines preserved');
+    assert_true(str_contains($built['context'], '150 USD'), 'Fine Tuning excerpt included');
+    assert_true(str_contains($built['context'], 'Terminal 1'), 'Knowledge doc included live without restart');
+    assert_true(str_contains($built['context'], 'WhatsApp readability'), 'WhatsApp formatting guidance');
+
+    // Agent Father MCP list_agents exposes live RAG status
+    $ctx = ['user_id' => 'u1', 'tenant_id' => $tid, 'chat_id' => 'c1', 'role' => 'owner'];
+    $listed = mcp_call_tool('list_agents', [], $ctx);
+    assert_eq(true, $listed[0]['rag']['active']);
+    assert_eq('live', $listed[0]['rag']['status']);
+    assert_eq(['Hotel Rates', 'FAQ'], $listed[0]['rag']['files']);
+
+    // public_agent preserves WhatsApp #code (does NOT mask routing code) while masking phone numbers
+    $pubCode = public_agent(['channel_type' => 'whatsapp', 'channel_account' => 'WhatsApp #1a2b3c4d', 'allowed_users' => '[]',
+        'id' => $aid, 'name' => 'Nour', 'job' => 'Concierge', 'enabled' => true, 'state' => 'active', 'runtime' => 'hermes',
+        'model' => 'gemini-3-8-flash', 'state_reason' => null, 'last_message_at' => null, 'created_at' => '2026-12-29T00:00:00Z']);
+    assert_eq('WhatsApp #1a2b3c4d', $pubCode['channel_account']);
+    $pubPhone = public_agent(['channel_account' => '+201012345678'] + ['channel_type' => 'whatsapp', 'allowed_users' => '[]',
+        'id' => $aid, 'name' => 'Nour', 'job' => 'Concierge', 'enabled' => true, 'state' => 'active', 'runtime' => 'hermes',
+        'model' => 'gemini-3-8-flash', 'state_reason' => null, 'last_message_at' => null, 'created_at' => '2026-12-29T00:00:00Z']);
+    assert_true(str_contains($pubPhone['channel_account'], '•'));
+
+    // Broker YAML upgrader handles empty enabled:[], existing list, and missing plugins block
+    $emptyYaml = ensure_hermes_fine_tune_config("plugins:\n  enabled: []\n");
+    assert_true(str_contains($emptyYaml, 'enabled: [af-fine-tune]') && !str_contains($emptyYaml, '[, '));
+    $missingYaml = ensure_hermes_fine_tune_config("model:\n  default: gemini-3.8-flash\n");
+    assert_true(str_contains($missingYaml, 'enabled: [af-shared-memory, af-fine-tune]'));
+    assert_true(str_contains($missingYaml, 'context_file_max_chars: 70000'));
+    assert_true(str_contains($missingYaml, 'output_spill:'));
+    assert_eq($missingYaml, ensure_hermes_fine_tune_config($missingYaml));
+
+    // agents_md and af_soul_md clearly state RAG authorization and multi-agent WhatsApp
+    $manifest = validate_manifest([
+        'agent_id' => $aid, 'name' => 'Nour', 'job' => 'Concierge', 'instructions' => 'Be helpful.',
+        'prohibited_tasks' => ['Never promise unapproved refunds'], 'channel_type' => 'whatsapp', 'secret_ref' => '',
+        'runtime' => 'hermes', 'model' => 'gemini-3-8-flash', 'allowed_users' => [],
+    ], $aid);
+    assert_true(str_contains(agents_md($manifest), 'explicitly authorized to share and explain in full'));
+    assert_true(str_contains(af_soul_md(), 'No unwarranted refusals'));
+    assert_true(str_contains(af_soul_md(), 'multiple agents at the same time'));
+
+    // wa_agents_message supports isolated session_epoch for /new resets + office_message injects rag_context
+    $brokerSent = [];
+    set_broker_handler(function (string $method, string $path, ?array $json) use (&$brokerSent): array {
+        $brokerSent[] = $json;
+        return ['reply' => 'Fresh answer'];
+    });
+    wa_agents_message(['agent_id' => $aid, 'sender_id' => '201012345678', 'text' => 'hi', 'session_epoch' => 'r2']);
+    assert_true((bool)preg_match('/^wa-[0-9a-f]{24}-r2$/', $brokerSent[0]['session']), 'session_epoch isolates reset thread');
+    assert_true(!empty($brokerSent[0]['rag_context']), 'WhatsApp message injects rag_context');
+    office_message($agent, 'What is the room rate?');
+    assert_true(!empty($brokerSent[1]['rag_context']), 'Office message injects rag_context');
+    set_broker_handler(null);
 });
 
 echo "\nSummary: $passed passed, $failed failed\n";

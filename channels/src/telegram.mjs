@@ -387,6 +387,8 @@ export function createTelegramController({ apiClient, channelsToken, onLog = con
             channel: 'telegram',
             sender_id: String(cb.from.id),
           });
+          if (awaitingTokenByChat.get(chatId) === proposalId) awaitingTokenByChat.delete(chatId);
+          if (pendingCreateByChat.get(chatId) === proposalId) pendingCreateByChat.delete(chatId);
           await tgApi('editMessageText', {
             chat_id: chatId,
             message_id: msg.message_id,

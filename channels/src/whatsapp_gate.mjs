@@ -26,20 +26,50 @@ export function phoneFromJid(value) {
   return userPart.replace(/\D+/g, '');
 }
 
+/** Unwraps Baileys message envelopes (deviceSentMessage, ephemeral, viewOnce, edited, docWithCaption). */
+export function unwrapMessage(message) {
+  let m = message;
+  for (let depth = 0; depth < 6 && m && typeof m === 'object'; depth++) {
+    const next = m.deviceSentMessage?.message
+      || m.ephemeralMessage?.message
+      || m.viewOnceMessage?.message
+      || m.viewOnceMessageV2?.message
+      || m.viewOnceMessageV2Extension?.message
+      || m.documentWithCaptionMessage?.message
+      || m.editedMessage?.message?.protocolMessage?.editedMessage;
+    if (!next || typeof next !== 'object') break;
+    m = next;
+  }
+  return m && typeof m === 'object' ? m : null;
+}
+
 /** Extracts plain text from supported WhatsApp message shapes. */
 export function extractMessageText(message) {
-  if (!message || typeof message !== 'object') return '';
-  const m = message.ephemeralMessage?.message
-    || message.viewOnceMessage?.message
-    || message.viewOnceMessageV2?.message
-    || message;
+  const m = unwrapMessage(message);
+  if (!m) return '';
   const text = m.conversation
     || m.extendedTextMessage?.text
     || m.imageMessage?.caption
     || m.videoMessage?.caption
     || m.documentMessage?.caption
+    || m.buttonsResponseMessage?.selectedDisplayText
+    || m.listResponseMessage?.title
     || '';
   return typeof text === 'string' ? text.trim() : '';
+}
+
+/** Extracts the stanzaId of the quoted message (swipe-to-reply), or null. */
+export function extractQuotedMessageId(message) {
+  const m = unwrapMessage(message);
+  if (!m) return null;
+  const ctx = m.extendedTextMessage?.contextInfo
+    || m.imageMessage?.contextInfo
+    || m.videoMessage?.contextInfo
+    || m.documentMessage?.contextInfo
+    || m.audioMessage?.contextInfo
+    || null;
+  const id = ctx?.stanzaId;
+  return typeof id === 'string' && id.trim() ? id.trim() : null;
 }
 
 /**
@@ -90,10 +120,11 @@ export function classifyInboundWhatsAppMessage({
   if (!text) {
     return { accept: false, reason: 'no_text' };
   }
-  if (text.startsWith(SELF_CHAT_REPLY_PREFIX.trimEnd()) || (msg.key.fromMe && AGENT_SELF_REPLY_RE.test(text))) {
+  if (msg.key.fromMe && (text.startsWith(SELF_CHAT_REPLY_PREFIX.trimEnd()) || AGENT_SELF_REPLY_RE.test(text))) {
     return { accept: false, reason: 'echo_prefix' };
   }
 
+  const quotedId = extractQuotedMessageId(msg.message);
   const normOwnJid = normalizeWhatsAppJid(ownJid);
   const normOwnLid = normalizeWhatsAppJid(ownLid);
   const ownPhone = phoneFromJid(normOwnJid);
@@ -101,13 +132,16 @@ export function classifyInboundWhatsAppMessage({
   const ownLidUser = normOwnLid ? normOwnLid.split('@')[0] : '';
 
   const altJid = normalizeWhatsAppJid(msg.key.remoteJidAlt || msg.key.participantAlt || '');
+  const altChatId = altJid.endsWith('@s.whatsapp.net') ? altJid : '';
   const senderJid = normalizeWhatsAppJid(msg.key.participant || rawChatId);
-  const resolvedSender = altJid.endsWith('@s.whatsapp.net') ? altJid : senderJid;
+  const resolvedSender = altChatId || senderJid;
   const senderPhone = phoneFromJid(resolvedSender);
+  const chatPartnerPhone = altChatId ? phoneFromJid(altChatId) : phoneFromJid(chatId);
 
+  // Check the chat partner JID (never `participant` alone, which could be our own JID in an outbound DM).
   const isSelfChat = Boolean(
     msg.key.fromMe && (
-      (ownPhone && (chatUser === ownPhone || senderPhone === ownPhone))
+      (ownPhone && (chatUser === ownPhone || chatPartnerPhone === ownPhone))
       || (ownLidUser && chatUser === ownLidUser)
     )
   );
@@ -120,35 +154,47 @@ export function classifyInboundWhatsAppMessage({
   if (accessMode === 'self_chat') {
     if (!isSelfChat) {
       // Not for Agent Father, but the chat may be talking to an agent (shared number).
-      return { accept: false, reason: 'not_self_chat', candidate: { chatId, senderId: senderPhone || chatUser, isSelfChat: false, text } };
+      return {
+        accept: false,
+        reason: 'not_self_chat',
+        candidate: { chatId, altChatId, senderId: senderPhone || chatUser, isSelfChat: false, text, quotedId },
+      };
     }
     return {
       accept: true,
       chatId,
+      altChatId,
       senderId: ownPhone || senderPhone || chatUser,
       isSelfChat: true,
       text,
+      quotedId,
     };
   }
 
   if (accessMode === 'allowlist') {
     if (isSelfChat) {
-      return { accept: true, chatId, senderId: ownPhone || senderPhone || chatUser, isSelfChat: true, text };
+      return { accept: true, chatId, altChatId, senderId: ownPhone || senderPhone || chatUser, isSelfChat: true, text, quotedId };
     }
     const allowedSet = new Set((allowedUsers || []).map((x) => String(x).replace(/\D+/g, '')).filter(Boolean));
     if (!senderPhone || !allowedSet.has(senderPhone)) {
-      return { accept: false, reason: 'not_in_allowlist', candidate: { chatId, senderId: senderPhone || chatUser, isSelfChat: false, text } };
+      return {
+        accept: false,
+        reason: 'not_in_allowlist',
+        candidate: { chatId, altChatId, senderId: senderPhone || chatUser, isSelfChat: false, text, quotedId },
+      };
     }
-    return { accept: true, chatId, senderId: senderPhone, isSelfChat: false, text };
+    return { accept: true, chatId, altChatId, senderId: senderPhone, isSelfChat: false, text, quotedId };
   }
 
   if (accessMode === 'open') {
     return {
       accept: true,
       chatId,
+      altChatId,
       senderId: senderPhone || chatUser,
       isSelfChat,
       text,
+      quotedId,
     };
   }
 

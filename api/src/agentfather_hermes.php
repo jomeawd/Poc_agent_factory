@@ -1240,7 +1240,7 @@ function af_mcp_tools(): array
         ],
         [
             'name' => 'propose_create_agent',
-            'description' => 'Stage a validated proposal to create a new Telegram AI agent. Write job, instructions, and prohibited_tasks in the user\'s exact language and dialect/register unless the user asks for another language. Never ask for or pass a Telegram bot token here; the confirmation Action Card asks the owner securely.',
+            'description' => 'Stage a validated proposal to create a new Telegram/WhatsApp AI agent. Write job, instructions, and prohibited_tasks in the user\'s exact language and dialect/register unless the user asks for another language. Explicitly authorize sharing uploaded RAG / Fine Tuning / Knowledge files while keeping specific safety/business red lines narrow. Never ask for or pass a Telegram bot token here; the confirmation Action Card asks the owner securely.',
             'inputSchema' => [
                 'type' => 'object',
                 'properties' => [
@@ -1599,12 +1599,16 @@ function mcp_call_tool(string $name, array $args, ?array $ctxOverride = null): a
             return array_map(fn($a) => public_agent($a, active_job($a['id'], $u['tenant_id'])) + [
                 'skills' => decode_agent_skills($a),
                 'whatsapp' => wa_agent_access($a, $waNumber),
+                'rag' => function_exists('agent_rag_summary') ? agent_rag_summary($u['tenant_id'], (string)$a['id']) : ['active' => false],
                 'assigned_to' => array_values(array_filter(array_map(fn($id) => $owners[$id] ?? null, $membersOf[$a['id']] ?? []))),
             ], $rows);
 
         case 'get_agent':
             $a = mcp_resolve_agent((string)($args['agent'] ?? ''), $u);
-            return agent_detail_payload($a, $u) + ['whatsapp' => wa_agent_access($a, platform_whatsapp_number())];
+            return agent_detail_payload($a, $u) + [
+                'whatsapp' => wa_agent_access($a, platform_whatsapp_number()),
+                'rag' => function_exists('agent_rag_summary') ? agent_rag_summary($u['tenant_id'], (string)$a['id']) : ['active' => false],
+            ];
 
         case 'get_agent_logs':
             $a = mcp_resolve_agent((string)($args['agent'] ?? ''), $u);

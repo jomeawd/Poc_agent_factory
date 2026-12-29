@@ -205,3 +205,141 @@ test('agents on the shared WhatsApp number: codes, mentions, exit and the echo g
   store.delete('chat-a');
   assert.equal(createAgentRouteStore(dir).has('chat-a'), false);
 });
+
+test('WhatsApp hardening: deviceSentMessage unwrap, quoted replies, tables, commands, and self-chat guard', async () => {
+  const { extractMessageText, extractQuotedMessageId } = await import('../src/whatsapp_gate.mjs');
+  const { parseAgentFatherMention, parseAgentCommand, parseAgentMention } = await import('../src/wa_agents.mjs');
+
+  // deviceSentMessage (mobile phone self-chat) + nested ephemeral + quoted stanzaId
+  const wrapped = {
+    deviceSentMessage: {
+      message: {
+        ephemeralMessage: {
+          message: {
+            extendedTextMessage: {
+              text: 'What are the prices?',
+              contextInfo: { stanzaId: 'MSG-NOVA-42' },
+            },
+          },
+        },
+      },
+    },
+  };
+  assert.equal(extractMessageText(wrapped), 'What are the prices?');
+  assert.equal(extractQuotedMessageId(wrapped), 'MSG-NOVA-42');
+
+  // documentWithCaptionMessage unwrap
+  assert.equal(extractMessageText({
+    documentWithCaptionMessage: { message: { documentMessage: { caption: 'see #1a2b3c4d' } } },
+  }), 'see #1a2b3c4d');
+
+  // Outbound DM to a friend MUST NOT be treated as self-chat even when participant matches ownJid
+  const outboundToFriend = classifyInboundWhatsAppMessage({
+    upsertType: 'append',
+    ownJid: '201012345678:1@s.whatsapp.net',
+    ownLid: '99887766554433:1@lid',
+    accessMode: 'self_chat',
+    minTimestampSec: 0,
+    msg: {
+      key: {
+        id: 'dm-1',
+        fromMe: true,
+        remoteJid: '201099999999@s.whatsapp.net',
+        participant: '201012345678@s.whatsapp.net',
+      },
+      messageTimestamp: 1700000010,
+      message: { conversation: 'private message' },
+    },
+  });
+  assert.equal(outboundToFriend.accept, false);
+  assert.equal(outboundToFriend.reason, 'from_me_other_chat');
+
+  // @AgentFather mention and slash commands
+  assert.deepEqual(parseAgentFatherMention('@AgentFather: list agents'), { rest: 'list agents' });
+  assert.deepEqual(parseAgentFatherMention('@father'), { rest: '' });
+  assert.equal(parseAgentMention('@AgentFather: hi'), null);
+  assert.deepEqual(parseAgentCommand('/new'), { cmd: 'new', arg: '' });
+  assert.deepEqual(parseAgentCommand('/status'), { cmd: 'status', arg: '' });
+  assert.deepEqual(parseAgentCommand('/agents'), { cmd: 'agents', arg: '' });
+  assert.equal(parseAgentCommand('hello /world'), null);
+
+  // Markdown table -> WhatsApp bullet cards + strikethrough (code blocks untouched)
+  const tbl = markdownToWhatsApp([
+    '| Room | Price |',
+    '| --- | --- |',
+    '| Deluxe | $150 |',
+    '| Suite | $280 |',
+    '',
+    'Old ~~$200~~ `|keep|raw|`',
+  ].join('\n'));
+  assert.ok(tbl.includes('• *Deluxe* — Price: $150'));
+  assert.ok(tbl.includes('• *Suite* — Price: $280'));
+  assert.ok(tbl.includes('~$200~'));
+  assert.ok(tbl.includes('`|keep|raw|`'));
+});
+
+test('WhatsApp multi-agent isolation: parallel target lanes, LID/PN aliasing, epochs, and quoted targets', async () => {
+  const { createKeyedWorkQueue, createAgentRouteStore } = await import('../src/wa_agents.mjs');
+  const { mkdtempSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+
+  // 1. Different agents for the SAME user run concurrently; same agent stays strictly FIFO.
+  const queue = createKeyedWorkQueue();
+  const order = [];
+  let releaseA;
+  const gateA = new Promise((r) => { releaseA = r; });
+  const a1 = queue.enqueueTarget('chat1', 'agent:A', async () => {
+    order.push('A1-start');
+    await gateA;
+    order.push('A1-end');
+  });
+  const a2 = queue.enqueueTarget('chat1', 'agent:A', async () => {
+    order.push('A2-start');
+    order.push('A2-end');
+  });
+  const b1 = queue.enqueueTarget('chat1', 'agent:B', async () => {
+    order.push('B1-start');
+    order.push('B1-end');
+  });
+  await b1;
+  assert.equal(order.includes('B1-end'), true);
+  assert.equal(order.includes('A1-end'), false, 'Agent B finishes while Agent A is still running');
+  assert.equal(order.includes('A2-start'), false, 'A2 waits strictly behind A1');
+  assert.equal(queue.activeCount('chat1'), 2);
+  releaseA();
+  await Promise.all([a1, a2]);
+  assert.deepEqual(order.slice(order.indexOf('A1-end')), ['A1-end', 'A2-start', 'A2-end']);
+  assert.equal(queue.activeCount('chat1'), 0);
+
+  // 2. Store migrates legacy v1 file, unifies LID/PN aliases, tracks epochs, multi-agent, and quoted targets.
+  const dir = mkdtempSync(join(tmpdir(), 'wa-v2-'));
+  writeFileSync(join(dir, 'whatsapp-agent-routes.json'), JSON.stringify({
+    '11223344@lid': { agent_id: 'id-nova', name: 'Nova', at: 1 },
+  }));
+  const store = createAgentRouteStore(dir);
+  assert.equal(store.get('11223344@lid').name, 'Nova');
+  assert.equal(store.bumpEpoch('11223344@lid', 'id-nova'), 'r1');
+  store.recordTarget('11223344@lid', 'agent:id-nova');
+  store.recordTarget('11223344@lid', 'agent:id-sam');
+  store.rememberMessageTarget('sent-msg-1', { kind: 'agent', agent_id: 'id-nova', name: 'Nova' });
+  store.rememberMessageTarget('sent-msg-2', { kind: 'af' });
+
+  // Bind LID → PN alias: route, epoch, and multi-agent state all move seamlessly!
+  const canon = store.setAlias('11223344@lid', '201055566677@s.whatsapp.net');
+  assert.equal(canon, '201055566677@s.whatsapp.net');
+  assert.equal(store.get('11223344@lid').agent_id, 'id-nova');
+  assert.equal(store.get('201055566677@s.whatsapp.net').agent_id, 'id-nova');
+  assert.equal(store.getEpoch('201055566677@s.whatsapp.net', 'id-nova'), 'r1');
+  assert.equal(store.isMultiAgent('201055566677@s.whatsapp.net'), true);
+  assert.deepEqual(store.getMessageTarget('sent-msg-1'), { kind: 'agent', agent_id: 'id-nova', name: 'Nova' });
+  assert.deepEqual(store.getMessageTarget('sent-msg-2'), { kind: 'af' });
+
+  // Reload from disk confirms persistence
+  store.flush();
+  const reloaded = createAgentRouteStore(dir);
+  assert.equal(reloaded.get('11223344@lid').name, 'Nova');
+  assert.equal(reloaded.getEpoch('11223344@lid', 'id-nova'), 'r1');
+  assert.equal(reloaded.isMultiAgent('201055566677@s.whatsapp.net'), true);
+  assert.equal(reloaded.getMessageTarget('sent-msg-1').agent_id, 'id-nova');
+});

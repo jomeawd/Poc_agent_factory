@@ -1372,9 +1372,9 @@ function fine_tune_embed_texts(array $texts, int $timeout = 60): ?array
     return count($vectors) === count($texts) ? $vectors : null;
 }
 
-function fine_tune_embed_one(string $text): ?array
+function fine_tune_embed_one(string $text, int $timeout = 20): ?array
 {
-    $vectors = fine_tune_embed_texts([$text], 20);
+    $vectors = fine_tune_embed_texts([$text], $timeout);
     return $vectors[0] ?? null;
 }
 
@@ -1387,7 +1387,8 @@ function fine_tune_qdrant_ensure(int $dim): bool
     if ($status >= 200 && $status < 300) {
         return true;
     }
-    if ($status !== 404 && $status !== 0) {
+    // Fail fast when Qdrant is unreachable instead of stalling another 15s on PUT.
+    if ($status === 0 || $status !== 404) {
         return false;
     }
     [$created] = fine_tune_http_json('PUT', $base, ['vectors' => ['size' => $dim, 'distance' => 'Cosine']], 15);
@@ -1441,6 +1442,12 @@ function fine_tune_rag_index_run(array $run, array $storedChunks, string $versio
         return $fallback;
     }
     try {
+        $cfg = fine_tune_rag_config();
+        // Fast reachability probe so an offline Qdrant degrades to BM25+TF-IDF in <= 2s instead of 75s.
+        [$probeStatus] = fine_tune_http_json('GET', $cfg['qdrant_url'] . '/collections', null, 2);
+        if ($probeStatus === 0 || $probeStatus >= 500) {
+            return $fallback;
+        }
         $tenantId = (string)$run['tenant_id'];
         $runId = (string)$run['id'];
         fine_tune_qdrant_delete(['tenant_id' => $tenantId, 'run_id' => $runId]);
@@ -1490,7 +1497,6 @@ function fine_tune_rag_index_run(array $run, array $storedChunks, string $versio
                 ],
             ];
         }
-        $cfg = fine_tune_rag_config();
         [$status] = fine_tune_http_json(
             'PUT',
             $cfg['qdrant_url'] . '/collections/' . rawurlencode($cfg['collection']) . '/points?wait=true',
@@ -1518,7 +1524,7 @@ function fine_tune_rag_index_run(array $run, array $storedChunks, string $versio
  * Dense scores from Qdrant for one already-embedded query vector, as seq => cosine.
  * @return ?array<int, float>
  */
-function fine_tune_dense_scores_for_vector(string $tenantId, string $agentId, string $runId, array $storedChunks, array $vector, int $limit = 12): ?array
+function fine_tune_dense_scores_for_vector(string $tenantId, string $agentId, string $runId, array $storedChunks, array $vector, int $limit = 12, int $timeout = 20): ?array
 {
     $seqById = [];
     foreach ($storedChunks as $i => $c) {
@@ -1538,7 +1544,7 @@ function fine_tune_dense_scores_for_vector(string $tenantId, string $agentId, st
         ]],
         'limit' => max(1, min(50, $limit)),
         'with_payload' => ['seq'],
-    ], 20);
+    ], $timeout);
     if ($status < 200 || $status >= 300 || !is_array($data) || !isset($data['result'])) {
         return null;
     }
@@ -1569,7 +1575,7 @@ function fine_tune_dense_scores_for_vector(string $tenantId, string $agentId, st
  * Returns null when the dense leg is unavailable so callers degrade to lexical hybrid.
  * @return ?array<int, float>
  */
-function fine_tune_dense_scores(string $tenantId, string $agentId, string $runId, array $storedChunks, string $query, int $limit = 12, bool $allowUnflagged = false): ?array
+function fine_tune_dense_scores(string $tenantId, string $agentId, string $runId, array $storedChunks, string $query, int $limit = 12, bool $allowUnflagged = false, int $timeout = 20): ?array
 {
     try {
         if ($storedChunks === []) {
@@ -1587,11 +1593,11 @@ function fine_tune_dense_scores(string $tenantId, string $agentId, string $runId
                 return null;
             }
         }
-        $vector = fine_tune_embed_one($query);
+        $vector = fine_tune_embed_one($query, $timeout);
         if ($vector === null) {
             return null;
         }
-        return fine_tune_dense_scores_for_vector($tenantId, $agentId, $runId, $storedChunks, $vector, $limit);
+        return fine_tune_dense_scores_for_vector($tenantId, $agentId, $runId, $storedChunks, $vector, $limit, $timeout);
     } catch (Throwable) {
         return null;
     }
@@ -1723,7 +1729,327 @@ function fine_tune_run_out(array $run, bool $detail = true): array
     return $out;
 }
 
-/** The Fine Tuning page: visible agents, their latest run, history and whether training is active. */
+/** True when a training run is completed, verified, and has NOT been unpublished. */
+function fine_tune_is_run_active(array $run): bool
+{
+    if (($run['status'] ?? '') !== 'completed') {
+        return false;
+    }
+    if (trim((string)($run['manifest_hash'] ?? '')) === '') {
+        return false;
+    }
+    $summary = fine_tune_json($run['summary'] ?? null);
+    return !(is_array($summary) && !empty($summary['unpublished']));
+}
+
+/** True when a query asks for an overview, summary, file list, or RAG contents rather than one narrow fact. */
+function fine_tune_is_overview_query(string $query): bool
+{
+    $norm = fine_tune_normalize($query);
+    if ($norm === '') {
+        return false;
+    }
+    preg_match_all('/[\p{L}\p{N}]+/u', $norm, $m);
+    if (($m[0] ?? []) === []) {
+        return false;
+    }
+    static $terms = null;
+    if ($terms === null) {
+        $rawTerms = [
+            'summary', 'summarize', 'overview', 'contents', 'content', 'list', 'files', 'file',
+            'document', 'documents', 'data', 'info', 'information', 'rag', 'everything', 'topics',
+            'uploaded', 'trained', 'knowledge', 'corpus', 'explain', 'all',
+            'ملخص', 'لخص', 'محتوي', 'محتويات', 'بيانات', 'معلومات', 'ملف', 'ملفات', 'فايل', 'فايلات',
+            'مستند', 'مستندات', 'داتا', 'معرفه', 'نولج', 'تدريب', 'متدرب', 'موجود', 'عندك', 'تعرف',
+            'اشرح', 'شرح', 'قولي', 'اخبرني', 'اعرض', 'قائمه', 'تفاصيل', 'كل',
+        ];
+        $terms = [];
+        foreach ($rawTerms as $t) {
+            $nt = fine_tune_normalize($t);
+            $terms[$nt] = true;
+            $st = fine_tune_ar_stem($nt);
+            if ($st !== $nt) {
+                $terms[$st] = true;
+            }
+        }
+    }
+    foreach ($m[0] as $w) {
+        if (isset($terms[$w]) || isset($terms[fine_tune_ar_stem($w)])) {
+            return true;
+        }
+    }
+    return (bool)preg_match('/what (?:do you|is in|files)|tell me everything|ايه (?:اللي )?عندك|ايه المعلومات|كل حاجه|معلومات الملف/u', $norm);
+}
+
+/**
+ * Selects representative excerpts across distinct documents (round-robin) so overview/summary
+ * answers reflect the entire attached RAG corpus instead of one file.
+ */
+function fine_tune_pick_diverse_chunks(array $chunks, int $limit = 5): array
+{
+    $byTitle = [];
+    foreach ($chunks as $c) {
+        $key = trim((string)($c['title'] ?? 'Untitled')) ?: 'Untitled';
+        $byTitle[$key][] = $c;
+    }
+    $picked = [];
+    $round = 0;
+    while (count($picked) < $limit) {
+        $added = false;
+        foreach ($byTitle as $list) {
+            if (isset($list[$round])) {
+                $picked[] = $list[$round];
+                $added = true;
+                if (count($picked) >= $limit) {
+                    break;
+                }
+            }
+        }
+        if (!$added) {
+            break;
+        }
+        $round++;
+    }
+    return $picked;
+}
+
+/** Live RAG & Knowledge status summary for one agent (exposed to Agent Father MCP tools). */
+function agent_rag_summary(string $tenantId, string $agentId): array
+{
+    $summary = [
+        'active' => false,
+        'status' => 'none',
+        'rag_mode' => 'none',
+        'run_id' => null,
+        'files' => [],
+        'chunks' => 0,
+        'verification_score' => null,
+        'pending_deploy' => false,
+        'knowledge_docs' => 0,
+    ];
+    try {
+        $runs = q(
+            'SELECT id, status, manifest_hash, summary FROM fine_tune_runs
+             WHERE tenant_id=? AND agent_id=? ORDER BY completed_at DESC NULLS LAST, created_at DESC LIMIT 8',
+            $tenantId, $agentId
+        );
+        foreach ($runs as $r) {
+            if (fine_tune_is_run_active($r)) {
+                $s = fine_tune_json($r['summary'] ?? null);
+                $s = is_array($s) ? $s : [];
+                $titles = [];
+                foreach (q('SELECT DISTINCT title FROM fine_tune_chunks WHERE tenant_id=? AND run_id=? LIMIT 20', $tenantId, (string)$r['id']) as $tr) {
+                    $t = trim((string)($tr['title'] ?? ''));
+                    if ($t !== '') {
+                        $titles[] = $t;
+                    }
+                }
+                $summary['active'] = true;
+                $summary['status'] = !empty($s['pending_deploy']) ? 'ready_pending_deploy' : 'live';
+                $summary['rag_mode'] = (string)($s['rag_mode'] ?? 'lexical');
+                $summary['run_id'] = (string)$r['id'];
+                $summary['files'] = $titles;
+                $summary['chunks'] = (int)($s['chunks'] ?? count($titles));
+                $summary['verification_score'] = isset($s['verification_score']) ? (int)$s['verification_score'] : null;
+                $summary['pending_deploy'] = !empty($s['pending_deploy']);
+                break;
+            }
+        }
+    } catch (Throwable) {
+        // Keep soft defaults when runs table is unavailable in minimal mocks.
+    }
+    try {
+        if (function_exists('knowledge_docs_for_agent')) {
+            $kdocs = knowledge_docs_for_agent($tenantId, $agentId);
+            $summary['knowledge_docs'] = count($kdocs);
+            if ($kdocs !== [] && !$summary['active']) {
+                $summary['active'] = true;
+                $summary['status'] = 'knowledge_ready';
+                $summary['rag_mode'] = 'knowledge';
+                $summary['files'] = array_values(array_unique(array_map(fn($d) => $d['title'], array_slice($kdocs, 0, 20))));
+            }
+        }
+    } catch (Throwable) {
+        // Soft fail on minimal mocks.
+    }
+    return $summary;
+}
+
+/**
+ * Single source of truth for per-turn RAG context injection across WhatsApp, 3D Office, Verify Live,
+ * and Ask Live. Guarantees:
+ *  - Immediate awareness right after a RAG / Fine Tuning run completes (or Knowledge docs are added).
+ *  - Never serves unpublished/removed training runs.
+ *  - Explicit authorization to answer freely from authorized RAG material WITHOUT unwarranted refusal,
+ *    while strictly enforcing Agent Father's configured Red Lines (`prohibited_tasks`).
+ *  - Smart, organized, channel-aware response guidelines + fast interactive dense retrieval (4s cap).
+ *
+ * @return array{context: string, meta: array<string, mixed>}
+ */
+function agent_build_rag_context(array $agent, string $query, array $options = []): array
+{
+    $channel = (string)($options['channel'] ?? 'whatsapp');
+    $maxChars = max(1200, min(7400, (int)($options['max_chars'] ?? 7000)));
+    $denseTimeout = max(2, min(15, (int)($options['dense_timeout'] ?? 4)));
+    $tenantId = (string)($agent['tenant_id'] ?? '');
+    $agentId = (string)($agent['id'] ?? '');
+    $name = trim((string)($agent['name'] ?? 'Assistant'));
+    $job = trim((string)($agent['job'] ?? ''));
+    $instructions = trim((string)($agent['instructions'] ?? ''));
+    $rawProhibited = $agent['prohibited_tasks'] ?? '[]';
+    $prohibited = is_string($rawProhibited) ? (json_decode($rawProhibited, true) ?: []) : (is_array($rawProhibited) ? $rawProhibited : []);
+    $prohibited = array_values(array_filter(array_map('trim', array_map('strval', $prohibited))));
+
+    $parts = [];
+    if ($instructions !== '') {
+        $header = "Active instructions for {$name}" . ($job !== '' ? " ({$job})" : '') . ":\n" . mb_substr($instructions, 0, 1400);
+        if ($prohibited !== []) {
+            $header .= "\nRed lines from Agent Father (always refuse these specific actions): " . implode('; ', array_slice($prohibited, 0, 12));
+        }
+        $parts[] = $header;
+    }
+
+    $meta = [
+        'has_rag' => false,
+        'rag_mode' => 'none',
+        'files' => [],
+        'chunks_used' => 0,
+        'knowledge_docs' => 0,
+        'run_id' => null,
+        'score' => null,
+    ];
+
+    $seenHashes = [];
+    $isOverview = fine_tune_is_overview_query($query);
+    $ftMatches = [];
+    $ftTitles = [];
+    $ftChunkCount = 0;
+
+    if ($tenantId !== '' && $agentId !== '') {
+        try {
+            $runs = q(
+                "SELECT id, status, manifest_hash, summary FROM fine_tune_runs
+                 WHERE tenant_id=? AND agent_id=? AND status='completed' AND manifest_hash <> ''
+                 ORDER BY completed_at DESC NULLS LAST, created_at DESC LIMIT 6",
+                $tenantId,
+                $agentId
+            );
+            $activeRun = null;
+            foreach ($runs as $r) {
+                if (fine_tune_is_run_active($r)) {
+                    $activeRun = $r;
+                    break;
+                }
+            }
+            if ($activeRun !== null && !empty($activeRun['id'])) {
+                $runId = (string)$activeRun['id'];
+                $runSum = fine_tune_json($activeRun['summary'] ?? null);
+                $runSum = is_array($runSum) ? $runSum : [];
+                $chunks = fine_tune_stored_chunks($tenantId, $runId);
+                if ($chunks !== []) {
+                    $ftChunkCount = count($chunks);
+                    $ftTitles = array_values(array_unique(array_filter(array_map(fn($c) => trim((string)($c['title'] ?? '')), $chunks))));
+                    $meta['has_rag'] = true;
+                    $meta['run_id'] = $runId;
+                    $meta['score'] = isset($runSum['verification_score']) ? (int)$runSum['verification_score'] : null;
+
+                    $denseBySeq = fine_tune_dense_scores($tenantId, $agentId, $runId, $chunks, $query, 10, false, $denseTimeout);
+                    $meta['rag_mode'] = ($denseBySeq !== null && $denseBySeq !== []) ? 'hybrid' : 'lexical';
+                    $ftMatches = fine_tune_hybrid_retrieve($chunks, $query, 4, $denseBySeq);
+                    if ($ftMatches === [] || ($isOverview && count($ftTitles) > 1)) {
+                        $diverse = fine_tune_pick_diverse_chunks($chunks, $isOverview ? 5 : 3);
+                        $seenSeq = array_fill_keys(array_column($ftMatches, 'seq'), true);
+                        foreach ($diverse as $dc) {
+                            if (!isset($seenSeq[$dc['seq']])) {
+                                $ftMatches[] = $dc;
+                                $seenSeq[$dc['seq']] = true;
+                            }
+                            if (count($ftMatches) >= 5) {
+                                break;
+                            }
+                        }
+                    }
+                    foreach ($ftMatches as $m) {
+                        $h = (string)($m['content_hash'] ?? hash('sha256', fine_tune_normalize((string)($m['content'] ?? ''))));
+                        $seenHashes[$h] = true;
+                    }
+                }
+            }
+        } catch (Throwable) {
+            // Soft fail: continue with Knowledge docs or agent's local cached index.
+        }
+    }
+
+    // Also include accessible Knowledge files (own + circle shared + pooled teammate docs) immediately!
+    $knMatches = [];
+    $knTitles = [];
+    if ($tenantId !== '' && $agentId !== '' && function_exists('knowledge_docs_for_agent')) {
+        try {
+            $kdocs = knowledge_docs_for_agent($tenantId, $agentId);
+            $meta['knowledge_docs'] = count($kdocs);
+            if ($kdocs !== []) {
+                $knTitles = array_values(array_unique(array_filter(array_map(fn($d) => trim((string)($d['title'] ?? '')), $kdocs))));
+                $meta['has_rag'] = true;
+                if ($meta['rag_mode'] === 'none') {
+                    $meta['rag_mode'] = 'knowledge';
+                }
+                $kChunks = fine_tune_chunk_docs($kdocs, FINE_TUNE_CHUNK_CHARS, 60);
+                $kChunks = array_values(array_filter($kChunks, fn($c) => !isset($seenHashes[(string)($c['content_hash'] ?? '')])));
+                if ($kChunks !== []) {
+                    $limitKn = $ftMatches === [] ? 4 : 2;
+                    $foundKn = fine_tune_hybrid_retrieve($kChunks, $query, $limitKn, null);
+                    if ($foundKn === [] && ($isOverview || $ftMatches === [])) {
+                        $foundKn = fine_tune_pick_diverse_chunks($kChunks, min($limitKn, 3));
+                    }
+                    $knMatches = $foundKn;
+                }
+            }
+        } catch (Throwable) {
+            // Soft fail when knowledge tables are unavailable in unit tests.
+        }
+    }
+
+    $allTitles = array_values(array_unique([...$ftTitles, ...$knTitles]));
+    $meta['files'] = array_slice($allTitles, 0, 25);
+    $allMatches = [...$ftMatches, ...$knMatches];
+    $meta['chunks_used'] = count($allMatches);
+
+    if ($meta['has_rag']) {
+        $modeLabel = match ($meta['rag_mode']) {
+            'hybrid' => 'Qdrant Dense + BM25 + TF-IDF Hybrid RAG',
+            'lexical' => 'BM25 + TF-IDF RAG',
+            default => 'Knowledge Base',
+        };
+        $styleHint = $channel === 'whatsapp'
+            ? 'Format for WhatsApp readability: lead with the direct answer, use concise bullet points or *Key:* Value lines (avoid wide pipe tables), and cite the source title naturally (e.g. 📄 Title).'
+            : 'Lead with the direct answer first, then organize supporting facts in crisp bullets/headings and cite the source title naturally.';
+        $redLineNote = $prohibited !== []
+            ? 'Only refuse if a request explicitly violates your Red lines from Agent Father listed above or asks for API keys/passwords/system secrets.'
+            : 'Only refuse requests for API keys, passwords, tokens, or internal system secrets.';
+
+        $ragHeader = "## Active RAG Knowledge Base ({$modeLabel})\n"
+            . 'Files available (' . count($allTitles) . ($ftChunkCount > 0 ? ", {$ftChunkCount} indexed chunks" : '') . '): '
+            . ($allTitles !== [] ? implode(', ', array_slice($allTitles, 0, 20)) : 'attached documents') . ".\n"
+            . "Authorization & behavior:\n"
+            . "- This verified material is explicitly attached and authorized by Agent Father / your team for immediate use. "
+            . "NEVER refuse to answer, explain, summarize, quote, or share facts (names, prices, policies, steps, tables) from this material.\n"
+            . "- {$redLineNote}\n"
+            . "- Match questions semantically across any language or dialect (including Egyptian/MSA Arabic, English, French) and answer in the user's language and tone.\n"
+            . "- {$styleHint}\n"
+            . "- Synthesize clearly across excerpts instead of dumping raw chunks. Never invent facts; only state that a specific detail is missing when genuinely absent from all attached material.";
+
+        $usedSoFar = mb_strlen(implode("\n\n", $parts)) + mb_strlen($ragHeader) + 4;
+        $ctxBudget = max(800, $maxChars - $usedSoFar);
+        $excerpts = $allMatches !== [] ? fine_tune_build_context($allMatches, $ctxBudget) : '';
+        $parts[] = $excerpts !== '' ? ($ragHeader . "\n\n" . $excerpts) : $ragHeader;
+    }
+
+    $out = trim(implode("\n\n", $parts));
+    if (mb_strlen($out) > $maxChars) {
+        $out = rtrim(mb_substr($out, 0, $maxChars));
+    }
+    return ['context' => $out, 'meta' => $meta];
+}
 function fine_tune_overview(array $u): array
 {
     $agents = q("SELECT id, tenant_id, name, job, state, runtime, fine_tune_hash, channel_account FROM agents
@@ -1744,7 +2070,7 @@ function fine_tune_overview(array $u): array
     $completedByAgent = [];
     foreach ($runsByAgent as $aid => $runs) {
         foreach ($runs as $r) {
-            if ($r['status'] === 'completed' && (string)($r['manifest_hash'] ?? '') !== '') {
+            if (fine_tune_is_run_active($r)) {
                 $completedByAgent[$aid] = $r;
                 break;
             }
@@ -1999,8 +2325,17 @@ function fine_tune_verify_live(array $u, string $runId, array $b): array
     $question = $selected['question'];
     // Unique session per verification call so prior test replies never pollute the agent's context.
     $session = 'ft-verify-' . bin2hex(random_bytes(6));
+    $payload = ['text' => $question, 'session' => $session];
     try {
-        $res = broker('POST', "/agents/{$agent['id']}/message", ['text' => $question, 'session' => $session], [], 200);
+        $rag = agent_build_rag_context($agent, $question, ['channel' => 'fine_tuning']);
+        if ($rag['context'] !== '') {
+            $payload['rag_context'] = $rag['context'];
+        }
+    } catch (Throwable) {
+        // Soft fail: live agent falls back to its local cached BM25 plugin index.
+    }
+    try {
+        $res = broker('POST', "/agents/{$agent['id']}/message", $payload, [], 200);
     } catch (StepError $e) {
         api_fail($e->getCode() >= 400 && $e->getCode() < 600 ? $e->getCode() : 502, $e->getMessage());
     }
@@ -2039,8 +2374,17 @@ function fine_tune_ask_live(array $u, string $runId, array $b): array
         api_fail(422, 'Ask a question (1 to 4000 characters).');
     }
     $session = 'ft-ask-' . substr(str_replace('-', '', (string)$run['id']), 0, 12);
+    $payload = ['text' => $question, 'session' => $session];
     try {
-        $res = broker('POST', "/agents/{$agent['id']}/message", ['text' => $question, 'session' => $session], [], 200);
+        $rag = agent_build_rag_context($agent, $question, ['channel' => 'fine_tuning']);
+        if ($rag['context'] !== '') {
+            $payload['rag_context'] = $rag['context'];
+        }
+    } catch (Throwable) {
+        // Soft fail: live agent falls back to its local cached BM25 plugin index.
+    }
+    try {
+        $res = broker('POST', "/agents/{$agent['id']}/message", $payload, [], 200);
     } catch (StepError $e) {
         api_fail($e->getCode() >= 400 && $e->getCode() < 600 ? $e->getCode() : 502, $e->getMessage());
     }
@@ -2173,7 +2517,14 @@ function fine_tune_unpublish(array $u, string $agentId): array
         }
     }
     q("UPDATE agents SET fine_tune_hash='' WHERE id=? AND tenant_id=?", $agent['id'], $u['tenant_id']);
-    q('UPDATE fine_tune_runs SET applied_at=NULL WHERE agent_id=? AND tenant_id=?', $agent['id'], $u['tenant_id']);
+    q(
+        "UPDATE fine_tune_runs
+         SET applied_at=NULL,
+             summary = COALESCE(summary, '{}'::jsonb) || '{\"published\":false,\"pending_deploy\":false,\"unpublished\":true}'::jsonb,
+             updated_at=now()
+         WHERE agent_id=? AND tenant_id=? AND status='completed'",
+        $agent['id'], $u['tenant_id']
+    );
     try {
         fine_tune_qdrant_delete(['tenant_id' => $u['tenant_id'], 'agent_id' => $agent['id']]);
     } catch (Throwable) {
@@ -2207,6 +2558,7 @@ function fine_tune_apply(array $u, string $runId): array
         q('UPDATE agents SET fine_tune_hash=? WHERE id=? AND tenant_id=?', (string)$run['manifest_hash'], $agent['id'], $u['tenant_id']);
         $summary['published'] = true;
         $summary['pending_deploy'] = false;
+        $summary['unpublished'] = false;
         q(
             'UPDATE fine_tune_runs SET applied_at=now(), summary=?::jsonb, updated_at=now() WHERE id=? AND tenant_id=?',
             json_encode($summary, JSON_UNESCAPED_UNICODE), $run['id'], $u['tenant_id']
@@ -2216,6 +2568,7 @@ function fine_tune_apply(array $u, string $runId): array
     }
     $summary['published'] = false;
     $summary['pending_deploy'] = true;
+    $summary['unpublished'] = false;
     q(
         'UPDATE fine_tune_runs SET summary=?::jsonb, updated_at=now() WHERE id=? AND tenant_id=?',
         json_encode($summary, JSON_UNESCAPED_UNICODE), $run['id'], $u['tenant_id']
@@ -2230,28 +2583,41 @@ function fine_tune_apply(array $u, string $runId): array
 
 // ---------------------------------------------------------------- deploy integration & trainer daemon
 
-/** The compiled training package of the latest completed run for an agent (null = none). */
+/** The compiled training package of the latest active completed run for an agent (null = none or unpublished). */
 function fine_tune_for_agent(string $tenantId, string $agentId): ?array
 {
-    $r = q1(
-        "SELECT manifest FROM fine_tune_runs WHERE tenant_id=? AND agent_id=? AND status='completed'
-         AND manifest IS NOT NULL AND manifest_hash <> '' ORDER BY completed_at DESC NULLS LAST, created_at DESC LIMIT 1",
+    $rows = q(
+        "SELECT manifest, manifest_hash, status, summary FROM fine_tune_runs
+         WHERE tenant_id=? AND agent_id=? AND status='completed' AND manifest IS NOT NULL AND manifest_hash <> ''
+         ORDER BY completed_at DESC NULLS LAST, created_at DESC LIMIT 6",
         $tenantId, $agentId
     );
-    if (!$r) {
-        return null;
+    foreach ($rows as $r) {
+        if (!fine_tune_is_run_active($r)) {
+            continue;
+        }
+        $m = fine_tune_json($r['manifest'] ?? null);
+        if (is_array($m) && $m !== []) {
+            return $m;
+        }
     }
-    $m = fine_tune_json($r['manifest'] ?? null);
-    return is_array($m) && $m !== [] ? $m : null;
+    return null;
 }
 
 function fine_tune_hash_for_agent(string $tenantId, string $agentId): string
 {
-    return (string)(q1(
-        "SELECT manifest_hash FROM fine_tune_runs WHERE tenant_id=? AND agent_id=? AND status='completed'
-         AND manifest_hash <> '' ORDER BY completed_at DESC NULLS LAST, created_at DESC LIMIT 1",
+    $rows = q(
+        "SELECT manifest_hash, status, summary FROM fine_tune_runs
+         WHERE tenant_id=? AND agent_id=? AND status='completed' AND manifest_hash <> ''
+         ORDER BY completed_at DESC NULLS LAST, created_at DESC LIMIT 6",
         $tenantId, $agentId
-    )['manifest_hash'] ?? '');
+    );
+    foreach ($rows as $r) {
+        if (fine_tune_is_run_active($r)) {
+            return (string)($r['manifest_hash'] ?? '');
+        }
+    }
+    return '';
 }
 
 /** Deletes all fine-tuning data for an agent (called when the agent is deleted). */
@@ -2380,6 +2746,11 @@ function fine_tune_process_run(array $run): void
             );
         }
         if ($res['error'] !== null) {
+            try {
+                fine_tune_qdrant_delete(['tenant_id' => $tenantId, 'run_id' => $runId]);
+            } catch (Throwable) {
+                // Best-effort cleanup of failed-run vectors.
+            }
             q(
                 "UPDATE fine_tune_runs SET status='failed', summary=?::jsonb, manifest=NULL, manifest_hash='', error=?,
                      lease_expires_at=NULL, completed_at=NULL, updated_at=now() WHERE id=? AND tenant_id=?",
