@@ -6602,23 +6602,16 @@ function knBuildPreviewWire(fromId: string, toX: number, toY: number, snapId: st
 function knRenderConnectBar(): void {
   const bar = document.getElementById('kn-connect-bar');
   if (!bar || !knData) return;
-  if (!knData.can_manage_circles) {
-    bar.className = 'kn-connect-bar';
-    bar.innerHTML = '<span>Click a wire or circuit below to inspect its shared knowledge</span>';
+  if (!knData.can_manage_circles || !knConnectFrom) {
+    bar.hidden = true;
+    bar.innerHTML = '';
     return;
   }
-  if (knConnectFrom) {
-    const src = knData.agents.find((a) => a.id === knConnectFrom);
-    bar.className = 'kn-connect-bar active';
-    bar.innerHTML = `<span class="kn-connect-dot" aria-hidden="true"></span>
-      <span>Arrow from <b>${esc(src?.name ?? 'agent')}</b> → click target node <span class="muted">· Esc to cancel</span></span>
-      <button type="button" class="btn small" data-kn-cancel-connect>Cancel</button>`;
-    return;
-  }
-  bar.className = 'kn-connect-bar';
-  bar.innerHTML = knData.agents.length < 2
-    ? '<span>Add a second agent with Agent Father to connect arrows</span>'
-    : '<span>Click any agent node, then click another to draw a circuit arrow</span>';
+  const src = knData.agents.find((a) => a.id === knConnectFrom);
+  bar.hidden = false;
+  bar.innerHTML = `<span class="kn-connect-dot" aria-hidden="true"></span>
+    <span><b>${esc(src?.name ?? 'agent')}</b> → click target node</span>
+    <button type="button" class="btn small" data-kn-cancel-connect>Cancel</button>`;
 }
 
 function knUpdatePreviewWire(): void {
@@ -6668,12 +6661,10 @@ function renderKnMap(): void {
   const stage = document.getElementById('kn-stage');
   const svg = document.getElementById('kn-wires');
   const nodesBox = document.getElementById('kn-nodes');
-  const stats = document.getElementById('kn-map-stats');
   if (!stage || !svg || !nodesBox || !knData) return;
 
   const agents = knData.agents;
   const circles = knData.circles;
-  if (stats) stats.textContent = `${agents.length} agent${agents.length === 1 ? '' : 's'} · ${circles.length} circuit${circles.length === 1 ? '' : 's'}`;
   knRenderConnectBar();
   stage.classList.toggle('connecting', !!knConnectFrom);
 
@@ -6686,7 +6677,8 @@ function renderKnMap(): void {
   if (agents.length === 0) {
     svg.innerHTML = '';
     nodesBox.innerHTML = `<div class="kn-stage-empty"><b>No agents yet</b><span>Create agents with Agent Father — they will appear here as connectable nodes.</span></div>`;
-    $('#kn-legend').innerHTML = '';
+    const legend = document.getElementById('kn-legend');
+    if (legend) { legend.innerHTML = ''; legend.hidden = true; }
     return;
   }
 
@@ -6799,11 +6791,16 @@ function renderKnMap(): void {
 
   knUpdatePreviewWire();
 
-  $('#kn-legend').innerHTML = circles.length === 0
-    ? '<span class="muted small">No circuits yet — click an agent node, then click another agent node to link them.</span>'
-    : circles.map((c) => `<button type="button" class="kn-leg" data-kn-leg-circle="${esc(c.id)}"><i style="background:${knColor(c.color)}"></i>${esc(c.name)}</button>`).join('')
-      + '<span class="kn-leg static muted"><i class="dash"></i>dashed = circuit files only</span>'
-      + (circles.some((c) => c.memory) ? '<span class="kn-leg static muted"><i class="flow"></i>dots = live memory</span>' : '');
+  const legend = document.getElementById('kn-legend');
+  if (legend) {
+    if (circles.length === 0) {
+      legend.innerHTML = '';
+      legend.hidden = true;
+    } else {
+      legend.hidden = false;
+      legend.innerHTML = circles.map((c) => `<button type="button" class="kn-leg" data-kn-leg-circle="${esc(c.id)}"><i style="background:${knColor(c.color)}"></i>${esc(c.name)}</button>`).join('');
+    }
+  }
 }
 
 function knDocRow(d: KnDoc, canRemove: boolean, learn?: KnLearn): string {
@@ -6834,12 +6831,13 @@ function knDrop(target: string): string {
 
 function renderKnCircles(): void {
   const d = knData!;
+  const title = document.getElementById('kn-circuits-title');
   if (d.circles.length === 0) {
-    $('#kn-circles').innerHTML = `<div class="panel kn-empty">
-      <p><b>No circuit yet.</b> Click one agent node on the canvas above, then click another agent node to draw an arrow and configure what knowledge they share or hide.</p>
-    </div>`;
+    if (title) title.hidden = true;
+    $('#kn-circles').innerHTML = '';
     return;
   }
+  if (title) title.hidden = false;
   $('#kn-circles').innerHTML = d.circles.map((c) => {
     const color = knColor(c.color);
     return `<article class="panel kn-card" style="--kn-c:${color}">
