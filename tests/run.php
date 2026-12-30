@@ -4326,5 +4326,23 @@ test('RAG immediate awareness, unpublished exclusion, Agent Father permissions, 
     set_broker_handler(null);
 });
 
+test('agent_container_resources right-sizes limits by runtime and enabled tools', function () {
+    $mib = 1024 * 1024;
+    $chat = agent_container_resources(['runtime' => 'hermes', 'features' => ['memory' => true, 'web_search' => true]]);
+    assert_eq(['NanoCpus' => 500_000_000, 'Memory' => 640 * $mib, 'PidsLimit' => 192], $chat);
+
+    $code = agent_container_resources(['runtime' => 'hermes', 'features' => ['code' => true]]);
+    assert_eq(['NanoCpus' => 750_000_000, 'Memory' => 768 * $mib, 'PidsLimit' => 256], $code);
+
+    $files = agent_container_resources(['runtime' => 'hermes', 'features' => ['files' => true]]);
+    assert_eq(['NanoCpus' => 750_000_000, 'Memory' => 768 * $mib, 'PidsLimit' => 256], $files);
+
+    $browser = agent_container_resources(['runtime' => 'hermes', 'features' => ['browser' => true, 'code' => true]]);
+    assert_eq(['NanoCpus' => 1_000_000_000, 'Memory' => 1536 * $mib, 'PidsLimit' => 512], $browser);
+
+    $openclaw = agent_container_resources(['runtime' => 'openclaw', 'features' => []]);
+    assert_eq(['NanoCpus' => 750_000_000, 'Memory' => 1024 * $mib, 'PidsLimit' => 256], $openclaw);
+});
+
 echo "\nSummary: $passed passed, $failed failed\n";
 exit($failed > 0 ? 1 : 0);
