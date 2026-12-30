@@ -11,6 +11,31 @@ const AGENT_HEALTHCHECK_TIMING = [
     'StartPeriod' => 180_000_000_000, 'StartInterval' => 2_000_000_000,
 ];
 
+/**
+ * Right-sizes Docker HostConfig limits from the agent's enabled tools so a single leaked or spiked
+ * chat-only container cannot consume 2 GiB on small VPS hosts, while keeping full headroom for
+ * sandboxed code/file execution and browser automation.
+ *
+ * @return array{NanoCpus: int, Memory: int, PidsLimit: int}
+ */
+function agent_container_resources(array $manifest): array
+{
+    $features = is_array($manifest['features'] ?? null) ? $manifest['features'] : [];
+    $runtime = (string)($manifest['runtime'] ?? 'hermes');
+    $mib = 1024 * 1024;
+
+    if (!empty($features['browser'])) {
+        return ['NanoCpus' => 1_000_000_000, 'Memory' => 1536 * $mib, 'PidsLimit' => 512];
+    }
+    if (!empty($features['code']) || !empty($features['files'])) {
+        return ['NanoCpus' => 750_000_000, 'Memory' => 768 * $mib, 'PidsLimit' => 256];
+    }
+    if ($runtime === 'openclaw') {
+        return ['NanoCpus' => 750_000_000, 'Memory' => 1024 * $mib, 'PidsLimit' => 256];
+    }
+    return ['NanoCpus' => 500_000_000, 'Memory' => 640 * $mib, 'PidsLimit' => 192];
+}
+
 require_once __DIR__ . '/connectors.php';
 
 const SECRETS_DIR = '/secrets';
@@ -2899,7 +2924,8 @@ function ensure_agentfather_runtime(
             ...AGENT_HEALTHCHECK_TIMING,
         ],
         'HostConfig' => [
-            'NanoCpus' => 1_000_000_000, 'Memory' => 2 * 1024 ** 3, 'PidsLimit' => 512,
+            // Agent Father disables browser, terminal, file and code tools (AF_DISABLED_TOOLSETS).
+            'NanoCpus' => 750_000_000, 'Memory' => 640 * 1024 * 1024, 'PidsLimit' => 256,
             'ReadonlyRootfs' => true,
             'Tmpfs' => ['/tmp' => 'rw,nosuid,nodev,noexec,size=64m,uid=10000,gid=10000,mode=1777'],
             'Init' => true,

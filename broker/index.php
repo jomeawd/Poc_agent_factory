@@ -383,8 +383,8 @@ if ($route('POST', '/agents/([0-9a-f-]+)/create')) {
                 ...AGENT_HEALTHCHECK_TIMING,
             ],
             'HostConfig' => [
-                // Fixed by the platform, never by the request.
-                'NanoCpus' => 1_000_000_000, 'Memory' => 2 * 1024 ** 3, 'PidsLimit' => 512,
+                // Right-sized from the agent's enabled tools; never supplied by the request.
+                ...agent_container_resources($man),
                 'ReadonlyRootfs' => true, 'Tmpfs' => $spec['tmpfs'], 'Init' => true,
                 'CapDrop' => ['ALL'], 'SecurityOpt' => ['no-new-privileges'], 'Privileged' => false,
                 'NetworkMode' => $nname,
