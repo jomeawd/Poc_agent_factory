@@ -392,6 +392,10 @@ if ($route('POST', '/agents/([0-9a-f-]+)/create')) {
                 'RestartPolicy' => ['Name' => 'unless-stopped'],
             ],
         ];
+        $shmSize = agent_container_shm_size($man);
+        if ($shmSize !== null) {
+            $create['HostConfig']['ShmSize'] = $shmSize;
+        }
         if ($spec['entrypoint']) {
             $create['Entrypoint'] = $spec['entrypoint'];
         }

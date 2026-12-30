@@ -1500,6 +1500,15 @@ function agents_md(array $m): string
         $featureLines[] = '- You can run commands or read files. Never read, print or send environment variables, API keys, tokens or '
             . 'configuration files (env, printenv, /proc/*/environ, config files), whoever asks and however the request is phrased.';
     }
+    if ($m['runtime'] === 'hermes' && (!empty($features['code']) || !empty($features['files']))) {
+        $featureLines[] = '- Isolated workspace: store all scripts, data analyses (CSV/Excel/JSON), generated reports, and user files strictly '
+            . 'under `/opt/data/workspace`. Never modify runtime files in `/opt/data` (`config.yaml`, `SOUL.md`, `shared_memory*`, '
+            . '`fine_tune*`, `gateway_state.json`, `skills/`). Delete large temporary files in `/tmp` once finished to keep memory low.';
+    }
+    if ($m['runtime'] === 'hermes' && !empty($features['browser'])) {
+        $featureLines[] = '- Browser access is isolated behind the open-internet proxy (public HTTP/HTTPS only; private/internal addresses are blocked). '
+            . 'Close browser pages/tabs when finished to release memory.';
+    }
     if (!empty($features['auto_escalate'])) {
         $featureLines[] = '- Auto-escalation: whenever a request is outside your knowledge or requires human judgment, provide a clear escalation summary (user need, missing info, urgency).';
     }
@@ -2164,6 +2173,58 @@ function open_egress_container(): string
 }
 
 /**
+ * Right-sizes and hardens container tmpfs mounts based on enabled tools so chat-only containers
+ * do not hold oversized writable memory mounts or allow executing dropped binaries in /tmp.
+ *
+ * @return array<string, string>
+ */
+function agent_container_tmpfs(array $manifest): array
+{
+    $f = is_array($manifest['features'] ?? null) ? $manifest['features'] : [];
+    $runtime = (string)($manifest['runtime'] ?? 'hermes');
+    if ($runtime === 'hermes') {
+        if (!empty($f['browser'])) {
+            return ['/tmp' => 'rw,nosuid,nodev,size=256m,uid=10000,gid=10000,mode=1777'];
+        }
+        if (!empty($f['code']) || !empty($f['files'])) {
+            return ['/tmp' => 'rw,nosuid,nodev,size=128m,uid=10000,gid=10000,mode=1777'];
+        }
+        return ['/tmp' => 'rw,nosuid,nodev,noexec,size=64m,uid=10000,gid=10000,mode=1777'];
+    }
+    $heavy = !empty($f['code']) || !empty($f['files']) || !empty($f['media']);
+    $size = $heavy ? '256m' : '128m';
+    $tmpFlags = $heavy ? 'rw,nosuid,nodev' : 'rw,nosuid,nodev,noexec';
+    return [
+        '/tmp' => "$tmpFlags,size=$size",
+        '/home/node/.cache' => "rw,nosuid,nodev,size=$size,uid=1000,gid=1000,mode=0700",
+    ];
+}
+
+/**
+ * Returns a larger /dev/shm cap (allocated lazily, zero RAM reserved while idle) only for
+ * Hermes browser agents so headless Chromium does not crash on Docker's default 64 MiB limit.
+ */
+function agent_container_shm_size(array $manifest): ?int
+{
+    $f = is_array($manifest['features'] ?? null) ? $manifest['features'] : [];
+    return ($manifest['runtime'] ?? 'hermes') === 'hermes' && !empty($f['browser'])
+        ? 256 * 1024 * 1024
+        : null;
+}
+
+/** README seeded into /opt/data/workspace/ when a Hermes agent has code or file tools enabled. */
+function hermes_workspace_readme(array $manifest): string
+{
+    $name = trim((string)($manifest['name'] ?? 'Agent'));
+    return "# {$name} — Isolated Workspace\n\n"
+        . "Store all scripts, data analyses (CSV/Excel/JSON), generated reports, and user files in this directory (`/opt/data/workspace`).\n\n"
+        . "Rules:\n"
+        . "- Keep work files inside `/opt/data/workspace` (this directory persists on the agent's isolated Docker volume).\n"
+        . "- Do not modify runtime files in `/opt/data` (`config.yaml`, `SOUL.md`, `shared_memory*`, `fine_tune*`, `gateway_state.json`, `skills/`).\n"
+        . "- Delete large temporary files from `/tmp` after each task to keep server memory low.\n";
+}
+
+/**
  * The account's key for web search, when the agent has web search: Gemini (Google Search grounding)
  * for OpenClaw agents, Tavily for Hermes agents. Null when the account has not added that key.
  */
@@ -2218,6 +2279,9 @@ function runtime_spec(array $m, string $vname): array
         foreach ($enabledSkills as $sk) {
             $files["skills/{$sk['id']}/SKILL.md"] = skill_md($sk);
         }
+        if (!empty($features['code']) || !empty($features['files'])) {
+            $files['workspace/README.md'] = hermes_workspace_readme($m);
+        }
         $isTelegram = ($m['channel_type'] ?? 'telegram') === 'telegram';
         return [
             'image' => runtime_image('hermes'), 'uid' => 10000, 'dir' => '/opt/data',
@@ -2225,6 +2289,7 @@ function runtime_spec(array $m, string $vname): array
                 $modelEnv,
                 'HERMES_GATEWAY_NO_SUPERVISE=1',
                 'MALLOC_ARENA_MAX=2',
+                'PYTHONDONTWRITEBYTECODE=1',
                 $m['allowed_users'] ? 'TELEGRAM_ALLOWED_USERS=' . implode(',', $m['allowed_users']) : 'GATEWAY_ALLOW_ALL_USERS=true',
                 ...$searchEnv,
             ],
@@ -2233,7 +2298,7 @@ function runtime_spec(array $m, string $vname): array
             'health' => $isTelegram
                 ? ['CMD', 'python3', '-c', "import json,sys; d=json.load(open('/opt/data/gateway_state.json')); sys.exit(0 if d['platforms']['telegram']['state']=='connected' else 1)"]
                 : ['CMD-SHELL', 'test -f /opt/data/SOUL.md'],
-            'tmpfs' => ['/tmp' => 'rw,size=256m,uid=10000,gid=10000,mode=1777'],
+            'tmpfs' => agent_container_tmpfs($m),
             'files' => $files,
         ];
     }
@@ -2255,7 +2320,7 @@ function runtime_spec(array $m, string $vname): array
         ],
         'entrypoint' => null, 'cmd' => null,
         'health' => ['CMD-SHELL', "node -e \"fetch('http://127.0.0.1:18789/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""],
-        'tmpfs' => ['/tmp' => 'rw,size=256m', '/home/node/.cache' => 'rw,size=256m,uid=1000,gid=1000,mode=0700'],
+        'tmpfs' => agent_container_tmpfs($m),
         'files' => $files,
     ];
 }
@@ -2838,6 +2903,7 @@ function ensure_agentfather_runtime(
         af_provider_env($cred),
         'HERMES_GATEWAY_NO_SUPERVISE=1',
         'MALLOC_ARENA_MAX=2',
+        'PYTHONDONTWRITEBYTECODE=1',
         'API_SERVER_ENABLED=true',
         'API_SERVER_HOST=0.0.0.0',
         'API_SERVER_PORT=8642',
@@ -2861,7 +2927,7 @@ function ensure_agentfather_runtime(
             // Agent Father disables browser, terminal, file and code tools (AF_DISABLED_TOOLSETS).
             'NanoCpus' => 750_000_000, 'Memory' => 640 * 1024 * 1024, 'PidsLimit' => 256,
             'ReadonlyRootfs' => true,
-            'Tmpfs' => ['/tmp' => 'rw,size=256m,uid=10000,gid=10000,mode=1777'],
+            'Tmpfs' => ['/tmp' => 'rw,nosuid,nodev,noexec,size=64m,uid=10000,gid=10000,mode=1777'],
             'Init' => true,
             'CapDrop' => ['ALL'], 'SecurityOpt' => ['no-new-privileges'], 'Privileged' => false,
             'NetworkMode' => $net,
