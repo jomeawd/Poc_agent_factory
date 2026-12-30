@@ -1,4 +1,4 @@
-FROM rust:1.88-alpine3.21 AS builder
+FROM rust:1.98-alpine3.21 AS builder
 # hadolint ignore=DL3017,DL3018
 RUN apk upgrade --no-cache && apk add --no-cache musl-dev git
 WORKDIR /src
