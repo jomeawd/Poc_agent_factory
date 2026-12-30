@@ -50,6 +50,7 @@ export function createInternalClient({ apiUrl, brokerUrl, channelsToken }) {
       request(baseApi, 'POST', `/internal/channels/proposals/${encodeURIComponent(proposalId)}/reject`, payload, 15000),
     resolveAgent: (payload) => request(baseApi, 'POST', '/internal/channels/agents/resolve', payload, 15000),
     agentMessage: (payload) => request(baseApi, 'POST', '/internal/channels/agents/message', payload, 185000),
+    transcribeVoice: (payload) => request(baseApi, 'POST', '/internal/channels/voice/transcribe', payload, 45000),
     getPolicy: () => request(baseApi, 'GET', '/internal/channels/policy', null, 10000),
     fetchTelegramCredential: () =>
       request(baseBroker, 'GET', '/internal/channels/telegram-credential', null, 10000),

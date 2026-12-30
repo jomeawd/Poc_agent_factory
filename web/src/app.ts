@@ -664,7 +664,6 @@ function renderVoiceProviderCard(): void {
   const box = $('#voice-prov-box');
   const groqProv = providers.find((p) => p.id === 'groq');
   const gemProv = providers.find((p) => p.id === 'gemini');
-  const activeProv = groqProv?.configured ? groqProv : gemProv?.configured ? gemProv : null;
   const sel = voiceProvState.selected;
   const selProv = sel === 'groq' ? groqProv : gemProv;
   const busy = voiceProvState.busy;
@@ -674,22 +673,21 @@ function renderVoiceProviderCard(): void {
     : 'Free tier at aistudio.google.com/apikey · Uses gemini-2.5-flash audio transcription.';
   const err = voiceProvState.error ? `<p class="error">${esc(voiceProvState.error)}</p>` : '';
   const micIcon = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2.5" width="6" height="11" rx="3"/><path d="M5 10.5a7 7 0 0 0 14 0"/><path d="M12 17.5V21M8.5 21h7"/></svg>';
-  const badge = activeProv
-    ? `<span class="badge active">Ready · ${activeProv.id === 'groq' ? 'Groq Whisper' : 'Gemini Flash'}</span>`
-    : '<span class="badge inactive">Not connected</span>';
+  const badge = '<span class="badge active">Built-in · TinyASR Local</span>';
 
-  box.innerHTML = `<div class="prov-card af-prov-card ${activeProv ? 'on' : ''}">
+  box.innerHTML = `<div class="prov-card af-prov-card on">
     <div class="prov-head">
       <span class="prov-icon">${micIcon}</span>
-      <div class="prov-title"><b>Microphone Speech-to-Text</b><span class="muted">Groq Whisper or Gemini Flash</span></div>
+      <div class="prov-title"><b>Speech-to-Text (TinyASR)</b><span class="muted">Live dictation &amp; WhatsApp/Telegram voice notes · Arabic (EG/MSA), English, French</span></div>
       ${badge}
     </div>
+    <p class="muted small">Runs locally on your server with automatic language detection — no API key required. Optional cloud fallback keys below are only used if TinyASR is unreachable.</p>
     <div class="af-prov-selects">
       <label class="af-prov-field">
-        <span class="af-prov-lbl">Speech provider</span>
+        <span class="af-prov-lbl">Optional fallback provider</span>
         <select id="voice-prov-select" ${busy ? 'disabled' : ''}>
-          <option value="groq" ${sel === 'groq' ? 'selected' : ''}>Groq — whisper-large-v3-turbo (Free tier)${groqProv?.configured ? ' ✓' : ''}</option>
-          <option value="gemini" ${sel === 'gemini' ? 'selected' : ''}>Google Gemini — gemini-2.5-flash (Free tier)${gemProv?.configured ? ' ✓' : ''}</option>
+          <option value="groq" ${sel === 'groq' ? 'selected' : ''}>Groq — whisper-large-v3-turbo (Optional)${groqProv?.configured ? ' ✓' : ''}</option>
+          <option value="gemini" ${sel === 'gemini' ? 'selected' : ''}>Google Gemini — gemini-2.5-flash (Optional)${gemProv?.configured ? ' ✓' : ''}</option>
         </select>
       </label>
     </div>
@@ -3917,33 +3915,138 @@ function renderConnectorDialog(): void {
     </div>`;
 }
 
-let voiceRecorder: MediaRecorder | null = null;
+const VOICE_LANG_CHOICES: Array<{code: string; label: string}> = [
+  {code: 'auto', label: 'Auto'},
+  {code: 'ar-EG', label: 'AR-EG'},
+  {code: 'ar-msa', label: 'AR'},
+  {code: 'en', label: 'EN'},
+  {code: 'fr', label: 'FR'},
+];
+const VOICE_LANG_KEY = 'af_voice_lang';
+const VOICE_TARGET_SR = 16000;
+
 let voiceStream: MediaStream | null = null;
 let voiceCtx: AudioContext | null = null;
-let voiceAnalyser: AnalyserNode | null = null;
-let voiceRafId = 0;
-let voiceTimerId = 0;
-let voiceStartMs = 0;
-let voiceChunks: BlobPart[] = [];
-let voiceCancelRequested = false;
+let voiceSource: MediaStreamAudioSourceNode | null = null;
+let voiceProcessor: ScriptProcessorNode | null = null;
+let voiceFlushTimer = 0;
+let voicePcmQueue: Int16Array[] = [];
+let voiceStreamSessionId: string | null = null;
+let voiceUploadChain: Promise<void> = Promise.resolve();
+let voiceDraftPrefix = '';
+let voiceActive = false;
 let voiceBusy = false;
+let voiceLangCode = loadVoiceLang();
 
-function voiceProviderBadgeText(): string {
-  const hasGroq = providers.some((p) => p.id === 'groq' && p.configured) || Boolean(afProvider?.providers?.includes('groq'));
-  const hasGemini = providers.some((p) => p.id === 'gemini' && p.configured) || Boolean(afProvider?.providers?.includes('gemini'));
-  if (hasGroq) return 'Groq Whisper';
-  if (hasGemini) return 'Gemini Flash';
-  return 'Groq / Gemini';
+function loadVoiceLang(): string {
+  try {
+    const saved = localStorage.getItem(VOICE_LANG_KEY) || 'auto';
+    return VOICE_LANG_CHOICES.some((c) => c.code === saved) ? saved : 'auto';
+  } catch {
+    return 'auto';
+  }
+}
+
+function voiceLangLabel(code: string): string {
+  return VOICE_LANG_CHOICES.find((c) => c.code === code)?.label || 'Auto';
+}
+
+function cycleVoiceLang(): void {
+  const idx = VOICE_LANG_CHOICES.findIndex((c) => c.code === voiceLangCode);
+  const next = VOICE_LANG_CHOICES[(idx + 1) % VOICE_LANG_CHOICES.length];
+  voiceLangCode = next.code;
+  try {
+    localStorage.setItem(VOICE_LANG_KEY, voiceLangCode);
+  } catch {
+    // Ignore storage errors.
+  }
+  const pill = document.querySelector<HTMLButtonElement>('#af-voice-lang');
+  if (pill) pill.textContent = next.label;
+  // If actively dictating, restart the session smoothly on the newly chosen language while keeping typed text.
+  if (voiceActive && !voiceBusy) {
+    const keepText = $<HTMLTextAreaElement>('#af-input').value;
+    void cancelVoiceRecording(false).then(() => {
+      $<HTMLTextAreaElement>('#af-input').value = keepText;
+      syncComposerState();
+      void startVoiceRecording();
+    });
+  }
+}
+
+function downsampleToS16(input: Float32Array, inRate: number): Int16Array {
+  if (inRate === VOICE_TARGET_SR) {
+    const out = new Int16Array(input.length);
+    for (let i = 0; i < input.length; i += 1) {
+      const s = Math.max(-1, Math.min(1, input[i]));
+      out[i] = s < 0 ? Math.round(s * 32768) : Math.round(s * 32767);
+    }
+    return out;
+  }
+  const ratio = inRate / VOICE_TARGET_SR;
+  const outLen = Math.max(1, Math.round(input.length / ratio));
+  const out = new Int16Array(outLen);
+  let offset = 0;
+  for (let i = 0; i < outLen; i += 1) {
+    const nextOffset = Math.min(input.length, Math.round((i + 1) * ratio));
+    let sum = 0;
+    let count = 0;
+    for (let j = offset; j < nextOffset; j += 1) {
+      sum += input[j];
+      count += 1;
+    }
+    const avg = count > 0 ? sum / count : 0;
+    const s = Math.max(-1, Math.min(1, avg));
+    out[i] = s < 0 ? Math.round(s * 32768) : Math.round(s * 32767);
+    offset = nextOffset;
+  }
+  return out;
+}
+
+function concatInt16(chunks: Int16Array[]): Int16Array {
+  let total = 0;
+  for (const c of chunks) total += c.length;
+  const out = new Int16Array(total);
+  let pos = 0;
+  for (const c of chunks) {
+    out.set(c, pos);
+    pos += c.length;
+  }
+  return out;
+}
+
+function applyLiveTranscript(spoken: string): void {
+  const clean = spoken.trim();
+  const base = voiceDraftPrefix.trimEnd();
+  const combined = base && clean ? `${base} ${clean}` : (clean || base);
+  const inp = $<HTMLTextAreaElement>('#af-input');
+  inp.value = combined;
+  syncComposerState();
+  inp.scrollTop = inp.scrollHeight;
+}
+
+function updateMiniWave(rms: number): void {
+  const norm = Math.min(1, Math.max(0, rms * 8));
+  const bars = document.querySelectorAll<HTMLElement>('#af-voice-bars span');
+  const weights = [0.65, 1.0, 0.85, 0.55];
+  bars.forEach((bar, i) => {
+    const h = Math.round(4 + norm * 11 * (weights[i] ?? 0.7));
+    bar.style.height = `${Math.max(4, Math.min(15, h))}px`;
+  });
 }
 
 function cleanupVoiceAudio(): void {
-  if (voiceRafId) {
-    cancelAnimationFrame(voiceRafId);
-    voiceRafId = 0;
+  if (voiceFlushTimer) {
+    window.clearInterval(voiceFlushTimer);
+    voiceFlushTimer = 0;
   }
-  if (voiceTimerId) {
-    window.clearInterval(voiceTimerId);
-    voiceTimerId = 0;
+  if (voiceProcessor) {
+    voiceProcessor.onaudioprocess = null;
+    try { voiceProcessor.disconnect(); } catch { /* ignore */ }
+    voiceProcessor = null;
+  }
+  if (voiceSource) {
+    try { voiceSource.disconnect(); } catch { /* ignore */ }
+    voiceSource = null;
   }
   if (voiceStream) {
     voiceStream.getTracks().forEach((t) => t.stop());
@@ -3953,16 +4056,16 @@ function cleanupVoiceAudio(): void {
     void voiceCtx.close().catch(() => undefined);
     voiceCtx = null;
   }
-  voiceAnalyser = null;
-  voiceRecorder = null;
 }
 
-function resetVoiceDockUi(): void {
-  const dock = $('#af-voice-dock');
-  dock.hidden = true;
-  dock.classList.remove('is-transcribing');
-  dock.style.setProperty('--voice-level', '0.08');
-  $('#af-voice-btn').classList.remove('is-recording');
+function resetVoiceInlineUi(): void {
+  const inline = $('#af-voice-inline');
+  inline.hidden = true;
+  inline.classList.remove('is-finalizing');
+  const btn = $('#af-voice-btn');
+  btn.hidden = false;
+  btn.classList.remove('is-recording');
+  $('#af-form').classList.remove('is-dictating');
   $<HTMLButtonElement>('#af-voice-stop').disabled = false;
   $<HTMLButtonElement>('#af-voice-cancel').disabled = false;
   document.querySelectorAll<HTMLElement>('#af-voice-bars span').forEach((bar) => {
@@ -3970,172 +4073,200 @@ function resetVoiceDockUi(): void {
   });
 }
 
-function renderVoiceMeterFrame(): void {
-  if (!voiceAnalyser || !voiceRecorder || voiceRecorder.state !== 'recording') return;
-  const bins = new Uint8Array(voiceAnalyser.frequencyBinCount);
-  voiceAnalyser.getByteFrequencyData(bins);
-  let sum = 0;
-  const useful = Math.min(bins.length, 32);
-  for (let i = 0; i < useful; i += 1) sum += bins[i];
-  const avg = useful > 0 ? sum / (useful * 255) : 0;
-  const level = Math.min(1, Math.max(0.05, avg * 2.2));
-  $('#af-voice-dock').style.setProperty('--voice-level', level.toFixed(3));
-
-  const bars = document.querySelectorAll<HTMLElement>('#af-voice-bars span');
-  const mid = (bars.length - 1) / 2;
-  bars.forEach((bar, idx) => {
-    const bin = bins[Math.min(bins.length - 1, 1 + idx * 2)] ?? 0;
-    const distBias = 1 - Math.abs(idx - mid) / (mid + 1.5) * 0.35;
-    const h = Math.round(4 + (bin / 255) * 18 * distBias);
-    bar.style.height = `${Math.max(4, Math.min(22, h))}px`;
-  });
-  voiceRafId = requestAnimationFrame(renderVoiceMeterFrame);
+function voiceHeaders(contentType?: string): Record<string, string> {
+  const h: Record<string, string> = {};
+  if (contentType) h['Content-Type'] = contentType;
+  if (csrfToken) h['X-CSRF-Token'] = csrfToken;
+  return h;
 }
 
-async function transcribeRecordedAudio(blob: Blob): Promise<void> {
-  const dock = $('#af-voice-dock');
-  dock.classList.add('is-transcribing');
-  $('#af-voice-status').textContent = `Transcribing via ${voiceProviderBadgeText()}…`;
-  $<HTMLButtonElement>('#af-voice-stop').disabled = true;
-  $<HTMLButtonElement>('#af-voice-cancel').disabled = true;
-  voiceBusy = true;
+function flushVoicePcmChunk(): void {
+  if (!voiceActive || !voiceStreamSessionId || voicePcmQueue.length === 0) return;
+  const sid = voiceStreamSessionId;
+  const pcm = concatInt16(voicePcmQueue);
+  voicePcmQueue = [];
+  if (pcm.length === 0) return;
+  const copy = pcm.slice();
+  voiceUploadChain = voiceUploadChain.then(async () => {
+    if (!voiceActive || voiceStreamSessionId !== sid) return;
+    try {
+      const r = await fetch(`/api/voice/stream/chunk?session_id=${encodeURIComponent(sid)}&format=s16le`, {
+        method: 'POST',
+        headers: voiceHeaders('application/octet-stream'),
+        body: copy.buffer,
+      });
+      if (!r.ok) return;
+      const data = (await r.json()) as {text?: string; language?: string};
+      if (voiceActive && voiceStreamSessionId === sid && typeof data.text === 'string' && data.text.trim() !== '') {
+        applyLiveTranscript(data.text);
+        const pill = document.querySelector<HTMLButtonElement>('#af-voice-lang');
+        if (pill && voiceLangCode === 'auto' && data.language && data.language !== 'detecting') {
+          pill.textContent = data.language === 'ar-EG' ? 'AR-EG' : data.language.toUpperCase();
+        }
+      }
+    } catch {
+      // Transient chunk errors are skipped; finish() finalizes the stream.
+    }
+  });
+}
+
+async function startVoiceRecording(): Promise<void> {
+  if (afBusy || voiceBusy) return;
+  if (voiceActive) {
+    await stopAndTranscribeVoice();
+    return;
+  }
+  if (!window.isSecureContext) {
+    afChatError = 'Microphone input requires HTTPS or localhost. Open the app over HTTPS to dictate.';
+    renderAfChat();
+    return;
+  }
+  if (!navigator.mediaDevices?.getUserMedia) {
+    afChatError = 'Voice dictation is not supported in this browser.';
+    renderAfChat();
+    return;
+  }
+  const AudioCtx = window.AudioContext || (window as unknown as {webkitAudioContext: typeof AudioContext}).webkitAudioContext;
+  if (!AudioCtx) {
+    afChatError = 'Web Audio is not available in this browser.';
+    renderAfChat();
+    return;
+  }
+
+  afChatError = null;
+  voiceDraftPrefix = $<HTMLTextAreaElement>('#af-input').value;
+  voicePcmQueue = [];
+  voiceUploadChain = Promise.resolve();
+  voiceStreamSessionId = null;
 
   try {
-    const mimeType = blob.type || 'audio/webm';
-    const headers: Record<string, string> = {'Content-Type': mimeType};
-    if (csrfToken) headers['X-CSRF-Token'] = csrfToken;
-    const r = await fetch('/api/voice/transcribe?provider=auto', {method: 'POST', headers, body: blob});
+    const startRes = await fetch('/api/voice/stream/start', {
+      method: 'POST',
+      headers: voiceHeaders('application/json'),
+      body: JSON.stringify({language: voiceLangCode}),
+    });
+    if (startRes.status === 401) {
+      location.href = '/login';
+      return;
+    }
+    const startRaw = await startRes.text();
+    const startData = startRaw.trim() ? (JSON.parse(startRaw) as {session_id?: string; detail?: string}) : {};
+    if (!startRes.ok || !startData.session_id) {
+      throw new Error(startData.detail || 'Speech recognition service (TinyASR) is starting up. Please try again.');
+    }
+    voiceStreamSessionId = startData.session_id;
+
+    voiceStream = await navigator.mediaDevices.getUserMedia({
+      audio: {echoCancellation: true, noiseSuppression: true, autoGainControl: true},
+    });
+    voiceCtx = new AudioCtx();
+    if (voiceCtx.state === 'suspended') {
+      await voiceCtx.resume().catch(() => undefined);
+    }
+    const inRate = voiceCtx.sampleRate;
+    voiceSource = voiceCtx.createMediaStreamSource(voiceStream);
+    voiceProcessor = voiceCtx.createScriptProcessor(4096, 1, 1);
+    voiceProcessor.onaudioprocess = (ev) => {
+      if (!voiceActive) return;
+      const mono = ev.inputBuffer.getChannelData(0);
+      let sum = 0;
+      for (let i = 0; i < mono.length; i += 4) sum += mono[i] * mono[i];
+      const rms = Math.sqrt(sum / Math.max(1, mono.length / 4));
+      updateMiniWave(rms);
+      voicePcmQueue.push(downsampleToS16(mono, inRate));
+    };
+    voiceSource.connect(voiceProcessor);
+    // Keep processing graph alive cleanly without echoing mic audio to speakers.
+    voiceProcessor.connect(voiceCtx.destination);
+
+    voiceActive = true;
+    $('#af-voice-btn').hidden = true;
+    const inline = $('#af-voice-inline');
+    inline.hidden = false;
+    inline.classList.remove('is-finalizing');
+    $('#af-form').classList.add('is-dictating');
+    $('#af-voice-lang').textContent = voiceLangLabel(voiceLangCode);
+    $<HTMLTextAreaElement>('#af-input').focus();
+
+    voiceFlushTimer = window.setInterval(flushVoicePcmChunk, 380);
+  } catch (err) {
+    const staleSid = voiceStreamSessionId;
+    voiceActive = false;
+    voiceStreamSessionId = null;
+    cleanupVoiceAudio();
+    resetVoiceInlineUi();
+    if (staleSid) {
+      void fetch(`/api/voice/stream/cancel?session_id=${encodeURIComponent(staleSid)}`, {
+        method: 'POST',
+        headers: voiceHeaders(),
+      }).catch(() => undefined);
+    }
+    afChatError = (err as Error).name === 'NotAllowedError'
+      ? 'Microphone permission was denied. Allow microphone access in your browser to dictate.'
+      : (err as Error).message;
+    renderAfChat();
+  }
+}
+
+async function stopAndTranscribeVoice(): Promise<void> {
+  if (!voiceActive && !voiceStreamSessionId) return;
+  const sid = voiceStreamSessionId;
+  flushVoicePcmChunk();
+  voiceActive = false;
+  voiceBusy = true;
+  cleanupVoiceAudio();
+
+  const inline = $('#af-voice-inline');
+  inline.classList.add('is-finalizing');
+  $<HTMLButtonElement>('#af-voice-stop').disabled = true;
+  $<HTMLButtonElement>('#af-voice-cancel').disabled = true;
+
+  try {
+    await voiceUploadChain;
+    if (!sid) return;
+    const r = await fetch(`/api/voice/stream/finish?session_id=${encodeURIComponent(sid)}`, {
+      method: 'POST',
+      headers: voiceHeaders(),
+    });
     if (r.status === 401) {
       location.href = '/login';
       return;
     }
     const raw = await r.text();
-    let parsed: {text?: string; detail?: string} | null = null;
-    try {
-      parsed = raw.trim() ? (JSON.parse(raw) as {text?: string; detail?: string}) : null;
-    } catch {
-      parsed = null;
+    const data = raw.trim() ? (JSON.parse(raw) as {text?: string; detail?: string}) : {};
+    if (!r.ok) throw new Error(data.detail || `Dictation failed (${r.status})`);
+    if (typeof data.text === 'string' && data.text.trim() !== '') {
+      applyLiveTranscript(data.text);
     }
-    if (!r.ok) {
-      throw new Error(parsed?.detail || `Transcription failed (${r.status})`);
-    }
-    const text = (parsed?.text || '').trim();
-    if (!text) {
-      afChatError = 'No speech was detected in the recording. Please try again.';
-      renderAfChat();
-      return;
-    }
-    const inp = $<HTMLTextAreaElement>('#af-input');
-    const existing = inp.value.trim();
-    setComposerText(existing ? `${existing} ${text}` : text, true);
     afChatError = null;
-    renderAfChat();
+    $<HTMLTextAreaElement>('#af-input').focus();
   } catch (err) {
     afChatError = (err as Error).message;
     renderAfChat();
   } finally {
     voiceBusy = false;
-    resetVoiceDockUi();
+    voiceStreamSessionId = null;
+    voicePcmQueue = [];
+    resetVoiceInlineUi();
   }
 }
 
-async function startVoiceRecording(): Promise<void> {
-  if (afBusy || voiceBusy) return;
-  if (voiceRecorder && voiceRecorder.state === 'recording') {
-    stopAndTranscribeVoice();
-    return;
+async function cancelVoiceRecording(restoreDraft = true): Promise<void> {
+  const sid = voiceStreamSessionId;
+  voiceActive = false;
+  voiceStreamSessionId = null;
+  voicePcmQueue = [];
+  cleanupVoiceAudio();
+  resetVoiceInlineUi();
+  if (restoreDraft) {
+    $<HTMLTextAreaElement>('#af-input').value = voiceDraftPrefix;
+    syncComposerState();
   }
-  if (!window.isSecureContext) {
-    afChatError = 'Microphone input requires HTTPS or localhost. Open the app over HTTPS to record voice.';
-    renderAfChat();
-    return;
-  }
-  if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
-    afChatError = 'Voice recording is not supported in this browser.';
-    renderAfChat();
-    return;
-  }
-  afChatError = null;
-  voiceCancelRequested = false;
-  voiceChunks = [];
-
-  try {
-    voiceStream = await navigator.mediaDevices.getUserMedia({audio: true});
-    const AudioCtx = window.AudioContext || (window as unknown as {webkitAudioContext: typeof AudioContext}).webkitAudioContext;
-    if (AudioCtx) {
-      voiceCtx = new AudioCtx();
-      const source = voiceCtx.createMediaStreamSource(voiceStream);
-      voiceAnalyser = voiceCtx.createAnalyser();
-      voiceAnalyser.fftSize = 128;
-      voiceAnalyser.smoothingTimeConstant = 0.72;
-      source.connect(voiceAnalyser);
-    }
-
-    const preferredMimes = ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus', 'audio/mp4'];
-    const chosenMime = preferredMimes.find((m) => MediaRecorder.isTypeSupported(m)) || '';
-    voiceRecorder = chosenMime ? new MediaRecorder(voiceStream, {mimeType: chosenMime}) : new MediaRecorder(voiceStream);
-    voiceRecorder.ondataavailable = (ev) => {
-      if (ev.data && ev.data.size > 0) voiceChunks.push(ev.data);
-    };
-    voiceRecorder.onstop = () => {
-      const canceled = voiceCancelRequested;
-      const mime = voiceRecorder?.mimeType || chosenMime || 'audio/webm';
-      const chunks = voiceChunks.slice();
-      voiceChunks = [];
-      cleanupVoiceAudio();
-      if (canceled || !chunks.length) {
-        resetVoiceDockUi();
-        return;
-      }
-      const blob = new Blob(chunks, {type: mime});
-      if (blob.size < 256) {
-        resetVoiceDockUi();
-        return;
-      }
-      void transcribeRecordedAudio(blob);
-    };
-
-    const dock = $('#af-voice-dock');
-    dock.hidden = false;
-    dock.classList.remove('is-transcribing');
-    $('#af-voice-btn').classList.add('is-recording');
-    $('#af-voice-status').textContent = 'Listening…';
-    $('#af-voice-prov').textContent = voiceProviderBadgeText();
-    voiceStartMs = Date.now();
-    $('#af-voice-timer').textContent = '0:00';
-    voiceTimerId = window.setInterval(() => {
-      const sec = Math.floor((Date.now() - voiceStartMs) / 1000);
-      const mins = Math.floor(sec / 60);
-      const rem = sec % 60;
-      $('#af-voice-timer').textContent = `${mins}:${String(rem).padStart(2, '0')}`;
-      if (sec >= 90) stopAndTranscribeVoice();
-    }, 250);
-
-    voiceRecorder.start(200);
-    renderVoiceMeterFrame();
-  } catch (err) {
-    cleanupVoiceAudio();
-    resetVoiceDockUi();
-    afChatError = (err as Error).name === 'NotAllowedError'
-      ? 'Microphone permission was denied. Allow microphone access in your browser to use voice input.'
-      : `Could not start microphone: ${(err as Error).message}`;
-    renderAfChat();
-  }
-}
-
-function stopAndTranscribeVoice(): void {
-  if (!voiceRecorder || voiceRecorder.state !== 'recording') return;
-  voiceCancelRequested = false;
-  voiceRecorder.stop();
-}
-
-function cancelVoiceRecording(): void {
-  if (voiceRecorder && voiceRecorder.state === 'recording') {
-    voiceCancelRequested = true;
-    voiceRecorder.stop();
-  } else {
-    cleanupVoiceAudio();
-    resetVoiceDockUi();
+  if (sid) {
+    await fetch(`/api/voice/stream/cancel?session_id=${encodeURIComponent(sid)}`, {
+      method: 'POST',
+      headers: voiceHeaders(),
+    }).catch(() => undefined);
   }
 }
 
@@ -4243,6 +4374,10 @@ async function deleteAfChatById(targetId: string): Promise<void> {
 }
 
 async function sendAfMessage(text: string, images: Array<{name: string; mime_type: string; data_base64: string}> = []): Promise<void> {
+  if (voiceActive) {
+    await stopAndTranscribeVoice();
+    text = $<HTMLTextAreaElement>('#af-input').value;
+  }
   if (!afChat || afBusy || (!text.trim() && images.length === 0)) return;
   stopAfReveal();
   closeTopAndComposerPopovers();
@@ -5689,8 +5824,13 @@ $('#conn-dlg-body').addEventListener('submit', async (e) => {
 $('#af-voice-btn').addEventListener('click', () => {
   void startVoiceRecording();
 });
-$('#af-voice-stop').addEventListener('click', stopAndTranscribeVoice);
-$('#af-voice-cancel').addEventListener('click', cancelVoiceRecording);
+$('#af-voice-stop').addEventListener('click', () => {
+  void stopAndTranscribeVoice();
+});
+$('#af-voice-cancel').addEventListener('click', () => {
+  void cancelVoiceRecording(true);
+});
+$('#af-voice-lang').addEventListener('click', cycleVoiceLang);
 
 $('#af-slash-menu').addEventListener('click', (e) => {
   const cmd = (e.target as HTMLElement).closest<HTMLElement>('[data-slash-cmd]')?.dataset.slashCmd;

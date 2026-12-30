@@ -36,6 +36,19 @@ services:
     mem_limit: 1g
     cpus: 1
 
+  # Local TinyASR speech-to-text (internal only; Arabic Egyptian + MSA, English, French + tinylid).
+  # Lazy-loads models from disk and unloads after ASR_IDLE_UNLOAD_SECONDS (default 900s).
+  asr:
+    build: ./asr
+    environment:
+      ASR_ARABIC_DIALECT: ${ASR_ARABIC_DIALECT:-ar-EG}
+      ASR_MAX_LOADED_PACKS: ${ASR_MAX_LOADED_PACKS:-2}
+      ASR_IDLE_UNLOAD_SECONDS: ${ASR_IDLE_UNLOAD_SECONDS:-900}
+    networks: [platform]
+    restart: unless-stopped
+    mem_limit: 512m
+    cpus: 1
+
   # The ONLY service that gets the Docker socket.
   broker:
     build: ./broker
@@ -43,6 +56,7 @@ services:
       BROKER_TOKEN: ${BROKER_TOKEN:-}
       CHANNELS_URL: http://channels:8200
       CHANNELS_TOKEN: ${CHANNELS_TOKEN:-}
+      ASR_URL: ${ASR_URL:-http://asr:8102}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       # Claude subscription token from `claude setup-token` (used instead of the API key when set)
       ANTHROPIC_OAUTH_TOKEN: ${ANTHROPIC_OAUTH_TOKEN:-}
@@ -79,6 +93,7 @@ services:
       BROKER_TOKEN: ${BROKER_TOKEN:-}
       CHANNELS_URL: http://channels:8200
       CHANNELS_TOKEN: ${CHANNELS_TOKEN:-}
+      ASR_URL: ${ASR_URL:-http://asr:8102}
       SESSION_SECRET: ${SESSION_SECRET:-}
       OWNER_EMAIL: ${OWNER_EMAIL:-owner@acme.test}
       OWNER_PASSWORD: ${OWNER_PASSWORD:-}
@@ -98,6 +113,7 @@ services:
       broker: { condition: service_healthy }
       qdrant: { condition: service_started }
       embeddings: { condition: service_started }
+      asr: { condition: service_started }
     healthcheck:
       test: ["CMD", "php", "-r", "exit(@file_get_contents('http://127.0.0.1:8000/api/health') === false ? 1 : 0);"]
       interval: 5s
@@ -149,6 +165,7 @@ services:
       broker: { condition: service_healthy }
       qdrant: { condition: service_started }
       embeddings: { condition: service_started }
+      asr: { condition: service_started }
     networks: [platform]
     restart: unless-stopped
 

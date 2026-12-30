@@ -417,37 +417,6 @@
 
             <div class="af-composer-shell">
               <div class="af-question-dock" id="af-question-dock" hidden></div>
-              <div class="af-voice-dock" id="af-voice-dock" hidden>
-                <div class="voice-avatar-wrap" id="af-voice-avatar" aria-hidden="true">
-                  <span class="voice-orb-ring ring-outer"></span>
-                  <span class="voice-orb-ring ring-inner"></span>
-                  <span class="voice-avatar-orb">
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-                      <rect x="9" y="2.5" width="6" height="11" rx="3"/>
-                      <path d="M5 10.5a7 7 0 0 0 14 0"/>
-                      <path d="M12 17.5V21M8.5 21h7"/>
-                    </svg>
-                  </span>
-                </div>
-                <div class="voice-body">
-                  <div class="voice-top-row">
-                    <span class="voice-status" id="af-voice-status">Listening…</span>
-                    <span class="voice-timer" id="af-voice-timer">0:00</span>
-                    <span class="voice-prov-badge" id="af-voice-prov">Groq / Gemini</span>
-                  </div>
-                  <div class="voice-bars" id="af-voice-bars" aria-hidden="true">
-                    <span></span><span></span><span></span><span></span><span></span><span></span>
-                    <span></span><span></span><span></span><span></span><span></span><span></span>
-                  </div>
-                </div>
-                <div class="voice-actions">
-                  <button type="button" class="voice-act-btn cancel" id="af-voice-cancel" title="Discard recording" aria-label="Cancel voice recording">Cancel</button>
-                  <button type="button" class="voice-act-btn done" id="af-voice-stop" title="Stop and transcribe" aria-label="Transcribe voice recording">
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 7"/></svg>
-                    <span>Transcribe</span>
-                  </button>
-                </div>
-              </div>
               <form class="af-composer" id="af-form">
                 <div class="af-attach-tray" id="af-attach-tray" hidden></div>
                 <input type="file" id="af-file-input" multiple hidden accept=".png,.jpg,.jpeg,.webp,.gif,.pdf,.docx,.pptx,.xlsx,.odt,.rtf,.txt,.md,.markdown,.csv,.tsv,.json,.xml,.yaml,.yml,.log,.ini,.html,.htm,.sql,.toml,.conf,.cfg,.rst,.adoc,.tex,.py,.js,.ts,.tsx,.jsx,.php,.css,.go,.rs,.sh,.java,.c,.cpp,.h">
@@ -463,7 +432,17 @@
                     </button>
                   </div>
                   <div class="af-comp-right">
-                    <button type="button" class="comp-tool-btn comp-voice-btn" id="af-voice-btn" title="Voice input (Groq / Gemini)" aria-label="Start voice input">
+                    <div class="af-voice-inline" id="af-voice-inline" hidden>
+                      <button type="button" class="voice-lang-pill" id="af-voice-lang" title="Switch dictation language (Auto / Egyptian Arabic / English / French)" aria-label="Switch dictation language">Auto</button>
+                      <span class="voice-mini-wave" id="af-voice-bars" aria-hidden="true"><span></span><span></span><span></span><span></span></span>
+                      <button type="button" class="voice-inline-btn cancel" id="af-voice-cancel" title="Discard dictation" aria-label="Discard dictation">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+                      </button>
+                      <button type="button" class="voice-inline-btn stop" id="af-voice-stop" title="Stop dictation" aria-label="Stop dictation">
+                        <svg viewBox="0 0 24 24" fill="currentColor"><rect x="7" y="7" width="10" height="10" rx="2"/></svg>
+                      </button>
+                    </div>
+                    <button type="button" class="comp-tool-btn comp-voice-btn" id="af-voice-btn" title="Voice dictation (TinyASR · Auto / AR / EN / FR)" aria-label="Start voice dictation">
                       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2.5" width="6" height="11" rx="3"/><path d="M5 10.5a7 7 0 0 0 14 0"/><path d="M12 17.5V21M8.5 21h7"/></svg>
                     </button>
                     <button class="comp-send-btn" id="af-send" type="submit" title="Send message" aria-label="Send message">

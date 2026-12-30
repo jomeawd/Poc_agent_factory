@@ -43,6 +43,23 @@ export function unwrapMessage(message) {
   return m && typeof m === 'object' ? m : null;
 }
 
+/** Extracts audio / voice-note metadata from a WhatsApp message, or null. */
+export function extractAudioMessage(message) {
+  const m = unwrapMessage(message);
+  if (!m || !m.audioMessage || typeof m.audioMessage !== 'object') return null;
+  const a = m.audioMessage;
+  const seconds = Number(a.seconds ?? 0);
+  const mimetype = typeof a.mimetype === 'string' && a.mimetype.trim()
+    ? a.mimetype.trim()
+    : 'audio/ogg; codecs=opus';
+  return {
+    ptt: Boolean(a.ptt),
+    mimetype,
+    seconds: Number.isFinite(seconds) ? seconds : 0,
+    contextInfo: a.contextInfo || null,
+  };
+}
+
 /** Extracts plain text from supported WhatsApp message shapes. */
 export function extractMessageText(message) {
   const m = unwrapMessage(message);
@@ -117,10 +134,14 @@ export function classifyInboundWhatsAppMessage({
   }
 
   const text = extractMessageText(msg.message);
-  if (!text) {
+  const audioInfo = text ? null : extractAudioMessage(msg.message);
+  if (!text && !audioInfo) {
     return { accept: false, reason: 'no_text' };
   }
-  if (msg.key.fromMe && (text.startsWith(SELF_CHAT_REPLY_PREFIX.trimEnd()) || AGENT_SELF_REPLY_RE.test(text))) {
+  if (audioInfo && audioInfo.seconds > 300) {
+    return { accept: false, reason: 'audio_too_long' };
+  }
+  if (text && msg.key.fromMe && (text.startsWith(SELF_CHAT_REPLY_PREFIX.trimEnd()) || AGENT_SELF_REPLY_RE.test(text))) {
     return { accept: false, reason: 'echo_prefix' };
   }
 
@@ -157,7 +178,7 @@ export function classifyInboundWhatsAppMessage({
       return {
         accept: false,
         reason: 'not_self_chat',
-        candidate: { chatId, altChatId, senderId: senderPhone || chatUser, isSelfChat: false, text, quotedId },
+        candidate: { chatId, altChatId, senderId: senderPhone || chatUser, isSelfChat: false, text, quotedId, isAudio: Boolean(audioInfo), audioInfo },
       };
     }
     return {
@@ -168,22 +189,24 @@ export function classifyInboundWhatsAppMessage({
       isSelfChat: true,
       text,
       quotedId,
+      isAudio: Boolean(audioInfo),
+      audioInfo,
     };
   }
 
   if (accessMode === 'allowlist') {
     if (isSelfChat) {
-      return { accept: true, chatId, altChatId, senderId: ownPhone || senderPhone || chatUser, isSelfChat: true, text, quotedId };
+      return { accept: true, chatId, altChatId, senderId: ownPhone || senderPhone || chatUser, isSelfChat: true, text, quotedId, isAudio: Boolean(audioInfo), audioInfo };
     }
     const allowedSet = new Set((allowedUsers || []).map((x) => String(x).replace(/\D+/g, '')).filter(Boolean));
     if (!senderPhone || !allowedSet.has(senderPhone)) {
       return {
         accept: false,
         reason: 'not_in_allowlist',
-        candidate: { chatId, altChatId, senderId: senderPhone || chatUser, isSelfChat: false, text, quotedId },
+        candidate: { chatId, altChatId, senderId: senderPhone || chatUser, isSelfChat: false, text, quotedId, isAudio: Boolean(audioInfo), audioInfo },
       };
     }
-    return { accept: true, chatId, altChatId, senderId: senderPhone, isSelfChat: false, text, quotedId };
+    return { accept: true, chatId, altChatId, senderId: senderPhone, isSelfChat: false, text, quotedId, isAudio: Boolean(audioInfo), audioInfo };
   }
 
   if (accessMode === 'open') {
@@ -195,6 +218,8 @@ export function classifyInboundWhatsAppMessage({
       isSelfChat,
       text,
       quotedId,
+      isAudio: Boolean(audioInfo),
+      audioInfo,
     };
   }
 

@@ -343,3 +343,80 @@ test('WhatsApp multi-agent isolation: parallel target lanes, LID/PN aliasing, ep
   assert.equal(reloaded.isMultiAgent('201055566677@s.whatsapp.net'), true);
   assert.equal(reloaded.getMessageTarget('sent-msg-1').agent_id, 'id-nova');
 });
+
+test('WhatsApp voice notes are accepted cleanly with echo, length, and isolation guards', () => {
+  const voiceMsg = (overrides = {}) => ({
+    key: {
+      id: 'wa-voice-1',
+      remoteJid: '201099988877@s.whatsapp.net',
+      fromMe: false,
+      ...(overrides.key || {}),
+    },
+    messageTimestamp: 1700000100,
+    message: overrides.message || {
+      audioMessage: { ptt: true, mimetype: 'audio/ogg; codecs=opus', seconds: 12 },
+    },
+  });
+
+  // External customer in self_chat mode gets candidate with isAudio=true (cannot reach Agent Father)
+  const ext = classifyInboundWhatsAppMessage({
+    msg: voiceMsg(),
+    upsertType: 'notify',
+    ownJid: '201000000001@s.whatsapp.net',
+    ownLid: '',
+    accessMode: 'self_chat',
+  });
+  assert.equal(ext.accept, false);
+  assert.equal(ext.reason, 'not_self_chat');
+  assert.equal(ext.candidate.isAudio, true);
+  assert.equal(ext.candidate.audioInfo.ptt, true);
+  assert.equal(ext.candidate.audioInfo.mimetype, 'audio/ogg; codecs=opus');
+
+  // Owner self-chat voice note is accepted directly
+  const selfVoice = classifyInboundWhatsAppMessage({
+    msg: voiceMsg({ key: { remoteJid: '201000000001@s.whatsapp.net', fromMe: true } }),
+    upsertType: 'notify',
+    ownJid: '201000000001@s.whatsapp.net',
+    ownLid: '',
+    accessMode: 'self_chat',
+  });
+  assert.equal(selfVoice.accept, true);
+  assert.equal(selfVoice.isSelfChat, true);
+  assert.equal(selfVoice.isAudio, true);
+
+  // Voice notes longer than 5 minutes are rejected cleanly
+  const tooLong = classifyInboundWhatsAppMessage({
+    msg: voiceMsg({ message: { audioMessage: { ptt: true, seconds: 301 } } }),
+    upsertType: 'notify',
+    ownJid: '201000000001@s.whatsapp.net',
+    ownLid: '',
+    accessMode: 'open',
+  });
+  assert.equal(tooLong.accept, false);
+  assert.equal(tooLong.reason, 'audio_too_long');
+
+  // Ephemeral-wrapped voice note with quoted reply preserves stanzaId
+  const quotedVoice = classifyInboundWhatsAppMessage({
+    msg: voiceMsg({
+      message: {
+        ephemeralMessage: {
+          message: {
+            audioMessage: {
+              ptt: true,
+              mimetype: 'audio/ogg; codecs=opus',
+              seconds: 5,
+              contextInfo: { stanzaId: 'sent-msg-1' },
+            },
+          },
+        },
+      },
+    }),
+    upsertType: 'notify',
+    ownJid: '201000000001@s.whatsapp.net',
+    ownLid: '',
+    accessMode: 'open',
+  });
+  assert.equal(quotedVoice.accept, true);
+  assert.equal(quotedVoice.isAudio, true);
+  assert.equal(quotedVoice.quotedId, 'sent-msg-1');
+});

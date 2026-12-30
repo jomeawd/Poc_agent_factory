@@ -4409,5 +4409,39 @@ test('agent_container_resources right-sizes limits by runtime and enabled tools'
     assert_eq(['NanoCpus' => 750_000_000, 'Memory' => 1024 * $mib, 'PidsLimit' => 256], $openclaw);
 });
 
+test('WhatsApp latency optimizations and warm Hermes RAG isolation stay safe', function () {
+    // Pure short greetings/acks skip dense embedding calls across Arabic/Egyptian, English, and French
+    assert_true(fine_tune_is_trivial_message('hi'));
+    assert_true(fine_tune_is_trivial_message('السلام عليكم'));
+    assert_true(fine_tune_is_trivial_message('ازيك'));
+    assert_true(fine_tune_is_trivial_message('شكراً'));
+    assert_true(fine_tune_is_trivial_message('bonjour'));
+    assert_true(fine_tune_is_trivial_message('merci!'));
+    assert_true(!fine_tune_is_trivial_message('بكام حجز فندق في القاهرة؟'));
+    assert_true(!fine_tune_is_trivial_message('What is the refund policy?'));
+    assert_true(!fine_tune_is_trivial_message('Quel est le prix du billet?'));
+
+    // Warm helper script refuses to spawn inside Telegram containers and isolates per-session RAG
+    assert_true(str_contains(HERMES_WA_WARM_PY, 'TELEGRAM_BOT_TOKEN'));
+    assert_true(str_contains(HERMES_WA_WARM_PY, '/api/sessions/{session_id}/chat'));
+    assert_true(str_contains(HERMES_WA_WARM_PY, 'os.unlink(rag_file)'));
+    assert_true(str_contains(HERMES_WA_WARM_PY, '127.0.0.1'));
+
+    // Fine-tune plugin reads per-session override file cleanly when warm gateway handles a turn
+    $plugin = hermes_fine_tune_plugin_files()['plugins/' . HERMES_FINE_TUNE_PLUGIN . '/__init__.py'];
+    assert_true(str_contains($plugin, '/tmp/af-turn-rag'));
+    assert_true(str_contains($plugin, 'AF_TURN_RAG_CONTEXT'));
+    assert_true(str_contains($plugin, 'def _turn_rag_override(kwargs=None):'));
+
+    // broker voice_transcribe accepts tinyasr explicitly and preserves groq/gemini validation
+    $err = '';
+    try {
+        voice_transcribe(['audio_base64' => base64_encode('x'), 'mime_type' => 'audio/ogg', 'provider' => 'unknown']);
+    } catch (Throwable $e) {
+        $err = $e->getMessage();
+    }
+    assert_true(str_contains($err, 'Unsupported voice transcription provider'));
+});
+
 echo "\nSummary: $passed passed, $failed failed\n";
 exit($failed > 0 ? 1 : 0);

@@ -526,7 +526,8 @@ if ($route('POST', '/agents/([0-9a-f-]+)/message')) {
         fail(409, 'Agent is not running');
     }
     try {
-        $reply = message_agent($cname, $c['Config']['Labels']['af.runtime'] ?? 'openclaw', trim($text), $c['Config']['User'] ?: '1000:1000', null, $session, $ragContext);
+        $isSleepEntrypoint = ($c['Config']['Entrypoint'][0] ?? '') === 'sleep';
+        $reply = message_agent($cname, $c['Config']['Labels']['af.runtime'] ?? 'openclaw', trim($text), $c['Config']['User'] ?: '1000:1000', null, $session, $ragContext, $isSleepEntrypoint);
     } catch (RuntimeException $e) {
         logline("office message to agent $id failed");
         fail(502, 'The agent could not answer right now.');
