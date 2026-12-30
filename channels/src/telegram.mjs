@@ -225,11 +225,52 @@ export function createTelegramController({ apiClient, channelsToken, onLog = con
       }).catch(() => {});
       return;
     }
-    const text = typeof msg.text === 'string' ? msg.text.trim() : '';
+    let text = typeof msg.text === 'string' ? msg.text.trim() : '';
+    if (!text && (msg.voice || msg.audio)) {
+      const media = msg.voice || msg.audio;
+      if ((Number(media.duration) || 0) > 300) {
+        await tgApi('sendMessage', {
+          chat_id: chatId,
+          text: '⚠️ Voice notes must be under 5 minutes.',
+        }).catch(() => {});
+        return;
+      }
+      tgApi('sendChatAction', { chat_id: chatId, action: 'typing' }).catch(() => {});
+      try {
+        const fileInfo = await tgApi('getFile', { file_id: media.file_id }, 15000);
+        if (!fileInfo?.file_path) throw new Error('Could not fetch Telegram audio file.');
+        const dl = await fetch(`https://api.telegram.org/file/bot${token}/${fileInfo.file_path}`, {
+          signal: AbortSignal.timeout(20000),
+        });
+        if (!dl.ok) throw new Error(`Audio download failed (${dl.status}).`);
+        const buf = Buffer.from(await dl.arrayBuffer());
+        if (buf.length > 12 * 1024 * 1024) throw new Error('Voice note is too large (max 12 MB).');
+        const res = await apiClient.transcribeVoice({
+          audio_base64: buf.toString('base64'),
+          mime_type: media.mime_type || 'audio/ogg',
+          language: 'auto',
+        });
+        text = typeof res?.text === 'string' ? res.text.trim() : '';
+      } catch (err) {
+        safeLog(`voice transcribe error: ${err?.message || 'unknown'}`);
+        await tgApi('sendMessage', {
+          chat_id: chatId,
+          text: `⚠️ ${err?.message || 'Could not transcribe voice note right now.'}`,
+        }).catch(() => {});
+        return;
+      }
+      if (!text) {
+        await tgApi('sendMessage', {
+          chat_id: chatId,
+          text: '🎙️ I could not hear clear speech in that voice note. Please try again or type your message.',
+        }).catch(() => {});
+        return;
+      }
+    }
     if (!text) {
       await tgApi('sendMessage', {
         chat_id: chatId,
-        text: 'Please send a text message.',
+        text: 'Please send a text or voice message.',
       }).catch(() => {});
       return;
     }

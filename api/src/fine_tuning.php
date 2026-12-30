@@ -1886,11 +1886,35 @@ function agent_rag_summary(string $tenantId, string $agentId): array
  *
  * @return array{context: string, meta: array<string, mixed>}
  */
+/** True for short pure greetings/acknowledgments (Arabic/Egyptian, English, French) that don't need dense vector search. */
+function fine_tune_is_trivial_message(string $query): bool
+{
+    $norm = trim(fine_tune_normalize($query));
+    if ($norm === '' || mb_strlen($norm) > 28) {
+        return false;
+    }
+    $clean = trim((string)preg_replace('/[^\p{L}\p{N}\s]+/u', ' ', $norm));
+    $clean = (string)preg_replace('/\s+/u', ' ', $clean);
+    if ($clean === '') {
+        return true;
+    }
+    static $trivial = [
+        'hi', 'hey', 'hello', 'yo', 'sup', 'ok', 'okay', 'k', 'yes', 'no', 'yep', 'nope',
+        'thanks', 'thank you', 'thx', 'ty', 'bye', 'goodbye', 'good morning', 'good evening', 'good night',
+        'bonjour', 'salut', 'bonsoir', 'merci', 'oui', 'non', 'daccord', 'au revoir', 'coucou',
+        'سلام', 'سلام عليكم', 'السلام عليكم', 'اهلا', 'اهلا بيك', 'مرحبا', 'ازيك', 'عامل ايه', 'اخبارك ايه',
+        'شكرا', 'شكراً', 'تمام', 'ماشي', 'اوكي', 'طيب', 'حاضر', 'صباح الخير', 'مساء الخير', 'تصبح علي خير',
+        'يعطيك العافيه', 'مع السلامه', 'باي', 'ايوه', 'لا', 'نعم', 'اوك',
+    ];
+    return in_array($clean, $trivial, true);
+}
+
 function agent_build_rag_context(array $agent, string $query, array $options = []): array
 {
     $channel = (string)($options['channel'] ?? 'whatsapp');
     $maxChars = max(1200, min(7400, (int)($options['max_chars'] ?? 7000)));
-    $denseTimeout = max(2, min(15, (int)($options['dense_timeout'] ?? 4)));
+    $defaultDenseTimeout = $channel === 'whatsapp' ? 2 : 4;
+    $denseTimeout = max(1, min(15, (int)($options['dense_timeout'] ?? $defaultDenseTimeout)));
     $tenantId = (string)($agent['tenant_id'] ?? '');
     $agentId = (string)($agent['id'] ?? '');
     $name = trim((string)($agent['name'] ?? 'Assistant'));
@@ -1920,12 +1944,13 @@ function agent_build_rag_context(array $agent, string $query, array $options = [
     ];
 
     $seenHashes = [];
-    $isOverview = fine_tune_is_overview_query($query);
+    $isTrivial = fine_tune_is_trivial_message($query);
+    $isOverview = !$isTrivial && fine_tune_is_overview_query($query);
     $ftMatches = [];
     $ftTitles = [];
     $ftChunkCount = 0;
 
-    if ($tenantId !== '' && $agentId !== '') {
+    if (!$isTrivial && $tenantId !== '' && $agentId !== '') {
         try {
             $runs = q(
                 "SELECT id, status, manifest_hash, summary FROM fine_tune_runs
@@ -1983,7 +2008,7 @@ function agent_build_rag_context(array $agent, string $query, array $options = [
     // Also include accessible Knowledge files (own + circle shared + pooled teammate docs) immediately!
     $knMatches = [];
     $knTitles = [];
-    if ($tenantId !== '' && $agentId !== '' && function_exists('knowledge_docs_for_agent')) {
+    if (!$isTrivial && $tenantId !== '' && $agentId !== '' && function_exists('knowledge_docs_for_agent')) {
         try {
             $kdocs = knowledge_docs_for_agent($tenantId, $agentId);
             $meta['knowledge_docs'] = count($kdocs);

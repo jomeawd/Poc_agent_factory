@@ -6,6 +6,7 @@ import {
   useMultiFileAuthState,
   DisconnectReason,
   fetchLatestBaileysVersion,
+  downloadMediaMessage,
 } from '@whiskeysockets/baileys';
 import {
   chunkText,
@@ -871,6 +872,70 @@ export function createWhatsAppController({ dataDir, apiClient, channelsToken, on
     }
   }
 
+  /** Downloads a WhatsApp voice note / audio message and transcribes it via TinyASR (auto AR-EG/EN/FR). */
+  async function transcribeWhatsAppVoice(activeSock, rawMsg, audioInfo, sendChatId) {
+    const stopTyping = startTypingKeepAlive(sendChatId);
+    try {
+      const buf = await Promise.race([
+        downloadMediaMessage(
+          rawMsg,
+          'buffer',
+          {},
+          { logger, reuploadRequest: activeSock.updateMediaMessage }
+        ),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Voice download timed out')), 20000)),
+      ]);
+      if (!Buffer.isBuffer(buf) || buf.length === 0) {
+        return { text: '', error: 'Could not download the voice note.' };
+      }
+      if (buf.length > 12 * 1024 * 1024) {
+        return { text: '', error: 'Voice note is too large (max 12 MB).' };
+      }
+      const res = await apiClient.transcribeVoice({
+        audio_base64: buf.toString('base64'),
+        mime_type: audioInfo?.mimetype || 'audio/ogg; codecs=opus',
+        language: 'auto',
+      });
+      const text = typeof res?.text === 'string' ? res.text.trim() : '';
+      return { text, language: res?.language || '', error: null };
+    } catch (err) {
+      safeLog(`voice transcribe error: ${err?.message || 'unknown'}`);
+      return { text: '', error: err?.message || 'Could not transcribe voice note right now.' };
+    } finally {
+      stopTyping();
+    }
+  }
+
+  function dispatchVoiceMessage({ activeSock, rawMsg, audioInfo, sendChatId, altChatId, senderId, isSelfChat, quotedId, pushName, canUseAgentFather }) {
+    const { canonicalChatId } = canonicalize(sendChatId, altChatId, senderId);
+    const quotedTarget = quotedId ? agentRoutes.getMessageTarget(quotedId) : null;
+    const sticky = agentRoutes.get(canonicalChatId);
+    const laneKey = quotedTarget?.kind === 'agent'
+      ? `agent:${quotedTarget.agent_id}`
+      : (quotedTarget?.kind === 'af' ? 'af' : (sticky ? `agent:${sticky.agent_id}` : 'af'));
+
+    workQueue.enqueueTarget(canonicalChatId, laneKey, async () => {
+      const result = await transcribeWhatsAppVoice(activeSock, rawMsg, audioInfo, sendChatId);
+      if (!result.text) {
+        const msgText = result.error
+          ? `⚠️ ${result.error}`
+          : '🎙️ I could not hear clear speech in that voice note. Please try again or type your message.';
+        await sendWhatsAppReply(sendChatId, canonicalChatId, msgText, isSelfChat).catch(() => {});
+        return;
+      }
+      dispatchInboundMessage({
+        sendChatId,
+        altChatId,
+        senderId,
+        isSelfChat,
+        text: result.text,
+        quotedId,
+        pushName,
+        canUseAgentFather,
+      });
+    });
+  }
+
   async function openSocket(gen) {
     mkdirSync(authDir, { recursive: true, mode: 0o700 });
     const { state, saveCreds } = await useMultiFileAuthState(authDir);
@@ -1012,6 +1077,21 @@ export function createWhatsAppController({ dataDir, apiClient, channelsToken, on
             || quotedTarget?.kind === 'agent';
           if (!relevant) continue;
           if (msg.key?.id) seenMessageIds.add(msg.key.id);
+          if (c.isAudio) {
+            dispatchVoiceMessage({
+              activeSock: nextSock,
+              rawMsg: msg,
+              audioInfo: c.audioInfo,
+              sendChatId: c.chatId,
+              altChatId: c.altChatId || '',
+              senderId: c.senderId,
+              isSelfChat: false,
+              quotedId: c.quotedId || null,
+              pushName: msg.pushName || '',
+              canUseAgentFather: false,
+            });
+            continue;
+          }
           dispatchInboundMessage({
             sendChatId: c.chatId,
             altChatId: c.altChatId || '',
@@ -1025,6 +1105,21 @@ export function createWhatsAppController({ dataDir, apiClient, channelsToken, on
           continue;
         }
         if (msg.key?.id) seenMessageIds.add(msg.key.id);
+        if (decision.isAudio) {
+          dispatchVoiceMessage({
+            activeSock: nextSock,
+            rawMsg: msg,
+            audioInfo: decision.audioInfo,
+            sendChatId: decision.chatId,
+            altChatId: decision.altChatId || '',
+            senderId: decision.senderId,
+            isSelfChat: decision.isSelfChat,
+            quotedId: decision.quotedId || null,
+            pushName: msg.pushName || '',
+            canUseAgentFather: true,
+          });
+          continue;
+        }
         dispatchInboundMessage({
           sendChatId: decision.chatId,
           altChatId: decision.altChatId || '',

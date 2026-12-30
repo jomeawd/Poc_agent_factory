@@ -115,7 +115,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        service: [api, broker, web, egress, channels]
+        service: [api, broker, web, egress, channels, asr]
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3

@@ -342,6 +342,15 @@ if (str_starts_with((string)$path, '/internal/channels/')) {
     if ($route('POST', '/internal/channels/agents/message')) {
         json_out(wa_agents_message(body()));
     }
+    if ($route('POST', '/internal/channels/voice/transcribe')) {
+        $b = body(VOICE_MAX_BODY_BYTES);
+        $payload = [
+            'audio_base64' => is_string($b['audio_base64'] ?? null) ? $b['audio_base64'] : '',
+            'mime_type' => is_string($b['mime_type'] ?? null) ? $b['mime_type'] : 'audio/ogg',
+            'language' => is_string($b['language'] ?? null) ? $b['language'] : 'auto',
+        ];
+        json_out(asr_call('POST', '/transcribe', json_encode($payload, JSON_UNESCAPED_SLASHES), 'application/json', 45));
+    }
     fail(404, 'Not found');
 }
 
@@ -788,6 +797,127 @@ if ($route('POST', '/api/agent-father/chats/([0-9a-f-]+)/messages')) {
     json_out(af_chat_send_message($m[1], $u, $msg, $images));
 }
 
+function asr_base_url(): string
+{
+    return rtrim((string)(getenv('ASR_URL') ?: 'http://asr:8102'), '/');
+}
+
+function asr_call(string $method, string $path, ?string $rawBody = null, string $contentType = 'application/json', int $timeout = 30): array
+{
+    $ch = curl_init(asr_base_url() . $path);
+    $headers = [];
+    $opts = [
+        CURLOPT_CUSTOMREQUEST => $method,
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_TIMEOUT => $timeout,
+        CURLOPT_CONNECTTIMEOUT => 5,
+    ];
+    if ($rawBody !== null) {
+        $opts[CURLOPT_POSTFIELDS] = $rawBody;
+        $headers[] = "Content-Type: $contentType";
+    }
+    if ($headers !== []) {
+        $opts[CURLOPT_HTTPHEADER] = $headers;
+    }
+    curl_setopt_array($ch, $opts);
+    $resp = curl_exec($ch);
+    $code = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+    curl_close($ch);
+    if ($resp === false || $code === 0) {
+        fail(502, 'Local speech recognition service (TinyASR) is unreachable.');
+    }
+    $data = json_decode((string)$resp, true);
+    if ($code >= 400) {
+        $detail = is_array($data) && is_string($data['detail'] ?? null) ? $data['detail'] : "Speech recognition failed ($code).";
+        fail($code, $detail);
+    }
+    return is_array($data) ? $data : [];
+}
+
+function asr_sign_session(string $userId, string $sid): string
+{
+    $secret = (string)(getenv('SESSION_SECRET') ?: getenv('BROKER_TOKEN') ?: 'af-asr-fallback');
+    $sig = substr(hash_hmac('sha256', "$userId|$sid", $secret), 0, 24);
+    return "$sid.$sig";
+}
+
+function asr_verify_session(string $userId, string $token): string
+{
+    $parts = explode('.', trim($token), 2);
+    if (count($parts) !== 2) {
+        fail(422, 'Invalid voice session token.');
+    }
+    [$sid, $sig] = $parts;
+    if (!preg_match('/^s\d+-[0-9a-f]{1,16}$/', $sid) || !preg_match('/^[0-9a-f]{24}$/', $sig)) {
+        fail(422, 'Invalid voice session token.');
+    }
+    $expected = explode('.', asr_sign_session($userId, $sid), 2)[1];
+    if (!hash_equals($expected, $sig)) {
+        fail(403, 'Voice session does not belong to this user.');
+    }
+    return $sid;
+}
+
+if ($route('GET', '/api/voice/status')) {
+    try {
+        $st = asr_call('GET', '/health', null, 'application/json', 3);
+        json_out([
+            'ok' => true,
+            'provider' => 'tinyasr',
+            'model' => 'tinyasr-int4',
+            'languages' => $st['languages'] ?? ['ar-EG', 'ar', 'en', 'fr'],
+            'loaded' => $st['loaded'] ?? [],
+            'streaming' => true,
+        ]);
+    } catch (Throwable) {
+        json_out([
+            'ok' => false,
+            'provider' => 'tinyasr',
+            'languages' => ['ar-EG', 'ar', 'en', 'fr'],
+            'streaming' => false,
+        ]);
+    }
+}
+
+if ($route('POST', '/api/voice/stream/start')) {
+    $b = optional_body();
+    $lang = is_string($b['language'] ?? null) ? trim($b['language']) : 'auto';
+    $res = asr_call('POST', '/stream/start', json_encode(['language' => $lang], JSON_UNESCAPED_SLASHES), 'application/json', 10);
+    $sid = (string)($res['session_id'] ?? '');
+    if (!preg_match('/^s\d+-[0-9a-f]{1,16}$/', $sid)) {
+        fail(502, 'Invalid session from speech recognition service.');
+    }
+    json_out([
+        'session_id' => asr_sign_session((string)$u['id'], $sid),
+        'provider' => 'tinyasr',
+    ]);
+}
+
+if ($route('POST', '/api/voice/stream/chunk')) {
+    $sid = asr_verify_session((string)$u['id'], is_string($_GET['session_id'] ?? null) ? $_GET['session_id'] : '');
+    $raw = read_raw_body(512 * 1024);
+    $fmt = (($_GET['format'] ?? '') === 'f32le') ? 'f32le' : 's16le';
+    json_out(asr_call('POST', '/stream/chunk?session_id=' . rawurlencode($sid) . "&format=$fmt", $raw, 'application/octet-stream', 20));
+}
+
+if ($route('POST', '/api/voice/stream/finish')) {
+    $sid = asr_verify_session((string)$u['id'], is_string($_GET['session_id'] ?? null) ? $_GET['session_id'] : '');
+    json_out(asr_call('POST', '/stream/finish?session_id=' . rawurlencode($sid), '', 'application/octet-stream', 30));
+}
+
+if ($route('POST', '/api/voice/stream/cancel')) {
+    $tok = is_string($_GET['session_id'] ?? null) ? $_GET['session_id'] : '';
+    if ($tok !== '') {
+        $sid = asr_verify_session((string)$u['id'], $tok);
+        try {
+            asr_call('POST', '/stream/cancel?session_id=' . rawurlencode($sid), '', 'application/octet-stream', 5);
+        } catch (Throwable) {
+            // Best-effort cleanup.
+        }
+    }
+    json_out(['ok' => true]);
+}
+
 if ($route('POST', '/api/voice/transcribe')) {
     $ct = strtolower(trim((string)($_SERVER['CONTENT_TYPE'] ?? '')));
     if (str_starts_with($ct, 'audio/')) {
@@ -796,7 +926,7 @@ if ($route('POST', '/api/voice/transcribe')) {
             'audio_base64' => base64_encode($raw),
             'mime_type' => $ct,
             'provider' => is_string($_GET['provider'] ?? null) ? $_GET['provider'] : 'auto',
-            'language' => is_string($_GET['language'] ?? null) ? $_GET['language'] : '',
+            'language' => is_string($_GET['language'] ?? null) ? $_GET['language'] : 'auto',
         ];
     } else {
         $b = body(VOICE_MAX_BODY_BYTES);
@@ -804,8 +934,18 @@ if ($route('POST', '/api/voice/transcribe')) {
             'audio_base64' => is_string($b['audio_base64'] ?? null) ? $b['audio_base64'] : '',
             'mime_type' => is_string($b['mime_type'] ?? null) ? $b['mime_type'] : 'audio/webm',
             'provider' => is_string($b['provider'] ?? null) ? $b['provider'] : 'auto',
-            'language' => is_string($b['language'] ?? null) ? $b['language'] : '',
+            'language' => is_string($b['language'] ?? null) ? $b['language'] : 'auto',
         ];
+    }
+    $prov = strtolower(trim((string)$payload['provider']));
+    if ($prov === '' || $prov === 'auto' || $prov === 'tinyasr') {
+        try {
+            json_out(asr_call('POST', '/transcribe', json_encode($payload, JSON_UNESCAPED_SLASHES), 'application/json', 45));
+        } catch (Throwable $e) {
+            if ($prov === 'tinyasr') {
+                throw $e;
+            }
+        }
     }
     json_out(broker('POST', '/voice/transcribe', $payload, key_scope_query(), 45));
 }

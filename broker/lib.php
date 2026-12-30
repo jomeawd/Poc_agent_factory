@@ -993,15 +993,25 @@ def _query_from(kwargs):
     return ""
 
 
-def _turn_rag_override():
-    import base64
+def _turn_rag_override(kwargs=None):
+    import base64, hashlib
     raw = os.environ.get("AF_TURN_RAG_CONTEXT", "").strip()
-    if not raw:
-        return ""
-    try:
-        return base64.b64decode(raw).decode("utf-8", errors="ignore").strip()
-    except Exception:
-        return ""
+    if raw:
+        try:
+            return base64.b64decode(raw).decode("utf-8", errors="ignore").strip()
+        except Exception:
+            return ""
+    if isinstance(kwargs, dict):
+        sid = str(kwargs.get("session_id") or kwargs.get("session") or "").strip()
+        if sid:
+            p = os.path.join("/tmp/af-turn-rag", hashlib.sha256(sid.encode("utf-8")).hexdigest()[:32] + ".txt")
+            if os.path.isfile(p):
+                try:
+                    with open(p, "r", encoding="utf-8", errors="ignore") as f:
+                        return f.read(8000).strip()
+                except Exception:
+                    return ""
+    return ""
 
 
 def _diverse_docs(docs, limit=5):
@@ -1026,7 +1036,7 @@ def _diverse_docs(docs, limit=5):
 
 def _inject(**kwargs):
     query = _query_from(kwargs)
-    override = _turn_rag_override()
+    override = _turn_rag_override(kwargs)
     if override:
         return {"context": override[:7500].rstrip()}
     if not query:
@@ -1975,12 +1985,207 @@ function container_logs(string $container, int $tail, ?callable $transport = nul
 const AGENT_MESSAGE_TIMEOUT = 120;
 
 /**
+ * Fast, idle-reaped warm loopback client for Hermes WhatsApp/office containers (`sleep infinity`).
+ * Boots `hermes gateway run --no-supervise` on 127.0.0.1:8642 on the first message (protected by
+ * a random 0600 key), serves every subsequent message with ~35 ms local overhead instead of a
+ * 5-15 s Python cold start, preserves strict per-session isolation, and shuts down cleanly after
+ * AF_WA_IDLE_SECONDS (default 300 s) so idle agents drop straight back to 0 MB RAM.
+ * Exits with code 75 when the warm path cannot handle the turn so broker falls back cleanly.
+ */
+const HERMES_WA_WARM_PY = <<<'PY'
+import base64, fcntl, hashlib, json, os, secrets, subprocess, sys, time, urllib.error, urllib.request
+
+# Never spawn a second gateway inside a Telegram bot container.
+if os.environ.get("TELEGRAM_BOT_TOKEN", "").strip():
+    sys.exit(75)
+
+PORT = 8642
+BASE = f"http://127.0.0.1:{PORT}"
+KEY_FILE = "/tmp/.af-wa.key"
+LAST_FILE = "/tmp/.af-wa.last"
+PID_FILE = "/tmp/.af-wa.pid"
+LOCK_FILE = "/tmp/.af-wa.boot.lock"
+RAG_DIR = "/tmp/af-turn-rag"
+IDLE_SECS = max(60, int(os.environ.get("AF_WA_IDLE_SECONDS", "300")))
+
+session_id = sys.argv[1]
+text = sys.argv[2]
+rag_b64 = sys.argv[3] if len(sys.argv) > 3 else ""
+
+def get_key():
+    if os.path.isfile(KEY_FILE):
+        with open(KEY_FILE, "r", encoding="utf-8") as f:
+            k = f.read().strip()
+        if len(k) >= 16:
+            return k
+    k = secrets.token_hex(24)
+    fd = os.open(KEY_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(k)
+    return k
+
+def touch_last():
+    try:
+        with open(LAST_FILE, "w", encoding="utf-8") as f:
+            f.write(str(int(time.time())))
+    except Exception:
+        pass
+
+def healthy():
+    try:
+        with urllib.request.urlopen(f"{BASE}/health", timeout=0.6) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+def api(method, path, key, body=None, timeout=120):
+    headers = {"Authorization": f"Bearer {key}"}
+    data = None
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(f"{BASE}{path}", data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read().decode("utf-8", errors="ignore")
+            return r.status, json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", errors="ignore")
+        try:
+            return e.code, json.loads(raw) if raw else {}
+        except Exception:
+            return e.code, {"raw": raw}
+
+def ensure_warm(key):
+    if healthy():
+        touch_last()
+        return True
+    fd = os.open(LOCK_FILE, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        if healthy():
+            touch_last()
+            return True
+        touch_last()
+        env = os.environ.copy()
+        env.pop("TELEGRAM_BOT_TOKEN", None)
+        env["HERMES_GATEWAY_NO_SUPERVISE"] = "1"
+        env["API_SERVER_ENABLED"] = "true"
+        env["API_SERVER_HOST"] = "127.0.0.1"
+        env["API_SERVER_PORT"] = str(PORT)
+        env["API_SERVER_KEY"] = key
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["MALLOC_ARENA_MAX"] = "2"
+        devnull = open(os.devnull, "wb")
+        proc = subprocess.Popen(
+            ["hermes", "gateway", "run", "--no-supervise"],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=devnull,
+            stderr=devnull,
+            start_new_session=True,
+        )
+        with open(PID_FILE, "w", encoding="utf-8") as f:
+            f.write(str(proc.pid))
+        watcher = (
+            "import os,signal,time\n"
+            f"pid={proc.pid}\n"
+            f"idle={IDLE_SECS}\n"
+            f"last_f={LAST_FILE!r}\n"
+            "while True:\n"
+            "    time.sleep(30)\n"
+            "    try:\n"
+            "        os.kill(pid, 0)\n"
+            "    except OSError:\n"
+            "        break\n"
+            "    try:\n"
+            "        t=int(open(last_f).read().strip())\n"
+            "    except Exception:\n"
+            "        t=int(time.time())\n"
+            "    if time.time()-t >= idle:\n"
+            "        try:\n"
+            "            os.killpg(pid, signal.SIGTERM)\n"
+            "        except Exception:\n"
+            "            pass\n"
+            "        break\n"
+        )
+        subprocess.Popen(
+            [sys.executable, "-c", watcher],
+            stdin=subprocess.DEVNULL,
+            stdout=devnull,
+            stderr=devnull,
+            start_new_session=True,
+        )
+        deadline = time.time() + 28
+        while time.time() < deadline:
+            if healthy():
+                touch_last()
+                return True
+            if proc.poll() is not None:
+                return False
+            time.sleep(0.25)
+        return False
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+key = get_key()
+if not ensure_warm(key):
+    sys.exit(75)
+
+rag_file = ""
+if rag_b64:
+    try:
+        rag_text = base64.b64decode(rag_b64).decode("utf-8", errors="ignore").strip()
+        if rag_text:
+            os.makedirs(RAG_DIR, mode=0o700, exist_ok=True)
+            rag_file = os.path.join(RAG_DIR, hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:32] + ".txt")
+            rfd = os.open(rag_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(rfd, "w", encoding="utf-8") as f:
+                f.write(rag_text[:7500])
+    except Exception:
+        rag_file = ""
+
+try:
+    touch_last()
+    code, _ = api("GET", f"/api/sessions/{session_id}", key, None, 10)
+    if code == 404:
+        api("POST", "/api/sessions", key, {"id": session_id, "title": f"WhatsApp · {session_id}", "source": "api_server"}, 10)
+    code, resp = api("POST", f"/api/sessions/{session_id}/chat", key, {"message": text}, 115)
+    if code == 404:
+        api("POST", "/api/sessions", key, {"id": session_id, "title": f"WhatsApp · {session_id}", "source": "api_server"}, 10)
+        code, resp = api("POST", f"/api/sessions/{session_id}/chat", key, {"message": text}, 115)
+    touch_last()
+    if code != 200 or not isinstance(resp, dict):
+        sys.exit(75)
+    msg_obj = resp.get("message")
+    reply = ""
+    if isinstance(msg_obj, dict):
+        reply = str(msg_obj.get("content") or "").strip()
+    if not reply:
+        reply = str(resp.get("reply") or resp.get("content") or (msg_obj if isinstance(msg_obj, str) else "")).strip()
+    if not reply and isinstance(resp.get("choices"), list) and resp["choices"]:
+        reply = str((resp["choices"][0].get("message") or {}).get("content") or "").strip()
+    if not reply:
+        sys.exit(75)
+    sys.stdout.write(reply)
+finally:
+    if rag_file:
+        try:
+            os.unlink(rag_file)
+        except Exception:
+            pass
+PY;
+
+/**
  * Sends one message to a running agent from the 3D office and returns its real reply.
  * It uses the runtime's own one-shot command inside the container, in a dedicated "office"
  * session ("office", or one per meeting; separate from Telegram chats), so the agent answers with its own instructions,
  * model and (absence of) tools. The text is passed as a single argument: no shell involved.
  */
-function message_agent(string $container, string $runtime, string $text, string $user, ?callable $transport = null, string $session = 'office', ?string $ragContext = null): string
+function message_agent(string $container, string $runtime, string $text, string $user, ?callable $transport = null, string $session = 'office', ?string $ragContext = null, bool $allowWarm = true): string
 {
     if (!preg_match('/^[a-z0-9-]{1,40}$/', $session)) {
         throw new RuntimeException('invalid session');
@@ -1992,6 +2197,34 @@ function message_agent(string $container, string $runtime, string $text, string 
         $reply = openclaw_http_message($container, $text, $user, $transport, $session, $ragContext);
         if ($reply !== null) {
             return $reply;
+        }
+    }
+    // Hermes (WhatsApp/office containers on `sleep infinity`): use the lazy, idle-reaped warm loopback
+    // gateway so repeat messages avoid a 5-15 s Python cold start while keeping idle RAM at 0 MB.
+    if ($runtime === 'hermes' && $allowWarm && $transport === null) {
+        $ragB64 = ($ragContext !== null && trim($ragContext) !== '')
+            ? base64_encode(mb_substr(trim($ragContext), 0, 7500))
+            : '';
+        try {
+            $ex = docker_ok('POST', "/containers/$container/exec", [
+                'Cmd' => ['python3', '-I', '-c', HERMES_WA_WARM_PY, $session, $text, $ragB64],
+                'User' => $user,
+                'AttachStdout' => true,
+                'AttachStderr' => true,
+            ], 'application/json', 30);
+            [, $raw] = docker('POST', "/exec/{$ex['Id']}/start", ['Detach' => false, 'Tty' => false], 'application/json', AGENT_MESSAGE_TIMEOUT + 35);
+            $warmOut = '';
+            foreach (docker_frames($raw) as [$stream, $data]) {
+                if ($stream === 1) {
+                    $warmOut .= $data;
+                }
+            }
+            $exitCode = docker_ok('GET', "/exec/{$ex['Id']}/json", null, 'application/json', 30)['ExitCode'] ?? null;
+            if ($exitCode === 0 && trim($warmOut) !== '') {
+                return mb_substr(trim($warmOut), 0, 8000);
+            }
+        } catch (Throwable) {
+            // Fall through cleanly to the cold CLI path below.
         }
     }
     $cmd = match ($runtime) {
@@ -2999,12 +3232,47 @@ function voice_transcribe(array $input, string $secretsDir = SECRETS_DIR, string
     }
 
     $requested = is_string($input['provider'] ?? null) ? strtolower(trim($input['provider'])) : 'auto';
-    if (!in_array($requested, ['auto', 'groq', 'gemini'], true)) {
+    if (!in_array($requested, ['auto', 'tinyasr', 'groq', 'gemini'], true)) {
         fail(422, 'Unsupported voice transcription provider.');
     }
     $lang = is_string($input['language'] ?? null) ? trim($input['language']) : '';
-    if ($lang !== '' && !preg_match('/^[a-z]{2}(?:-[A-Z]{2})?$/', $lang)) {
+    if ($lang !== '' && !preg_match('/^(auto|[a-z]{2}(?:-[A-Za-z]{2,4})?)$/', $lang)) {
         $lang = '';
+    }
+
+    // Prefer the local TinyASR service when requested explicitly or on auto (no external API key needed).
+    if ($requested === 'tinyasr' || ($requested === 'auto' && $transport === null)) {
+        $asrUrl = rtrim((string)(getenv('ASR_URL') ?: 'http://asr:8102'), '/');
+        $payload = json_encode([
+            'audio_base64' => base64_encode($bytes),
+            'mime_type' => $baseMime,
+            'language' => $lang !== '' ? $lang : 'auto',
+        ], JSON_UNESCAPED_SLASHES);
+        $ch = curl_init("$asrUrl/transcribe");
+        curl_setopt_array($ch, [
+            CURLOPT_POST => true,
+            CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
+            CURLOPT_POSTFIELDS => $payload,
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_TIMEOUT => 40,
+            CURLOPT_CONNECTTIMEOUT => 5,
+        ]);
+        $respBody = curl_exec($ch);
+        $code = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+        curl_close($ch);
+        if ($respBody !== false && $code >= 200 && $code < 300) {
+            $data = json_decode((string)$respBody, true);
+            $text = is_string($data['text'] ?? null) ? trim($data['text']) : '';
+            return [
+                'text' => broker_redact($text),
+                'language' => is_string($data['language'] ?? null) ? $data['language'] : '',
+                'provider' => 'tinyasr',
+                'model' => 'tinyasr-int4',
+            ];
+        }
+        if ($requested === 'tinyasr') {
+            fail(502, 'Local speech recognition (TinyASR) failed.');
+        }
     }
 
     $groqCred = provider_credential('groq', $secretsDir, $scope) ?? af_provider_credential('groq', $secretsDir, $scope);
