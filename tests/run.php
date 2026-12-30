@@ -4326,5 +4326,70 @@ test('RAG immediate awareness, unpublished exclusion, Agent Father permissions, 
     set_broker_handler(null);
 });
 
+test('container tmpfs, ShmSize, isolated workspace, and tool guidance optimize RAM and safety', function () {
+    // Hardened, right-sized /tmp mounts
+    $chatTmp = agent_container_tmpfs(['runtime' => 'hermes', 'features' => ['memory' => true]]);
+    assert_eq(['/tmp' => 'rw,nosuid,nodev,noexec,size=64m,uid=10000,gid=10000,mode=1777'], $chatTmp);
+
+    $codeTmp = agent_container_tmpfs(['runtime' => 'hermes', 'features' => ['code' => true]]);
+    assert_eq(['/tmp' => 'rw,nosuid,nodev,size=128m,uid=10000,gid=10000,mode=1777'], $codeTmp);
+
+    $browserTmp = agent_container_tmpfs(['runtime' => 'hermes', 'features' => ['browser' => true]]);
+    assert_eq(['/tmp' => 'rw,nosuid,nodev,size=256m,uid=10000,gid=10000,mode=1777'], $browserTmp);
+
+    $ocChatTmp = agent_container_tmpfs(['runtime' => 'openclaw', 'features' => []]);
+    assert_eq([
+        '/tmp' => 'rw,nosuid,nodev,noexec,size=128m',
+        '/home/node/.cache' => 'rw,nosuid,nodev,size=128m,uid=1000,gid=1000,mode=0700',
+    ], $ocChatTmp);
+
+    // ShmSize only allocated for Hermes browser agents (Chromium stability)
+    assert_eq(null, agent_container_shm_size(['runtime' => 'hermes', 'features' => []]));
+    assert_eq(null, agent_container_shm_size(['runtime' => 'hermes', 'features' => ['code' => true, 'files' => true]]));
+    assert_eq(256 * 1024 * 1024, agent_container_shm_size(['runtime' => 'hermes', 'features' => ['browser' => true]]));
+    assert_eq(null, agent_container_shm_size(['runtime' => 'openclaw', 'features' => ['browser' => true]]));
+
+    // agents_md adds workspace/runtime isolation only when code/files are enabled, and proxy/tab cleanup for browser
+    $aid = '22222222-2222-4222-8222-222222222222';
+    $base = [
+        'agent_id' => $aid, 'name' => 'Analyst', 'job' => 'Data analyst', 'instructions' => 'Analyze clearly.',
+        'prohibited_tasks' => ['Never leak secrets'], 'channel_type' => 'whatsapp', 'secret_ref' => '',
+        'runtime' => 'hermes', 'model' => 'gemini-3-8-flash', 'allowed_users' => [],
+    ];
+    $chatMd = agents_md(validate_manifest($base, $aid));
+    assert_true(!str_contains($chatMd, '/opt/data/workspace'), 'chat-only prompt stays clean');
+    assert_true(!str_contains($chatMd, 'Browser access is isolated'), 'chat-only prompt omits browser note');
+
+    $codeMan = validate_manifest($base + ['features' => ['code' => true, 'files' => true]], $aid);
+    $codeMd = agents_md($codeMan);
+    assert_true(str_contains($codeMd, '/opt/data/workspace'), 'code/files agent directed to isolated workspace');
+    assert_true(str_contains($codeMd, 'gateway_state.json'), 'runtime files protected in instructions');
+
+    $browserMan = validate_manifest($base + ['features' => ['browser' => true]], $aid);
+    $browserMd = agents_md($browserMan);
+    assert_true(str_contains($browserMd, 'Browser access is isolated behind the open-internet proxy'));
+    assert_true(str_contains($browserMd, 'Close browser pages/tabs when finished'));
+
+    // runtime_spec seeds workspace/README.md only when code/files enabled and disables .pyc bytecode writes
+    $prevImg = getenv('HERMES_IMAGE');
+    $prevGem = getenv('GEMINI_API_KEY');
+    putenv('HERMES_IMAGE=nousresearch/hermes-agent@sha256:' . str_repeat('a', 64));
+    putenv('GEMINI_API_KEY=AIza' . str_repeat('g', 35));
+    try {
+        $chatSpec = runtime_spec(validate_manifest($base, $aid), 'af-data-test');
+        assert_true(!isset($chatSpec['files']['workspace/README.md']), 'chat-only agent does not seed workspace');
+        assert_true(in_array('PYTHONDONTWRITEBYTECODE=1', $chatSpec['env'], true), 'bytecode writes disabled');
+        assert_eq($chatTmp, $chatSpec['tmpfs']);
+
+        $codeSpec = runtime_spec($codeMan, 'af-data-test');
+        assert_true(isset($codeSpec['files']['workspace/README.md']), 'code/files agent seeds isolated workspace');
+        assert_true(str_contains($codeSpec['files']['workspace/README.md'], '/opt/data/workspace'));
+        assert_eq($codeTmp, $codeSpec['tmpfs']);
+    } finally {
+        putenv($prevImg === false ? 'HERMES_IMAGE' : "HERMES_IMAGE=$prevImg");
+        putenv($prevGem === false ? 'GEMINI_API_KEY' : "GEMINI_API_KEY=$prevGem");
+    }
+});
+
 echo "\nSummary: $passed passed, $failed failed\n";
 exit($failed > 0 ? 1 : 0);
