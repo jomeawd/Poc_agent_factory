@@ -420,3 +420,28 @@ test('WhatsApp voice notes are accepted cleanly with echo, length, and isolation
   assert.equal(quotedVoice.isAudio, true);
   assert.equal(quotedVoice.quotedId, 'sent-msg-1');
 });
+
+test('WhatsApp gate lets photos through for agents, with or without a caption', () => {
+  const base = {
+    upsertType: 'notify',
+    ownJid: '201012345678:4@s.whatsapp.net',
+    ownLid: '',
+    accessMode: 'self_chat',
+    allowedUsers: [],
+    recentlySentIds: new Set(),
+    seenMessageIds: new Set(),
+    minTimestampSec: 0,
+  };
+  const key = { id: 'p1', fromMe: false, remoteJid: '201099999999@s.whatsapp.net' };
+  const bare = classifyInboundWhatsAppMessage({ ...base, msg: { key, messageTimestamp: 1700000010, message: { imageMessage: { mimetype: 'image/jpeg' } } } });
+  assert.equal(bare.reason, 'not_self_chat', 'a photo without caption is no longer dropped as "no_text"');
+  assert.equal(bare.candidate.hasImage, true);
+  assert.equal(bare.candidate.text, '');
+  const captioned = classifyInboundWhatsAppMessage({ ...base, msg: { key: { ...key, id: 'p2' }, messageTimestamp: 1700000010, message: { imageMessage: { mimetype: 'image/jpeg', caption: 'what is this?' } } } });
+  assert.equal(captioned.candidate.text, 'what is this?');
+  assert.equal(captioned.candidate.hasImage, true);
+  const textOnly = classifyInboundWhatsAppMessage({ ...base, msg: { key: { ...key, id: 'p3' }, messageTimestamp: 1700000010, message: { conversation: 'hi' } } });
+  assert.equal(textOnly.candidate.hasImage, false);
+  const nothing = classifyInboundWhatsAppMessage({ ...base, msg: { key: { ...key, id: 'p4' }, messageTimestamp: 1700000010, message: { stickerMessage: {} } } });
+  assert.equal(nothing.reason, 'no_text');
+});

@@ -4,3 +4,4 @@
 ^api\.openai\.com$
 ^api\.telegram\.org$
 ^api\.tavily\.com$
+^api\.cloudflare\.com$

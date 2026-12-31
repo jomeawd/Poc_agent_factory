@@ -50,6 +50,16 @@ CREATE TABLE IF NOT EXISTS agentfather_chats (
   updated_at timestamptz NOT NULL DEFAULT now()
 );
 ALTER TABLE agentfather_chats ADD COLUMN IF NOT EXISTS pending_question jsonb;
+-- Images Agent Father generated in a chat (kept out of the messages: they are shown and downloaded by id).
+CREATE TABLE IF NOT EXISTS agentfather_images (
+  id uuid PRIMARY KEY,
+  tenant_id uuid NOT NULL,
+  chat_id uuid NOT NULL REFERENCES agentfather_chats(id) ON DELETE CASCADE,
+  mime text NOT NULL,
+  data_b64 text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS af_images_chat ON agentfather_images(chat_id);
 ALTER TABLE agentfather_chats ADD COLUMN IF NOT EXISTS channel text NOT NULL DEFAULT 'web';
 ALTER TABLE agentfather_chats ADD COLUMN IF NOT EXISTS external_chat_id text;
 CREATE UNIQUE INDEX IF NOT EXISTS af_chats_external_unique

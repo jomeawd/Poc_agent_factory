@@ -381,6 +381,10 @@ test('agent tools: each feature grants only its runtime tools; open internet onl
     assert_true(!str_contains(agents_md($web), 'Never read, print'), 'no command tools: no extra warning');
 
     $he = $base + ['runtime' => 'hermes', 'features' => ['browser' => true, 'code' => true, 'files' => true, 'scheduled_tasks' => true]];
+    assert_true(str_contains(hermes_config(['model' => 'claude-sonnet-5-5'] + $he), 'image_input_mode: native'), 'Claude sees photos itself');
+    assert_true(str_contains(hermes_config(['model' => 'gemini-3-8-flash'] + $he), 'image_input_mode: native'), 'Gemini sees photos itself');
+    assert_true(!str_contains(hermes_config(['model' => 'groq-gpt-oss-120b'] + $he), 'image_input_mode'), 'GPT-OSS reads text only');
+    assert_true(str_contains(hermes_config($he), "  telegram: []"), 'no image key: still no tool at all on Telegram');
     $disabled = explode(',', trim(explode(']', explode('disabled_toolsets: [', hermes_config($he))[1])[0]));
     $disabled = array_map('trim', $disabled);
     foreach (['browser', 'terminal', 'code_execution', 'file', 'cronjob'] as $t) {
@@ -1089,6 +1093,107 @@ test('office messages: real reply parsing for both runtimes', function () {
     assert_throws(RuntimeException::class, fn() => message_agent('c', 'hermes', 'Hi', 'u', $mk("Hermes couldn't start the model connection")));
     assert_throws(RuntimeException::class, fn() => message_agent('c', 'openclaw', 'Hi', 'u', $mk(json_encode(['status' => 'error', 'summary' => 'x']))));
     assert_throws(RuntimeException::class, fn() => message_agent('c', 'openclaw', 'Hi', 'u', $mk('', 1)));
+});
+
+test('photos: Hermes gets the file with --image (removed after), OpenClaw is told, bad images refused', function () {
+    $frame = fn(string $data) => chr(1) . "\0\0\0" . pack('N', strlen($data)) . $data;
+    $calls = [];
+    $t = function (string $method, string $path, mixed $body = null) use (&$calls, $frame): array {
+        if (str_contains($path, '/archive?path=')) {
+            $calls[] = ['put', urldecode(explode('path=', $path)[1]), strlen((string)$body)];
+            return [200, ''];
+        }
+        if (str_ends_with($path, '/exec')) {
+            $calls[] = ['exec', $body['Cmd']];
+            return [201, '{"Id":"e1"}'];
+        }
+        return str_ends_with($path, '/start') ? [200, $frame("It is blue.\n\nsession_id: x\n")] : [200, '{"ExitCode":0}'];
+    };
+    $png = "\x89PNG\r\n\x1a\n" . str_repeat('x', 50);
+    $img = agent_image_input(['mime_type' => 'image/png', 'data_base64' => base64_encode($png)]);
+    assert_eq('png', $img['ext']);
+    assert_eq('It is blue.', message_agent('c', 'hermes', 'What colour?', '10000:10000', $t, 'wa-abc', null, true, $img));
+    assert_eq('put', $calls[0][0]);
+    assert_eq('/opt/data/cache', $calls[0][1], 'the photo is written into the agent volume cache');
+    $cmd = $calls[1][1];
+    $imageArg = array_values(array_filter($cmd, fn($a) => str_starts_with($a, '--image=/opt/data/cache/inbound-')));
+    assert_eq(1, count($imageArg), 'hermes chat gets the photo with --image');
+    assert_eq(['rm', '-f', substr($imageArg[0], 8)], $calls[2][1], 'the photo is removed after the reply');
+
+    $calls = [];
+    $oc = json_encode(['status' => 200, 'body' => json_encode(['choices' => [['message' => ['content' => 'ok']]]])]);
+    $t2 = function (string $method, string $path, mixed $body = null) use (&$calls, $frame, $oc): array {
+        if (str_ends_with($path, '/exec')) {
+            $calls[] = $body['Cmd'];
+            return [201, '{"Id":"e1"}'];
+        }
+        return str_ends_with($path, '/start') ? [200, $frame($oc)] : [200, '{"ExitCode":0}'];
+    };
+    message_agent('c', 'openclaw', 'Look', '1000:1000', $t2, 'wa-abc', null, true, $img);
+    assert_true(str_contains(implode(' ', $calls[0]), 'which you cannot see'), 'OpenClaw is told a photo was sent');
+
+    assert_throws(HttpError::class, fn() => agent_image_input(['mime_type' => 'image/png', 'data_base64' => base64_encode('not an image')]));
+    assert_throws(HttpError::class, fn() => agent_image_input(['mime_type' => 'image/svg+xml', 'data_base64' => base64_encode($png)]));
+    assert_eq(null, agent_image_input(null));
+});
+
+test('generated images: broker sends them back as files, the web chat stores them apart', function () {
+    // The Cloudflare key: "<account id>:<token>".
+    assert_eq('api_key', provider_key_kind('cloudflare', str_repeat('a', 32) . ':' . str_repeat('T', 40)));
+    assert_throws(HttpError::class, fn() => provider_key_kind('cloudflare', 'just-a-token-without-account-id-xxxxxxxxxxxx'));
+
+    // Hermes replies with the generated image path: the file is read from the container, the path leaves the text.
+    $frame = fn(string $data) => chr(1) . "\0\0\0" . pack('N', strlen($data)) . $data;
+    $jpeg = "\xFF\xD8\xFF" . str_repeat('j', 700);
+    $tarOf = fn(string $data) => str_pad('flux_1.jpg', 100, "\0") . str_repeat("\0", 24) . sprintf("%011o\0", strlen($data)) . str_repeat("\0", 376)
+        . str_pad($data, 1024, "\0");
+    $reads = [];
+    $t = function (string $method, string $path, mixed $body = null) use (&$reads, $frame, $jpeg, $tarOf): array {
+        if ($method === 'GET' && str_contains($path, '/archive?path=')) {
+            $reads[] = urldecode(explode('path=', $path)[1]);
+            return [200, $tarOf($jpeg)];
+        }
+        if (str_ends_with($path, '/exec')) {
+            return [201, '{"Id":"e1"}'];
+        }
+        return str_ends_with($path, '/start')
+            ? [200, $frame("Voici votre affiche !\n\nMEDIA:/opt/data/cache/generated/images/flux_1.jpg\n\nsession_id: x\n")]
+            : [200, '{"ExitCode":0}'];
+    };
+    $res = message_agent_full('c', 'hermes', 'Fais une affiche', '10000:10000', $t, 'wa-abc');
+    assert_eq('Voici votre affiche !', $res['reply'], 'the image path is taken out of the text');
+    assert_eq(['/opt/data/cache/generated/images/flux_1.jpg'], $reads);
+    assert_eq([['mime_type' => 'image/jpeg', 'data_base64' => base64_encode($jpeg)]], $res['images']);
+    assert_eq('Voici votre affiche !', message_agent('c', 'hermes', 'Fais une affiche', '10000:10000', $t, 'wa-abc'), 'message_agent keeps returning the text');
+    // Through Hermes's API (warm gateway) the image comes inline as a data URL, longer than the 8000-char cap.
+    $big = "\xFF\xD8\xFF" . str_repeat('k', 20000);
+    $t3 = function (string $method, string $path, mixed $body = null) use ($frame, $big): array {
+        if (str_ends_with($path, '/exec')) {
+            return [201, '{"Id":"e1"}'];
+        }
+        return str_ends_with($path, '/start')
+            ? [200, $frame("Voilà !\n\n![image](data:image/jpeg;base64," . base64_encode($big) . ")\n\nsession_id: x\n")]
+            : [200, '{"ExitCode":0}'];
+    };
+    $res = message_agent_full('c', 'hermes', 'Fais une affiche', '10000:10000', $t3, 'wa-abc');
+    assert_eq('Voilà !', $res['reply'], 'the inline image leaves the text');
+    assert_eq([['mime_type' => 'image/jpeg', 'data_base64' => base64_encode($big)]], $res['images'], 'taken before the text is capped');
+
+    // Agent Father web chat: inline data URLs become stored images with a short link.
+    $stored = [];
+    set_pdo(new MockPdo(function (string $sql, array $p) use (&$stored): array {
+        if (str_starts_with($sql, 'INSERT INTO agentfather_images')) {
+            $stored[] = ['chat' => $p[2], 'mime' => $p[3], 'data' => $p[4]];
+        }
+        return ['rows' => []];
+    }));
+    $chat = ['id' => '11111111-1111-4111-8111-111111111111', 'tenant_id' => '22222222-2222-4222-8222-222222222222'];
+    $out = af_keep_reply_images("Here it is:\n![image](data:image/jpeg;base64," . base64_encode($jpeg) . ")\nEnjoy", $chat);
+    assert_true((bool)preg_match('#^Here it is:\n!\[image\]\(/api/agent-father/images/[0-9a-f-]{36}\)\nEnjoy$#', $out), 'replaced by a short link');
+    assert_eq(1, count($stored));
+    assert_eq(['chat' => $chat['id'], 'mime' => 'image/jpeg', 'data' => base64_encode($jpeg)], $stored[0]);
+    assert_eq('Bad: ', af_keep_reply_images('Bad: ![x](data:image/png;base64,' . base64_encode('not a png') . ')', $chat), 'not real image bytes: dropped');
+    assert_eq('plain text', af_keep_reply_images('plain text', $chat));
 });
 
 test('office messages: refused when empty, a runtime command, agent off, or too many', function () {
@@ -2826,6 +2931,13 @@ test('shared memory async engine: Arabic normalization, per-circle dedup, parall
     assert_eq($created['id'], $copiedFacts[0]['circle']);
     assert_eq([$a1, $a2], $importEnqueued, 'new circle members queued for live sync');
     assert_eq(1, $importNotified);
+});
+
+test('Agent Father chat: images reach Hermes as content parts inside the message', function () {
+    assert_eq(['message' => 'hello'], af_hermes_message_payload('hello', []), 'text-only turns stay a plain string');
+    $parts = af_hermes_message_payload('What colour?', [['name' => 'a.png', 'mime_type' => 'image/png', 'data_base64' => 'QUJD']])['message'];
+    assert_eq(['type' => 'text', 'text' => 'What colour?'], $parts[0]);
+    assert_eq(['type' => 'image_url', 'image_url' => ['url' => 'data:image/png;base64,QUJD']], $parts[1]);
 });
 
 // ---------------------------------------------------------------- 7. Fine Tuning

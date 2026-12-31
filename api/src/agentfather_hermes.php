@@ -657,6 +657,46 @@ function af_chat_create(array $u, string $channel = 'web', ?string $externalChat
     return q1('SELECT * FROM agentfather_chats WHERE id=? AND tenant_id=? AND user_id=?', $id, $u['tenant_id'], $u['id']);
 }
 
+/**
+ * Images Agent Father generated: Hermes's API inlines them in the reply as data URLs. Each one is stored
+ * apart and replaced by a short link, so the chat history stays small and redact() never touches image bytes.
+ */
+function af_keep_reply_images(string $reply, array $chat): string
+{
+    if (!str_contains($reply, '](data:image/')) {
+        return $reply;
+    }
+    $magic = ['image/png' => "\x89PNG", 'image/jpeg' => "\xFF\xD8\xFF", 'image/webp' => 'RIFF', 'image/gif' => 'GIF8'];
+    $kept = 0;
+    $out = preg_replace_callback(
+        '/!\[([^\]\n]{0,200})\]\(data:(image\/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+\/=]++)\)/',
+        function (array $m) use ($chat, $magic, &$kept): string {
+            $bytes = base64_decode($m[3], true);
+            if ($kept >= 4 || $bytes === false || strlen($bytes) > 6 * 1024 * 1024 || !str_starts_with($bytes, $magic[$m[2]])) {
+                return '';
+            }
+            $id = uuid4();
+            q('INSERT INTO agentfather_images(id, tenant_id, chat_id, mime, data_b64) VALUES (?,?,?,?,?)',
+                $id, $chat['tenant_id'], $chat['id'], $m[2], base64_encode($bytes));
+            $kept++;
+            return "![image](/api/agent-father/images/$id)";
+        },
+        $reply
+    );
+    return $out ?? $reply;
+}
+
+/** One generated image, for its owner only. */
+function af_image_get(string $id, array $u): array
+{
+    $img = is_uuid($id) ? q1(
+        'SELECT i.mime, i.data_b64 FROM agentfather_images i JOIN agentfather_chats c ON c.id = i.chat_id
+         WHERE i.id=? AND i.tenant_id=? AND c.user_id=?',
+        $id, $u['tenant_id'], $u['id']
+    ) : null;
+    return $img ?? api_fail(404, 'Image not found');
+}
+
 function af_chat_row(string $chatId, array $u): array
 {
     if (!is_uuid($chatId)) {
@@ -855,7 +895,7 @@ function af_chat_send_message(string $chatId, array $u, string $rawText, array $
             $u['tenant_id'],
             $u['id']
         );
-        $reply = redact(send_hermes_chat_turn($prep['runtime'], $chat['hermes_session_id'], $prep['text'], $prep['images'], $prep['assumeSessionExists']));
+        $reply = redact(af_keep_reply_images(send_hermes_chat_turn($prep['runtime'], $chat['hermes_session_id'], $prep['text'], $prep['images'], $prep['assumeSessionExists']), $chat));
     } finally {
         // If /stop cleared active_turn_id while this turn was in flight, discard its stale reply cleanly.
         $cleared = q1(
@@ -986,7 +1026,7 @@ function af_chat_stream_message(string $chatId, array $u, string $rawText, array
         if ($res['cancelled'] || $abortedLocally) {
             $turnStopped = true;
         } else {
-            $reply = redact($res['content']);
+            $reply = redact(af_keep_reply_images($res['content'], $chat));
         }
     } catch (Throwable $e) {
         $streamErr = $e;

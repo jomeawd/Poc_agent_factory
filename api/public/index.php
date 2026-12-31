@@ -20,7 +20,7 @@ require_once __DIR__ . '/../src/fine_tuning.php';
 require_once __DIR__ . '/../src/connectors.php';
 
 const COOKIE = 'af_session';
-const PROVIDER_IDS = ['anthropic', 'gemini', 'groq', 'tavily']; // tavily: web search key (Hermes agents)
+const PROVIDER_IDS = ['anthropic', 'gemini', 'groq', 'tavily', 'cloudflare']; // tavily: web search, cloudflare: images
 
 function providers_list(): array
 {
@@ -340,7 +340,7 @@ if (str_starts_with((string)$path, '/internal/channels/')) {
         json_out(wa_agents_resolve(body()));
     }
     if ($route('POST', '/internal/channels/agents/message')) {
-        json_out(wa_agents_message(body()));
+        json_out(wa_agents_message(body(6 * 1024 * 1024))); // room for one 4 MB photo in base64
     }
     if ($route('POST', '/internal/channels/voice/transcribe')) {
         $b = body(VOICE_MAX_BODY_BYTES);
@@ -788,6 +788,15 @@ if ($route('POST', '/api/agent-father/extract')) {
         'truncated' => mb_strlen($text) > mb_strlen($trimmed),
         'text' => $trimmed,
     ]);
+}
+
+if ($route('GET', '/api/agent-father/images/([0-9a-f-]+)')) {
+    $img = af_image_get($m[1], $u);
+    header('Content-Type: ' . $img['mime']);
+    header('Cache-Control: private, max-age=31536000, immutable');
+    header('X-Content-Type-Options: nosniff');
+    echo base64_decode($img['data_b64']);
+    exit;
 }
 
 if ($route('POST', '/api/agent-father/chats/([0-9a-f-]+)/stop')) {

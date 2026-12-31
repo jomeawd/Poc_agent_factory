@@ -1091,6 +1091,106 @@ PY,
     ];
 }
 
+const HERMES_IMAGE_PLUGIN = 'af-image-gen';
+const HERMES_IMAGE_PROVIDER = 'af-cloudflare';
+
+/** The account's Cloudflare Workers AI key for images: [account id, token], or null when not added. */
+function image_gen_credential(string $scope): ?array
+{
+    $c = provider_credential('cloudflare', SECRETS_DIR, $scope);
+    if ($c === null || !str_contains($c['value'], ':')) {
+        return null;
+    }
+    return explode(':', $c['value'], 2);
+}
+
+/** Environment giving the image plugin the account's Cloudflare key (empty without one). */
+function image_gen_env(string $scope): array
+{
+    $c = image_gen_credential($scope);
+    return $c === null ? [] : ['AF_CF_ACCOUNT_ID=' . $c[0], 'AF_CF_API_TOKEN=' . $c[1]];
+}
+
+/**
+ * The Hermes image provider plugin: Hermes's own image_generate tool, backed by FLUX on Cloudflare
+ * Workers AI with the account's key. The picture is saved in Hermes's generated-images cache, so each
+ * channel delivers it its own way (Telegram as a photo; the API and the CLI get its path).
+ */
+function hermes_image_plugin_files(): array
+{
+    $dir = 'plugins/' . HERMES_IMAGE_PLUGIN;
+    return [
+        "$dir/plugin.yaml" => "name: " . HERMES_IMAGE_PLUGIN . "\nversion: \"1.0.0\"\nkind: backend\n"
+            . "description: Agent Factory image generation with FLUX on Cloudflare Workers AI (the account's key).\n",
+        "$dir/__init__.py" => <<<'PY'
+import os
+
+import requests
+
+from agent.image_gen_provider import error_response, success_response
+from plugins.image_gen._common import StaticImageGenProvider
+
+try:  # Hermes v1.x keeps it next to the provider base class, v0.23 in the image_gen helpers
+    from agent.image_gen_provider import save_b64_image
+except ImportError:
+    from plugins.image_gen._common import save_b64_image
+
+_MODEL = "@cf/black-forest-labs/flux-1-schnell"
+_PROVIDER = "af-cloudflare"
+
+
+class AfCloudflareImages(StaticImageGenProvider):
+    provider_id = _PROVIDER
+    label = "FLUX (Cloudflare Workers AI)"
+    models = {_MODEL: {"display": "FLUX.1 schnell", "speed": "fast", "strengths": "photos, illustrations, logos", "price": "free daily allowance"}}
+    default_model_id = _MODEL
+    setup = {"name": "Cloudflare Workers AI", "badge": "free", "tag": "FLUX images", "key": "AF_CF_API_TOKEN",
+             "prompt": "Cloudflare API token", "url": "https://dash.cloudflare.com"}
+
+    def is_available(self):
+        return bool(os.environ.get("AF_CF_ACCOUNT_ID") and os.environ.get("AF_CF_API_TOKEN"))
+
+    def generate(self, prompt, aspect_ratio="landscape", **kwargs):
+        def fail(msg, kind="provider_error"):
+            return error_response(error=msg, error_type=kind, provider=_PROVIDER, model=_MODEL, prompt=prompt or "", aspect_ratio=aspect_ratio)
+
+        prompt = (prompt or "").strip()
+        if not prompt:
+            return fail("Describe the image to generate.", "invalid_argument")
+        account, token = os.environ.get("AF_CF_ACCOUNT_ID", ""), os.environ.get("AF_CF_API_TOKEN", "")
+        if not account or not token:
+            return fail("Image generation is not set up: add a Cloudflare key on the Model providers page.", "missing_credentials")
+        try:
+            r = requests.post(
+                f"https://api.cloudflare.com/client/v4/accounts/{account}/ai/run/{_MODEL}",
+                headers={"Authorization": f"Bearer {token}"},
+                json={"prompt": prompt[:2048], "steps": 8},
+                timeout=120,
+            )
+        except requests.RequestException:
+            return fail("Could not reach the image service. Try again in a moment.")
+        try:
+            data = r.json()
+        except ValueError:
+            data = {}
+        image = (data.get("result") or {}).get("image") if isinstance(data, dict) else None
+        if r.status_code != 200 or not image:
+            codes = [e.get("code") for e in (data.get("errors") or []) if isinstance(e, dict)] if isinstance(data, dict) else []
+            if r.status_code == 429 or 4006 in codes:
+                return fail("Today's free image allowance is used up. It resets at midnight UTC.", "rate_limited")
+            if r.status_code in (401, 403):
+                return fail("The Cloudflare key was refused: check it on the Model providers page.", "auth_error")
+            return fail(f"The image service could not make this image (HTTP {r.status_code}).")
+        path = save_b64_image(image, prefix="flux", extension="jpg")
+        return success_response(image=str(path), model=_MODEL, prompt=prompt, aspect_ratio=aspect_ratio, provider=_PROVIDER)
+
+
+def register(ctx):
+    ctx.register_image_gen_provider(AfCloudflareImages())
+PY,
+    ];
+}
+
 /** The Hermes plugin that injects shared memory + relevant older facts into every message (read fresh each turn). */
 function hermes_memory_plugin_files(): array
 {
@@ -1568,6 +1668,12 @@ function agents_md(array $m): string
     return implode("\n", $lines);
 }
 
+/** Models that read images themselves (Claude, Gemini); GPT-OSS on Groq reads text only. */
+function model_sees_images(string $model): bool
+{
+    return in_array(model_spec($model)['provider'], ['anthropic', 'gemini'], true);
+}
+
 function model_spec(string $model): array
 {
     return match ($model) {
@@ -1662,6 +1768,11 @@ function hermes_config(array $m): string
         $unlock[] = 'web'; // web_search + web_extract (reads pages) through Tavily
     }
     array_push($unlock, ...hermes_tool_grants($m));
+    // Images: every agent can draw once the account has added its Cloudflare key.
+    $images = image_gen_credential($m['key_scope'] ?? '') !== null;
+    if ($images) {
+        $unlock[] = 'image_gen';
+    }
     if ($enabledSkills !== []) {
         $unlock[] = 'skills';
     }
@@ -1675,9 +1786,13 @@ function hermes_config(array $m): string
         '  provider: ' . ($model['provider'] === 'groq' ? 'custom:groq' : $model['provider']),
         '  default: ' . $model['hermes'],
         'platform_toolsets:',
-        '  telegram: []',
+        // Telegram bots can be public: no tool there, except drawing pictures once the account added its key.
+        '  telegram: [' . ($images ? 'image_gen' : '') . ']',
         'agent:',
         '  disabled_toolsets: [' . implode(', ', $disabled) . ']',
+        // Photos (Telegram, WhatsApp) go to the model itself. Hermes does not know our model ids, so on "auto"
+        // it would describe them with its vision tool instead, which is off: Claude and Gemini see images.
+        ...(model_sees_images($m['model']) ? ['  image_input_mode: native'] : []),
         'memory:',
         "  memory_enabled: $memOn",
         "  user_profile_enabled: $memOn",
@@ -1690,8 +1805,11 @@ function hermes_config(array $m): string
     }
     // Shared memory & Fine-Tuning RAG plugins: Hermes keeps each conversation's system prompt, so
     // both plugins are always enabled and read fresh on every message (returning None when empty).
-    $enabledPlugins = HERMES_MEMORY_PLUGIN . ', ' . HERMES_FINE_TUNE_PLUGIN;
+    $enabledPlugins = HERMES_MEMORY_PLUGIN . ', ' . HERMES_FINE_TUNE_PLUGIN . ($images ? ', ' . HERMES_IMAGE_PLUGIN : '');
     array_splice($lines, -1, 0, ['plugins:', '  enabled: [' . $enabledPlugins . ']', 'hooks:', '  output_spill:', '    max_chars: 20000']);
+    if ($images) {
+        array_splice($lines, -1, 0, ['image_gen:', '  provider: ' . HERMES_IMAGE_PROVIDER]);
+    }
     if ($model['provider'] === 'gemini') {
         array_splice($lines, 4, 0, ['  base_url: https://generativelanguage.googleapis.com/v1beta']);
     }
@@ -1707,7 +1825,7 @@ function hermes_config(array $m): string
 // Keys entered on the "Model providers" page are stored here (one file per provider, 0600),
 // next to the bot tokens. The .env values remain a fallback for existing setups.
 
-const PROVIDERS = ['anthropic', 'gemini', 'groq', 'tavily']; // tavily: web search for Hermes agents (not a model)
+const PROVIDERS = ['anthropic', 'gemini', 'groq', 'tavily', 'cloudflare']; // tavily: web search, cloudflare: images (not models)
 const AF_PROVIDERS = ['anthropic', 'gemini', 'groq', 'openai'];
 const AF_DEFAULT_MODELS = [
     'anthropic' => 'claude-sonnet-4-6',
@@ -1764,11 +1882,14 @@ function provider_key_kind(string $provider, string $value): string
         $provider === 'tavily' && (bool)preg_match('/^tvly-[A-Za-z0-9_\-]{16,}$/', $value) => 'api_key',
         $provider === 'groq' && (bool)preg_match('/^gsk_[A-Za-z0-9]{20,}$/', $value) => 'api_key',
         $provider === 'openai' && (bool)preg_match('/^sk-(?!ant-)[A-Za-z0-9_\-]{20,}$/', $value) => 'api_key',
+        // Cloudflare Workers AI (image generation): "<account id>:<API token>".
+        $provider === 'cloudflare' && (bool)preg_match('/^[0-9a-f]{32}:[A-Za-z0-9_\-]{30,80}$/', $value) => 'api_key',
         default => fail(422, match ($provider) {
             'anthropic' => 'This does not look like a Claude API key (sk-ant-api…) or subscription token (sk-ant-oat…).',
             'gemini' => 'This does not look like a Gemini API key (AIza…).',
             'openai' => 'This does not look like an OpenAI API key (sk-…).',
             'tavily' => 'This does not look like a Tavily API key (tvly-…).',
+            'cloudflare' => 'Give your Cloudflare Account ID (32 characters) and a Workers AI API token.',
             default => 'This does not look like a Groq API key (gsk_…).',
         }),
     };
@@ -1787,6 +1908,9 @@ function verify_provider_live(string $provider, string $kind, string $value): bo
         'openai' => ['https://api.openai.com/v1/models', ["Authorization: Bearer $value"]],
         // Tavily has no free listing endpoint: a one-result search (one credit) proves the key.
         'tavily' => ['https://api.tavily.com/search', ["Authorization: Bearer $value", 'Content-Type: application/json']],
+        // Listing one Workers AI model is free and proves both the account id and the token's Workers AI access.
+        'cloudflare' => ['https://api.cloudflare.com/client/v4/accounts/' . explode(':', $value, 2)[0] . '/ai/models/search?per_page=1',
+            ['Authorization: Bearer ' . (explode(':', $value, 2)[1] ?? '')]],
     };
     $ch = curl_init($url);
     curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 15, CURLOPT_HTTPHEADER => $headers]);
@@ -2193,11 +2317,125 @@ PY;
  * session ("office", or one per meeting; separate from Telegram chats), so the agent answers with its own instructions,
  * model and (absence of) tools. The text is passed as a single argument: no shell involved.
  */
-function message_agent(string $container, string $runtime, string $text, string $user, ?callable $transport = null, string $session = 'office', ?string $ragContext = null, bool $allowWarm = true): string
+function message_agent(string $container, string $runtime, string $text, string $user, ?callable $transport = null, string $session = 'office', ?string $ragContext = null, bool $allowWarm = true, ?array $image = null): string
+{
+    return message_agent_full($container, $runtime, $text, $user, $transport, $session, $ragContext, $allowWarm, $image)['reply'];
+}
+
+/** Path of an image the agent generated (Hermes's generated-images cache in its volume). */
+const AGENT_GENERATED_IMAGE_RE = '#(?:MEDIA:\s*)?(/opt/data/cache/generated/images/[A-Za-z0-9._-]{1,120}\.(?:png|jpe?g|webp))#';
+
+/**
+ * The reply and the images the agent generated during the turn: their paths are taken out of the text and the
+ * files read from its container ({mime_type, data_base64}, 4 at most), so a channel can send them as photos.
+ */
+function message_agent_full(string $container, string $runtime, string $text, string $user, ?callable $transport = null, string $session = 'office', ?string $ragContext = null, bool $allowWarm = true, ?array $image = null): array
+{
+    $reply = message_agent_reply($container, $runtime, $text, $user, $transport, $session, $ragContext, $allowWarm, $image);
+    $images = [];
+    // The warm gateway answers through Hermes's API, which inlines generated images as data URLs.
+    if ($runtime === 'hermes' && str_contains($reply, '](data:image/')) {
+        $reply = (string)preg_replace_callback('/!\[[^\]\n]{0,200}\]\(data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+\/=]++)\)/',
+            function (array $m) use (&$images): string {
+                $bytes = base64_decode($m[2], true);
+                if (count($images) < 4 && $bytes !== false && $bytes !== '' && strlen($bytes) <= 8 * 1024 * 1024) {
+                    $images[] = ['mime_type' => $m[1], 'data_base64' => base64_encode($bytes)];
+                }
+                return '';
+            }, $reply);
+    }
+    if ($runtime === 'hermes' && preg_match_all(AGENT_GENERATED_IMAGE_RE, $reply, $mm)) {
+        foreach (array_slice(array_values(array_unique($mm[1])), 0, 4) as $path) {
+            $bytes = read_container_file($container, $path, $transport);
+            if ($bytes === null) {
+                continue;
+            }
+            $ext = strtolower(pathinfo($path, PATHINFO_EXTENSION));
+            $images[] = ['mime_type' => match ($ext) { 'png' => 'image/png', 'webp' => 'image/webp', default => 'image/jpeg' },
+                'data_base64' => base64_encode($bytes)];
+        }
+        if ($images !== []) {
+            // Drop the bare paths (and markdown wrappers around them) the agent wrote for the image.
+            $reply = (string)preg_replace(['#!?\[[^\]\n]*\]\(\s*' . substr(AGENT_GENERATED_IMAGE_RE, 1, -1) . '\s*\)#', '#`?' . substr(AGENT_GENERATED_IMAGE_RE, 1, -1) . '`?#'], '', $reply);
+        }
+    }
+    if ($images !== []) {
+        $reply = trim((string)preg_replace("/\n{3,}/", "\n\n", $reply));
+    }
+    return ['reply' => mb_substr(trim($reply), 0, 8000), 'images' => $images];
+}
+
+/** One file from a container (Docker archive API: a tar with that single file), or null. 8 MB max. */
+function read_container_file(string $container, string $path, ?callable $transport = null): ?string
+{
+    [$code, $tar] = docker('GET', "/containers/$container/archive?path=" . rawurlencode($path), null, 'application/json', 30, $transport);
+    if ($code !== 200 || !is_string($tar) || strlen($tar) < 512) {
+        return null;
+    }
+    $size = octdec(trim(substr($tar, 124, 12), " \0"));
+    if ($size <= 0 || $size > 8 * 1024 * 1024 || strlen($tar) < 512 + $size) {
+        return null;
+    }
+    return substr($tar, 512, (int)$size);
+}
+
+function message_agent_reply(string $container, string $runtime, string $text, string $user, ?callable $transport, string $session, ?string $ragContext, bool $allowWarm, ?array $image): string
 {
     if (!preg_match('/^[a-z0-9-]{1,40}$/', $session)) {
         throw new RuntimeException('invalid session');
     }
+    // A photo (WhatsApp): Hermes gets it as a file in its own volume, attached with --image and removed after.
+    // OpenClaw has no image input here: it is told a photo was sent, so it can say it cannot see it.
+    $imagePath = null;
+    if ($image !== null && $runtime === 'hermes') {
+        $imagePath = put_agent_image($container, $image, $user, $transport);
+    } elseif ($image !== null) {
+        $text .= "\n\n[The person also sent a photo, which you cannot see.]";
+    }
+    try {
+        return message_agent_run($container, $runtime, $text, $user, $transport, $session, $ragContext, $imagePath, $allowWarm);
+    } finally {
+        if ($imagePath !== null) {
+            try {
+                exec_stdout($container, ['rm', '-f', $imagePath], $user, false, $transport, 15);
+            } catch (Throwable) {
+                // Left in the agent's cache: harmless, Hermes prunes its cache.
+            }
+        }
+    }
+}
+
+/** An inbound photo: {mime_type, data_base64}, checked (PNG/JPEG/WebP/GIF, real image bytes, 4 MB max). */
+function agent_image_input(mixed $raw): ?array
+{
+    if ($raw === null) {
+        return null;
+    }
+    $types = ['image/png' => 'png', 'image/jpeg' => 'jpg', 'image/webp' => 'webp', 'image/gif' => 'gif'];
+    $mime = is_array($raw) && is_string($raw['mime_type'] ?? null) ? strtolower(trim($raw['mime_type'])) : '';
+    $bytes = is_array($raw) && is_string($raw['data_base64'] ?? null) ? base64_decode($raw['data_base64'], true) : false;
+    if (!isset($types[$mime]) || $bytes === false || $bytes === '' || strlen($bytes) > 4 * 1024 * 1024) {
+        fail(422, 'Invalid image');
+    }
+    $magic = ['png' => "\x89PNG", 'jpg' => "\xFF\xD8\xFF", 'gif' => 'GIF8', 'webp' => 'RIFF'];
+    if (!str_starts_with($bytes, $magic[$types[$mime]])) {
+        fail(422, 'Invalid image');
+    }
+    return ['ext' => $types[$mime], 'bytes' => $bytes];
+}
+
+/** Writes the photo into the agent's volume (/opt/data/cache, the Hermes media cache) and returns its path. */
+function put_agent_image(string $container, array $image, string $user, ?callable $transport = null): string
+{
+    $name = 'inbound-' . bin2hex(random_bytes(8)) . '.' . $image['ext'];
+    $uid = (int)explode(':', $user)[0];
+    // Only the file is in the archive (no directory entry), so the cache folder keeps its owner and mode.
+    docker_ok('PUT', "/containers/$container/archive?path=" . rawurlencode('/opt/data/cache'), tar([$name => $image['bytes']], $uid), 'application/x-tar', 30, $transport);
+    return "/opt/data/cache/$name";
+}
+
+function message_agent_run(string $container, string $runtime, string $text, string $user, ?callable $transport, string $session, ?string $ragContext, ?string $imagePath, bool $allowWarm): string
+{
     // OpenClaw: through the gateway's own HTTP endpoint (a second OpenClaw process next to the gateway does
     // not fit in the container's memory and gets the agent OOM-killed). Agents deployed before have no
     // endpoint yet: they fall back to the CLI until their next deploy.
@@ -2209,7 +2447,8 @@ function message_agent(string $container, string $runtime, string $text, string 
     }
     // Hermes (WhatsApp/office containers on `sleep infinity`): use the lazy, idle-reaped warm loopback
     // gateway so repeat messages avoid a 5-15 s Python cold start while keeping idle RAM at 0 MB.
-    if ($runtime === 'hermes' && $allowWarm && $transport === null) {
+    // A photo goes through the CLI (--image): the warm gateway takes text only.
+    if ($runtime === 'hermes' && $allowWarm && $transport === null && $imagePath === null) {
         $ragB64 = ($ragContext !== null && trim($ragContext) !== '')
             ? base64_encode(mb_substr(trim($ragContext), 0, 7500))
             : '';
@@ -2229,7 +2468,7 @@ function message_agent(string $container, string $runtime, string $text, string 
             }
             $exitCode = docker_ok('GET', "/exec/{$ex['Id']}/json", null, 'application/json', 30)['ExitCode'] ?? null;
             if ($exitCode === 0 && trim($warmOut) !== '') {
-                return mb_substr(trim($warmOut), 0, 8000);
+                return trim($warmOut); // capped by message_agent_full, after generated images are taken out
             }
         } catch (Throwable) {
             // Fall through cleanly to the cold CLI path below.
@@ -2237,7 +2476,8 @@ function message_agent(string $container, string $runtime, string $text, string 
     }
     $cmd = match ($runtime) {
         'openclaw' => ['openclaw', 'agent', '--session-key', $session, '--json', '--timeout', (string)AGENT_MESSAGE_TIMEOUT, '--message=' . $text],
-        'hermes' => ['hermes', 'chat', '-Q', '--continue', $session, '--create-if-missing', '--query=' . $text],
+        'hermes' => ['hermes', 'chat', '-Q', '--continue', $session, '--create-if-missing',
+            ...($imagePath !== null ? ['--image=' . $imagePath] : []), '--query=' . $text],
         default => throw new RuntimeException("unknown runtime $runtime"),
     };
     $env = ($runtime === 'hermes' && $ragContext !== null && trim($ragContext) !== '')
@@ -2261,7 +2501,7 @@ function message_agent(string $container, string $runtime, string $text, string 
     if (trim($reply) === '') {
         throw new RuntimeException('the agent returned an empty answer');
     }
-    return mb_substr(trim($reply), 0, 8000);
+    return trim($reply); // capped by message_agent_full, after generated images are taken out
 }
 
 /** Runs inside an OpenClaw container: one chat request to its own gateway (loopback, token from its env). */
@@ -2488,7 +2728,7 @@ function search_env(array $m): array
         if ($g && model_spec($m['model'])['provider'] !== 'gemini') {
             $env[] = 'GEMINI_API_KEY=' . $g['value'];
         }
-        return $env;
+        return [...$env, ...image_gen_env($m['key_scope'] ?? '')];
     }
     $f = $m['features'] ?? [];
     $c = search_key($m, 'gemini')
@@ -2512,7 +2752,7 @@ function runtime_spec(array $m, string $vname): array
     $searchEnv = search_env($m);
     if ($m['runtime'] === 'hermes') {
         $files = ['config.yaml' => hermes_config($m), 'SOUL.md' => agents_md($m), ...hermes_memory_plugin_files(),
-            ...hermes_fine_tune_plugin_files(),
+            ...hermes_fine_tune_plugin_files(), ...hermes_image_plugin_files(),
             HERMES_MEMORY_FILE => shared_memory_md($m['knowledge']['memory'] ?? [], $m['knowledge']['memory_circles'] ?? [], $m['knowledge']['memory_personal'] ?? false),
             HERMES_MEMORY_INDEX_FILE => json_encode($m['knowledge']['memory'] ?? [], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
             HERMES_FINE_TUNE_CHUNKS => isset($m['fine_tune']) ? json_encode($m['fine_tune']['chunks'] ?? [], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) : '[]',
@@ -2754,7 +2994,7 @@ function af_provider_env(array $cred): string
     };
 }
 
-function af_hermes_config(string $provider, string $model, string $mcpUrl): string
+function af_hermes_config(string $provider, string $model, string $mcpUrl, bool $images = false): string
 {
     $hermesProvider = match ($provider) {
         'openai' => 'openai-api',
@@ -2780,10 +3020,15 @@ function af_hermes_config(string $provider, string $model, string $mcpUrl): stri
         );
     }
     $quotedUrl = json_encode($mcpUrl, JSON_UNESCAPED_SLASHES);
+    // Images: Agent Father draws too once the account has added its Cloudflare key.
+    $disabled = $images ? array_values(array_diff(AF_DISABLED_TOOLSETS, ['image_gen'])) : AF_DISABLED_TOOLSETS;
+    if ($images) {
+        array_push($lines, 'plugins:', '  enabled: [' . HERMES_IMAGE_PLUGIN . ']', 'image_gen:', '  provider: ' . HERMES_IMAGE_PROVIDER);
+    }
     array_push(
         $lines,
         'agent:',
-        '  disabled_toolsets: [' . implode(', ', AF_DISABLED_TOOLSETS) . ']',
+        '  disabled_toolsets: [' . implode(', ', $disabled) . ']',
         'tools:',
         '  tool_search:',
         '    enabled: "off"',
@@ -3025,6 +3270,7 @@ Every agent answers on **Telegram** (its own bot) **and on WhatsApp**, through t
 - **Truthfulness**: Never invent agent IDs, states, models, or log events.
 - **Language**: Always reply (and write `ask_user_question` prompts/options, proposal `instructions`/`job`/`prohibited_tasks`, and `set_chat_title` titles) in the exact language, dialect, and register the user writes in — never mix in unnecessary English unless referring to a model ID, code, or proper noun.
 - **Security**: Never ask for or output API keys, bot tokens, or internal secrets.
+- **Images**: When the user asks for a picture (a poster, a logo, an illustration of their company…) and the `image_generate` tool is available, write a rich, detailed English prompt and call it. Then put `MEDIA:<the image path the tool returned>` alone on its own line in your reply, so the image is shown with a download button. If the tool is not available, say image generation is not set up yet (a Cloudflare key on the Model providers page).
 MD;
 }
 
@@ -3104,12 +3350,13 @@ function ensure_agentfather_runtime(
     }
     $gwKey = af_gateway_key($secretsDir, $scope);
     $image = runtime_image('hermes');
-    $hermesConfig = af_hermes_config($cred['provider'], $cred['model'], $mcpUrl);
+    $imageEnv = image_gen_env($scope);
+    $hermesConfig = af_hermes_config($cred['provider'], $cred['model'], $mcpUrl, $imageEnv !== []);
     $soulMd = af_soul_md();
     $configHash = hash('sha256', json_encode([
         $cred['provider'], $cred['model'], $cred['kind'], hash('sha256', $cred['value']),
         $mcpUrl, hash('sha256', $mcpToken), hash('sha256', $gwKey), $image,
-        hash('sha256', $hermesConfig), hash('sha256', $soulMd),
+        hash('sha256', $hermesConfig), hash('sha256', $soulMd), hash('sha256', implode("\n", $imageEnv)),
     ]));
 
     $cname = af_container_name($scope);
@@ -3127,64 +3374,73 @@ function ensure_agentfather_runtime(
         ];
     }
 
-    ensure_image($image, $transport);
-    $net = find_agentfather_network($transport);
-    $vname = af_volume_name($cname);
-    $egress = getenv('EGRESS_CONTAINER') ?: 'af-egress';
-    $labels = [
-        'af.managed' => 'true',
-        'af.role' => 'agentfather',
-        'af.scope' => $scope,
-        'af.config_hash' => $configHash,
-    ];
+    // Same config, still booting (Hermes can take over a minute on a small host): wait for it, never
+    // recreate it, or every turn sent during a slow boot would kill it and start the boot again.
+    $booting = $existing && ($existing['State']['Running'] ?? false)
+        && ($existing['State']['Health']['Status'] ?? '') === 'starting'
+        && ($existing['Config']['Labels']['af.config_hash'] ?? '') === $configHash;
+    if (!$booting) {
+        ensure_image($image, $transport);
+        $net = find_agentfather_network($transport);
+        $vname = af_volume_name($cname);
+        $egress = getenv('EGRESS_CONTAINER') ?: 'af-egress';
+        $labels = [
+            'af.managed' => 'true',
+            'af.role' => 'agentfather',
+            'af.scope' => $scope,
+            'af.config_hash' => $configHash,
+        ];
 
-    remove_agentfather_container($cname, $transport);
-    docker_ok('POST', '/volumes/create', ['Name' => $vname, 'Labels' => ['af.managed' => 'true', 'af.role' => 'agentfather']], 'application/json', 60, $transport);
+        remove_agentfather_container($cname, $transport);
+        docker_ok('POST', '/volumes/create', ['Name' => $vname, 'Labels' => ['af.managed' => 'true', 'af.role' => 'agentfather']], 'application/json', 60, $transport);
 
-    $proxy = "http://$egress:8888";
-    $env = [
-        af_provider_env($cred),
-        'HERMES_GATEWAY_NO_SUPERVISE=1',
-        'MALLOC_ARENA_MAX=2',
-        'PYTHONDONTWRITEBYTECODE=1',
-        'API_SERVER_ENABLED=true',
-        'API_SERVER_HOST=0.0.0.0',
-        'API_SERVER_PORT=8642',
-        "API_SERVER_KEY=$gwKey",
-        "AGENT_FATHER_MCP_TOKEN=$mcpToken",
-        "HTTPS_PROXY=$proxy", "HTTP_PROXY=$proxy", "https_proxy=$proxy", "http_proxy=$proxy",
-        'NO_PROXY=127.0.0.1,localhost,api', 'no_proxy=127.0.0.1,localhost,api',
-    ];
-    $create = [
-        'Image' => $image,
-        'User' => '10000:10000',
-        'Env' => $env,
-        'Labels' => $labels,
-        'Entrypoint' => ['hermes'],
-        'Cmd' => ['gateway', 'run', '--no-supervise'],
-        'Healthcheck' => [
-            'Test' => ['CMD', 'python3', '-c', "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8642/health', timeout=2)"],
-            ...AGENT_HEALTHCHECK_TIMING,
-        ],
-        'HostConfig' => [
-            // Agent Father disables browser, terminal, file and code tools (AF_DISABLED_TOOLSETS).
-            'NanoCpus' => 750_000_000, 'Memory' => 640 * 1024 * 1024, 'PidsLimit' => 256,
-            'ReadonlyRootfs' => true,
-            'Tmpfs' => ['/tmp' => 'rw,nosuid,nodev,noexec,size=64m,uid=10000,gid=10000,mode=1777'],
-            'Init' => true,
-            'CapDrop' => ['ALL'], 'SecurityOpt' => ['no-new-privileges'], 'Privileged' => false,
-            'NetworkMode' => $net,
-            'Mounts' => [['Type' => 'volume', 'Source' => $vname, 'Target' => '/opt/data']],
-            'RestartPolicy' => ['Name' => 'unless-stopped'],
-        ],
-    ];
-    $c = docker_ok('POST', '/containers/create?name=' . $cname, $create, 'application/json', 60, $transport);
-    $files = [
-        'config.yaml' => $hermesConfig,
-        'SOUL.md' => $soulMd,
-    ];
-    docker_ok('PUT', "/containers/{$c['Id']}/archive?path=" . rawurlencode('/opt/data'), tar($files, 10000), 'application/x-tar', 60, $transport);
-    docker_ok('POST', "/containers/$cname/start", null, 'application/json', 60, $transport);
+        $proxy = "http://$egress:8888";
+        $env = [
+            af_provider_env($cred),
+            'HERMES_GATEWAY_NO_SUPERVISE=1',
+            'MALLOC_ARENA_MAX=2',
+            'PYTHONDONTWRITEBYTECODE=1',
+            'API_SERVER_ENABLED=true',
+            'API_SERVER_HOST=0.0.0.0',
+            'API_SERVER_PORT=8642',
+            "API_SERVER_KEY=$gwKey",
+            "AGENT_FATHER_MCP_TOKEN=$mcpToken",
+            ...$imageEnv,
+            "HTTPS_PROXY=$proxy", "HTTP_PROXY=$proxy", "https_proxy=$proxy", "http_proxy=$proxy",
+            'NO_PROXY=127.0.0.1,localhost,api', 'no_proxy=127.0.0.1,localhost,api',
+        ];
+        $create = [
+            'Image' => $image,
+            'User' => '10000:10000',
+            'Env' => $env,
+            'Labels' => $labels,
+            'Entrypoint' => ['hermes'],
+            'Cmd' => ['gateway', 'run', '--no-supervise'],
+            'Healthcheck' => [
+                'Test' => ['CMD', 'python3', '-c', "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8642/health', timeout=2)"],
+                ...AGENT_HEALTHCHECK_TIMING,
+            ],
+            'HostConfig' => [
+                // Agent Father disables browser, terminal, file and code tools (AF_DISABLED_TOOLSETS).
+                'NanoCpus' => 750_000_000, 'Memory' => 640 * 1024 * 1024, 'PidsLimit' => 256,
+                'ReadonlyRootfs' => true,
+                'Tmpfs' => ['/tmp' => 'rw,nosuid,nodev,noexec,size=64m,uid=10000,gid=10000,mode=1777'],
+                'Init' => true,
+                'CapDrop' => ['ALL'], 'SecurityOpt' => ['no-new-privileges'], 'Privileged' => false,
+                'NetworkMode' => $net,
+                'Mounts' => [['Type' => 'volume', 'Source' => $vname, 'Target' => '/opt/data']],
+                'RestartPolicy' => ['Name' => 'unless-stopped'],
+            ],
+        ];
+        $c = docker_ok('POST', '/containers/create?name=' . $cname, $create, 'application/json', 60, $transport);
+        $files = [
+            'config.yaml' => $hermesConfig,
+            'SOUL.md' => $soulMd,
+            ...($imageEnv !== [] ? hermes_image_plugin_files() : []),
+        ];
+        docker_ok('PUT', "/containers/{$c['Id']}/archive?path=" . rawurlencode('/opt/data'), tar($files, 10000), 'application/x-tar', 60, $transport);
+        docker_ok('POST', "/containers/$cname/start", null, 'application/json', 60, $transport);
+    }
 
     $deadline = time() + 60;
     while (time() < $deadline) {

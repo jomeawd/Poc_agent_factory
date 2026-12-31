@@ -836,6 +836,17 @@ function wa_agents_message(array $req): array
     if (!is_uuid($agentId) || $sender === '') {
         api_fail(422, 'Invalid request');
     }
+    // A photo, with or without a caption: checked here, then handed to the agent with the text.
+    $image = null;
+    if (isset($req['image']) && $req['image'] !== null) {
+        $image = af_sanitize_chat_images([is_array($req['image']) ? $req['image'] + ['name' => 'photo'] : null])[0] ?? null;
+        if ($image === null) {
+            api_fail(422, 'This photo could not be read.');
+        }
+        if ($text === '') {
+            $text = 'The person sent this photo without a message.';
+        }
+    }
     if ($text === '' || mb_strlen($text) > WA_AGENT_MESSAGE_MAX) {
         api_fail(422, 'Write a message (up to ' . WA_AGENT_MESSAGE_MAX . ' characters).');
     }
@@ -848,6 +859,12 @@ function wa_agents_message(array $req): array
     }
     if ($why = wa_agent_unavailable($a)) {
         api_fail(409, $why);
+    }
+    // GPT-OSS (Groq) reads text only: the agent is told about the photo, so it can say it cannot see it.
+    $model = (string)($a['model'] ?? '');
+    if ($image !== null && !str_starts_with($model, 'claude-') && !str_starts_with($model, 'gemini-')) {
+        $image = null;
+        $text .= "\n\n[The person also sent a photo, which you cannot see.]";
     }
     // A hash, never the phone number, so the events table does not keep customers' numbers.
     $senderKey = substr(hash('sha256', $a['id'] . '|' . $sender), 0, 24);
@@ -867,12 +884,24 @@ function wa_agents_message(array $req): array
     if ($ragContext !== '') {
         $payload['rag_context'] = $ragContext;
     }
+    if ($image !== null) {
+        $payload['image'] = ['mime_type' => $image['mime_type'], 'data_base64' => $image['data_base64']];
+    }
     try {
-        $reply = broker('POST', "/agents/{$a['id']}/message", $payload, [], 170)['reply'] ?? '';
+        $res = broker('POST', "/agents/{$a['id']}/message", $payload, [], 170);
+        $reply = $res['reply'] ?? '';
+        // Images the agent generated (sent as photos by the channel): checked again, 4 at most.
+        $outImages = [];
+        foreach (array_slice(is_array($res['images'] ?? null) ? $res['images'] : [], 0, 4) as $img) {
+            if (is_array($img) && in_array($img['mime_type'] ?? '', ['image/png', 'image/jpeg', 'image/webp'], true)
+                && is_string($img['data_base64'] ?? null) && $img['data_base64'] !== '') {
+                $outImages[] = ['mime_type' => $img['mime_type'], 'data_base64' => $img['data_base64']];
+            }
+        }
     } catch (StepError $e) {
         event($a['tenant_id'], $a['id'], 'whatsapp_message', 'failed', $e->getMessage(), null, null, 'whatsapp');
         api_fail($e->getCode() === 409 ? 409 : 502, $e->getCode() === 409 ? "{$a['name']} is not running right now." : "{$a['name']} could not answer right now. Try again.");
     }
     event($a['tenant_id'], $a['id'], 'whatsapp_message', 'completed', null, null, null, 'whatsapp');
-    return ['agent_id' => $a['id'], 'name' => $a['name'], 'reply' => redact((string)$reply)];
+    return ['agent_id' => $a['id'], 'name' => $a['name'], 'reply' => redact((string)$reply), 'images' => $outImages];
 }

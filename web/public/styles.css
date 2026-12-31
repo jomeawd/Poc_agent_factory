@@ -3218,3 +3218,5 @@ dialog h3 { margin: 0 0 8px; }
 }
 .kn-import-vis { margin-top: 10px; }
 .kn-import-vis .kn-facts { margin: 4px 0 0; padding: 0; list-style: none; }
+.af-gen-img { display: inline-flex; flex-direction: column; align-items: flex-start; gap: 6px; margin: 6px 0; max-width: 100%; }
+.af-gen-img img { display: block; max-width: min(100%, 420px); height: auto; border-radius: 10px; border: 1px solid var(--border-default); }

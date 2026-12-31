@@ -75,6 +75,11 @@ export function extractMessageText(message) {
   return typeof text === 'string' ? text.trim() : '';
 }
 
+/** True when the message carries a photo (with or without a caption). */
+export function hasInboundImage(message) {
+  return Boolean(unwrapMessage(message)?.imageMessage);
+}
+
 /** Extracts the stanzaId of the quoted message (swipe-to-reply), or null. */
 export function extractQuotedMessageId(message) {
   const m = unwrapMessage(message);
@@ -135,7 +140,8 @@ export function classifyInboundWhatsAppMessage({
 
   const text = extractMessageText(msg.message);
   const audioInfo = text ? null : extractAudioMessage(msg.message);
-  if (!text && !audioInfo) {
+  const hasImage = hasInboundImage(msg.message);
+  if (!text && !audioInfo && !hasImage) {
     return { accept: false, reason: 'no_text' };
   }
   if (audioInfo && audioInfo.seconds > 300) {
@@ -178,7 +184,7 @@ export function classifyInboundWhatsAppMessage({
       return {
         accept: false,
         reason: 'not_self_chat',
-        candidate: { chatId, altChatId, senderId: senderPhone || chatUser, isSelfChat: false, text, quotedId, isAudio: Boolean(audioInfo), audioInfo },
+        candidate: { chatId, altChatId, senderId: senderPhone || chatUser, isSelfChat: false, text, quotedId, isAudio: Boolean(audioInfo), audioInfo, hasImage },
       };
     }
     return {
@@ -191,22 +197,23 @@ export function classifyInboundWhatsAppMessage({
       quotedId,
       isAudio: Boolean(audioInfo),
       audioInfo,
+      hasImage,
     };
   }
 
   if (accessMode === 'allowlist') {
     if (isSelfChat) {
-      return { accept: true, chatId, altChatId, senderId: ownPhone || senderPhone || chatUser, isSelfChat: true, text, quotedId, isAudio: Boolean(audioInfo), audioInfo };
+      return { accept: true, chatId, altChatId, senderId: ownPhone || senderPhone || chatUser, isSelfChat: true, text, quotedId, isAudio: Boolean(audioInfo), audioInfo, hasImage };
     }
     const allowedSet = new Set((allowedUsers || []).map((x) => String(x).replace(/\D+/g, '')).filter(Boolean));
     if (!senderPhone || !allowedSet.has(senderPhone)) {
       return {
         accept: false,
         reason: 'not_in_allowlist',
-        candidate: { chatId, altChatId, senderId: senderPhone || chatUser, isSelfChat: false, text, quotedId, isAudio: Boolean(audioInfo), audioInfo },
+        candidate: { chatId, altChatId, senderId: senderPhone || chatUser, isSelfChat: false, text, quotedId, isAudio: Boolean(audioInfo), audioInfo, hasImage },
       };
     }
-    return { accept: true, chatId, altChatId, senderId: senderPhone, isSelfChat: false, text, quotedId, isAudio: Boolean(audioInfo), audioInfo };
+    return { accept: true, chatId, altChatId, senderId: senderPhone, isSelfChat: false, text, quotedId, isAudio: Boolean(audioInfo), audioInfo, hasImage };
   }
 
   if (accessMode === 'open') {
@@ -220,6 +227,7 @@ export function classifyInboundWhatsAppMessage({
       quotedId,
       isAudio: Boolean(audioInfo),
       audioInfo,
+      hasImage,
     };
   }
 

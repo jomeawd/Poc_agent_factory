@@ -97,8 +97,8 @@ interface AgentConfig {
 type Side = {mode: 'log' | 'qr'; agentId: string};
 
 // ---------------------------------------------------------------- model providers
-type ProviderId = 'anthropic' | 'gemini' | 'groq' | 'tavily';
-type AfProviderId = Exclude<ProviderId, 'tavily'> | 'openai'; // Tavily is a search key, not a model
+type ProviderId = 'anthropic' | 'gemini' | 'groq' | 'tavily' | 'cloudflare';
+type AfProviderId = Exclude<ProviderId, 'tavily' | 'cloudflare'> | 'openai'; // search and image keys, not models
 
 interface ProviderStatus {
   id: ProviderId;
@@ -323,6 +323,12 @@ const PROVIDERS: Record<ProviderId, {name: string; by: string; icon: string; mod
     models: 'Web search for Hermes agents (OpenClaw agents search with your Gemini key)',
     placeholder: 'tvly-…',
     help: 'Free API key (1,000 searches a month) from <a href="https://app.tavily.com" target="_blank" rel="noopener">app.tavily.com</a>. Checking it uses one search.',
+  },
+  cloudflare: {
+    name: 'Image generation', by: 'Cloudflare Workers AI', icon: '<span class="prov-glyph">🎨</span>',
+    models: 'FLUX images for every agent and Agent Father (free daily allowance)',
+    placeholder: 'API token',
+    help: 'Free: in <a href="https://dash.cloudflare.com" target="_blank" rel="noopener">dash.cloudflare.com</a>, copy your <b>Account ID</b> (Workers AI page), then create an API token with the <b>Workers AI</b> template.',
   },
 };
 
@@ -715,6 +721,7 @@ function renderProviders(): void {
       </div>
       <div class="prov-models">${esc(meta.models)}</div>
       <form class="prov-form" data-provider="${p.id}">
+        ${p.id === 'cloudflare' ? `<input type="text" name="account" autocomplete="off" spellcheck="false" placeholder="Account ID" ${busy ? 'disabled' : ''}>` : ''}
         <input type="password" name="key" autocomplete="off" spellcheck="false" placeholder="${esc(meta.placeholder)}" ${busy ? 'disabled' : ''}>
         <button class="btn primary small" type="submit" ${busy ? 'disabled' : ''}>${busy ? 'Checking…' : p.configured ? 'Replace' : 'Add'}</button>
       </form>
@@ -935,7 +942,7 @@ async function openProviders(notice: string | null = null): Promise<void> {
     await Promise.all([loadProviders(), loadAfProvider(), loadAfChannels().catch(() => null)]);
   } catch (e) {
     if (!providers.length) {
-      providers = (['anthropic', 'gemini', 'groq', 'tavily'] as ProviderId[]).map((id) => ({
+      providers = (['anthropic', 'gemini', 'groq', 'tavily', 'cloudflare'] as ProviderId[]).map((id) => ({
         id,
         configured: false,
         source: null,
@@ -1218,6 +1225,11 @@ function formatInlineMarkdown(escaped: string): string {
     return `\u0000INL${idx}\u0000`;
   };
   let text = escaped;
+  // Images Agent Father generated (stored by the API): shown with a download button.
+  text = text.replace(/!\[[^\]\n]*\]\((\/api\/agent-father\/images\/[0-9a-f-]{36})\)/g, (_, url: string) =>
+    stash(`<span class="af-gen-img"><a href="${url}" target="_blank" rel="noopener"><img src="${url}" alt="Generated image" loading="lazy"></a>`
+      + `<a class="btn small af-gen-dl" href="${url}" download="agent-father-image.jpg">⬇ Download</a></span>`),
+  );
   text = text.replace(/`([^`\n]+)`/g, (_, code: string) => stash(`<code>${code}</code>`));
   text = text.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label: string, url: string) =>
     stash(`<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`),
@@ -5361,8 +5373,14 @@ $('#prov-grid').addEventListener('submit', (e) => {
   if (!form) return;
   e.preventDefault();
   const input = form.querySelector<HTMLInputElement>('input[name=key]');
-  const key = input?.value.trim() ?? '';
+  let key = input?.value.trim() ?? '';
   if (input) input.value = '';
+  // Cloudflare needs the account id with the token: sent as "<account id>:<token>".
+  const account = form.querySelector<HTMLInputElement>('input[name=account]');
+  if (account) {
+    if (!account.value.trim() || !key) return;
+    key = `${account.value.trim().toLowerCase()}:${key}`;
+  }
   if (key) void connectProvider(form.dataset.provider as ProviderId, key);
 });
 

@@ -62,6 +62,8 @@ function setBoundedMap(map, key, val, max = 500) {
 }
 
 /** Manages Agent Father's Baileys WhatsApp Web gateway, QR pairing, and isolated multi-agent chat loop. */
+const MAX_INBOUND_IMAGE_BYTES = 4 * 1024 * 1024;
+
 export function createWhatsAppController({ dataDir, apiClient, channelsToken, onLog = console.error }) {
   const authDir = join(dataDir, 'whatsapp-auth');
   const logger = pino({ level: 'silent' });
@@ -237,16 +239,27 @@ export function createWhatsAppController({ dataDir, apiClient, channelsToken, on
     await sendFormattedMessage(sendChatId, rawText, prefix, target);
   }
 
-  async function sendAgentReply(sendChatId, canonicalChatId, route, rawText, isSelfChat, { forcePrefix = false } = {}) {
+  async function sendAgentReply(sendChatId, canonicalChatId, route, rawText, isSelfChat, { forcePrefix = false, images = [] } = {}) {
     agentRoutes.recordTarget(canonicalChatId, `agent:${route.agent_id}`);
     const prefix = (isSelfChat || forcePrefix || agentRoutes.isMultiAgent(canonicalChatId))
       ? agentReplyPrefix(route.name)
       : '';
-    await sendFormattedMessage(sendChatId, rawText, prefix, {
-      kind: 'agent',
-      agent_id: route.agent_id,
-      name: route.name,
-    });
+    const target = { kind: 'agent', agent_id: route.agent_id, name: route.name };
+    if (rawText) await sendFormattedMessage(sendChatId, rawText, prefix, target);
+    // Images the agent generated: real photos, downloadable in WhatsApp.
+    for (const img of Array.isArray(images) ? images.slice(0, 4) : []) {
+      const activeSock = sock;
+      if (!activeSock || typeof img?.data_base64 !== 'string') continue;
+      const sent = await activeSock.sendMessage(sendChatId, {
+        image: Buffer.from(img.data_base64, 'base64'),
+        mimetype: img.mime_type || 'image/jpeg',
+        ...(prefix ? { caption: prefix.trim() } : {}),
+      });
+      if (sent?.key?.id) {
+        recentlySentIds.add(sent.key.id); // never read back as a new photo from the owner
+        agentRoutes.rememberMessageTarget(sent.key.id, target);
+      }
+    }
   }
 
   function resolveNumberedQuestionReply(canonicalChatId, text) {
@@ -452,21 +465,24 @@ export function createWhatsAppController({ dataDir, apiClient, channelsToken, on
     }
   }
 
-  async function runAgentTurn({ sendChatId, canonicalChatId, senderId, isSelfChat, route, body, introHeader = '', via = 'sticky', forcePrefix = false }) {
+  async function runAgentTurn({ sendChatId, canonicalChatId, senderId, isSelfChat, route, body, introHeader = '', via = 'sticky', forcePrefix = false, media = null }) {
     if (!sock) return;
     const stopTyping = startTypingKeepAlive(sendChatId);
     try {
       const epoch = agentRoutes.getEpoch(canonicalChatId, route.agent_id);
-      const payload = { agent_id: route.agent_id, sender_id: senderId, text: body };
+      const payload = { agent_id: route.agent_id, sender_id: senderId, text: body || '' };
+      if (media) payload.image = await downloadInboundImage(media.msg);
       if (epoch) payload.session_epoch = epoch;
       const res = await apiClient.agentMessage(payload);
+      const images = Array.isArray(res.images) ? res.images : [];
+      const replyText = res.reply || (images.length ? '' : '…');
       await sendAgentReply(
         sendChatId,
         canonicalChatId,
         route,
-        `${introHeader}${res.reply || '…'}`,
+        replyText || introHeader ? `${introHeader}${replyText}` : '',
         isSelfChat,
-        { forcePrefix }
+        { forcePrefix, images }
       );
     } catch (err) {
       if (err?.status === 404 || err?.status === 409) {
@@ -488,13 +504,29 @@ export function createWhatsAppController({ dataDir, apiClient, channelsToken, on
     }
   }
 
+  /** Downloads a received photo for the agent: {mime_type, data_base64}. */
+  async function downloadInboundImage(msg) {
+    const buf = await downloadMediaMessage(msg, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage });
+    if (!buf?.length) throw new Error('This photo could not be downloaded. Send it again.');
+    if (buf.length > MAX_INBOUND_IMAGE_BYTES) throw new Error('This photo is too large (4 MB max).');
+    const im = msg.message?.imageMessage
+      || msg.message?.ephemeralMessage?.message?.imageMessage
+      || msg.message?.viewOnceMessage?.message?.imageMessage
+      || msg.message?.viewOnceMessageV2?.message?.imageMessage;
+    const mime = String(im?.mimetype || 'image/jpeg').split(';')[0].trim().toLowerCase();
+    return { mime_type: mime, data_base64: buf.toString('base64') };
+  }
+
   /**
    * Routes one inbound message in a fast serialized per-chat lane, then dispatches the slow
    * LLM turn onto an isolated per-(canonicalChatId, targetKey) lane so talking to multiple
    * agents (and Agent Father) happens concurrently with zero cross-talk or head-of-line blocking.
    */
-  function dispatchInboundMessage({ sendChatId, altChatId, senderId, isSelfChat, text, quotedId, pushName, canUseAgentFather }) {
+  function dispatchInboundMessage({ sendChatId, altChatId, senderId, isSelfChat, text, quotedId, pushName, canUseAgentFather, imageMsg = null }) {
     const { canonicalChatId, canonicalSenderId } = canonicalize(sendChatId, altChatId, senderId);
+    // A photo goes to the agent with its caption (downloaded only when an agent takes the turn).
+    const media = imageMsg ? { msg: imageMsg } : null;
+    const photoOnly = Boolean(media) && !text;
     const runTarget = (targetKey, fn) => {
       workQueue.enqueueTarget(canonicalChatId, targetKey, fn);
     };
@@ -663,7 +695,7 @@ export function createWhatsAppController({ dataDir, apiClient, channelsToken, on
               try {
                 const readyRoute = await resolveCodeWithRetry(explicitCode, sendChatId);
                 agentRoutes.set(canonicalChatId, readyRoute);
-                if (!body) {
+                if (!body && !media) {
                   await sendAgentReply(
                     sendChatId,
                     canonicalChatId,
@@ -684,6 +716,7 @@ export function createWhatsAppController({ dataDir, apiClient, channelsToken, on
                   introHeader: `💬 _Connected to *${readyRoute.name}* (send *exit* to leave)_\n\n`,
                   via: 'code',
                   forcePrefix: true,
+                  media,
                 });
               } catch (retryErr) {
                 if (!isSelfChat) setBoundedMap(failedCodeChats, canonicalChatId, Date.now(), 500);
@@ -703,7 +736,7 @@ export function createWhatsAppController({ dataDir, apiClient, channelsToken, on
         const switched = !current || current.agent_id !== route.agent_id;
         agentRoutes.set(canonicalChatId, route);
         agentRoutes.recordTarget(canonicalChatId, `agent:${route.agent_id}`);
-        if (!body) {
+        if (!body && !media) {
           if (switched) {
             runTarget(`agent:${route.agent_id}`, () => sendAgentReply(
               sendChatId,
@@ -727,6 +760,7 @@ export function createWhatsAppController({ dataDir, apiClient, channelsToken, on
           introHeader,
           via: 'code',
           forcePrefix: switched,
+          media,
         }));
         return;
       }
@@ -785,6 +819,7 @@ export function createWhatsAppController({ dataDir, apiClient, channelsToken, on
             body: mention.rest,
             via: 'mention',
             forcePrefix: true,
+            media,
           }));
           return;
         }
@@ -804,7 +839,15 @@ export function createWhatsAppController({ dataDir, apiClient, channelsToken, on
           body: text,
           via: 'quote',
           forcePrefix: true,
+          media,
         }));
+        return;
+      }
+      if (photoOnly && (quotedTarget?.kind === 'af' || !current)) {
+        // Agent Father on WhatsApp reads text only; a photo is for an agent.
+        if (canUseAgentFather || current) {
+          runTarget('sys', () => sendWhatsAppReply(sendChatId, canonicalChatId, '📷 Photos are read by agents: open an agent link (#code) first, then send the photo.', isSelfChat));
+        }
         return;
       }
       if (quotedTarget?.kind === 'af' && canUseAgentFather) {
@@ -831,6 +874,7 @@ export function createWhatsAppController({ dataDir, apiClient, channelsToken, on
           route: current,
           body: text,
           via: 'sticky',
+          media,
         }));
         return;
       }
@@ -1101,6 +1145,7 @@ export function createWhatsAppController({ dataDir, apiClient, channelsToken, on
             quotedId: c.quotedId || null,
             pushName: msg.pushName || '',
             canUseAgentFather: false,
+            imageMsg: c.hasImage ? msg : null,
           });
           continue;
         }
@@ -1129,6 +1174,7 @@ export function createWhatsAppController({ dataDir, apiClient, channelsToken, on
           quotedId: decision.quotedId || null,
           pushName: msg.pushName || '',
           canUseAgentFather: true,
+          imageMsg: decision.hasImage ? msg : null,
         });
       }
     });

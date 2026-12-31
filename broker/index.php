@@ -513,10 +513,11 @@ if ($route('GET', '/agentfather/activity')) {
 if ($route('POST', '/agents/([0-9a-f-]+)/message')) {
     $id = agent_id($m[1]);
     [$cname] = names($id);
-    $b = body();
+    $b = body(6 * 1024 * 1024); // room for one 4 MB photo in base64
     $text = $b['text'] ?? null;
     $session = $b['session'] ?? 'office';
     $ragContext = isset($b['rag_context']) && is_string($b['rag_context']) ? mb_substr(trim($b['rag_context']), 0, 7500) : null;
+    $image = agent_image_input($b['image'] ?? null);
     if (!is_string($text) || trim($text) === '' || mb_strlen($text) > 8000 || str_starts_with(ltrim($text), '/')
         || !is_string($session) || !preg_match('/^[a-z0-9-]{1,40}$/', $session)) {
         fail(422, 'Invalid message');
@@ -527,13 +528,13 @@ if ($route('POST', '/agents/([0-9a-f-]+)/message')) {
     }
     try {
         $isSleepEntrypoint = ($c['Config']['Entrypoint'][0] ?? '') === 'sleep';
-        $reply = message_agent($cname, $c['Config']['Labels']['af.runtime'] ?? 'openclaw', trim($text), $c['Config']['User'] ?: '1000:1000', null, $session, $ragContext, $isSleepEntrypoint);
+        $res = message_agent_full($cname, $c['Config']['Labels']['af.runtime'] ?? 'openclaw', trim($text), $c['Config']['User'] ?: '1000:1000', null, $session, $ragContext, $isSleepEntrypoint, $image);
     } catch (RuntimeException $e) {
         logline("office message to agent $id failed");
         fail(502, 'The agent could not answer right now.');
     }
     logline("office message answered by agent $id");
-    out(['reply' => $reply]);
+    out(['reply' => $res['reply'], 'images' => $res['images']]);
 }
 
 // Applies a verified fine-tuning package live: rewrites the instructions file section and, for Hermes,
