@@ -7,7 +7,9 @@ model from RAM after an idle period (EMBEDDING_IDLE_UNLOAD_SECONDS, default
 baked into the image at build time so loading never needs network.
 """
 import gc
+import math
 import os
+import re
 import threading
 import time
 
@@ -24,11 +26,26 @@ CACHE_DIR = os.environ.get("FASTEMBED_CACHE", "/app/fastembed_cache")
 # forever on idle low-RAM servers (respects PR #48 tuning; set 0 to keep warm 24/7).
 IDLE_UNLOAD_SECONDS = max(0, int(os.environ.get("EMBEDDING_IDLE_UNLOAD_SECONDS", "900")))
 PRELOAD_ON_STARTUP = os.environ.get("EMBEDDING_PRELOAD", "0").strip().lower() not in ("0", "false", "no")
+EMBED_THREADS = max(1, int(os.environ.get("EMBEDDING_THREADS", "2")))
+MAX_TEXT_CHARS = 4000
 
 _lock = threading.Lock()
 _model: TextEmbedding | None = None
 _dim: int | None = None
 _last_used_at: float = 0.0
+_WS_RE = re.compile(r"[ \t]+")
+
+
+def _clean_input(text: str) -> str:
+    cleaned = _WS_RE.sub(" ", str(text or "").replace("\r\n", "\n").replace("\r", "\n")).strip()
+    return cleaned[:MAX_TEXT_CHARS] if cleaned else " "
+
+
+def _l2_normalize(vec: list[float]) -> list[float]:
+    norm = math.sqrt(sum(x * x for x in vec))
+    if norm <= 1e-12:
+        return vec
+    return [x / norm for x in vec]
 
 
 def _get_model() -> tuple[TextEmbedding, int]:
@@ -36,7 +53,10 @@ def _get_model() -> tuple[TextEmbedding, int]:
     global _model, _dim, _last_used_at
     with _lock:
         if _model is None or _dim is None:
-            model = TextEmbedding(model_name=MODEL_NAME, cache_dir=CACHE_DIR)
+            try:
+                model = TextEmbedding(model_name=MODEL_NAME, cache_dir=CACHE_DIR, threads=EMBED_THREADS)
+            except TypeError:
+                model = TextEmbedding(model_name=MODEL_NAME, cache_dir=CACHE_DIR)
             _dim = len(next(iter(model.embed(["dimension probe"]))))
             _model = model
         _last_used_at = time.monotonic()
@@ -72,18 +92,25 @@ class EmbedRequest(BaseModel):
 
 @app.get("/health")
 def health() -> dict:
-    return {"ok": True, "loaded": _model is not None, "dim": _dim, "model": MODEL_NAME}
+    return {
+        "ok": True,
+        "loaded": _model is not None,
+        "dim": _dim,
+        "model": MODEL_NAME,
+        "max_chars": MAX_TEXT_CHARS,
+        "idle_unload_seconds": IDLE_UNLOAD_SECONDS,
+    }
 
 
 @app.post("/embed")
 def embed(req: EmbedRequest) -> dict:
-    texts = [str(t)[:4000] for t in req.texts[:256]]
+    texts = [_clean_input(t) for t in req.texts[:256]]
     if not texts:
         raise HTTPException(status_code=422, detail="texts required")
     model, dim = _get_model()
     with _lock:
         global _last_used_at
-        vectors = [v.tolist() for v in model.embed(texts)]
+        vectors = [_l2_normalize(v.tolist()) for v in model.embed(texts, batch_size=32)]
         _last_used_at = time.monotonic()
     if len(vectors) != len(texts):
         raise HTTPException(status_code=500, detail="embedding count mismatch")

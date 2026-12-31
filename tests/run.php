@@ -2655,7 +2655,7 @@ test('shared memory async engine: Arabic normalization, per-circle dedup, parall
                 ['id' => $a2, 'name' => 'Sam', 'job' => 'Support', 'channel_account' => '', 'state' => 'active', 'knowledge_hash' => ''],
             ]];
         }
-        if (str_starts_with($sql, 'SELECT id, agent_id, circle_id, title, filename, content, chars, created_at FROM knowledge_docs')) {
+        if (str_starts_with($sql, 'SELECT id, agent_id, circle_id, title, filename, content, chars')) {
             return ['rows' => [
                 ['id' => 'd1', 'agent_id' => $a2, 'circle_id' => null, 'title' => 'سياسة الاسترجاع', 'filename' => '', 'content' => 'يُمكن استرجاع المنتج خلال 14 يومًا بدون رسوم', 'chars' => 45, 'created_at' => '2026-01-01'],
             ]];
@@ -3118,10 +3118,10 @@ test('fine tuning API: draft runs, documents, edit guards, training queue and ov
         if (str_starts_with($sql, 'SELECT id, title, filename, content, chars FROM fine_tune_docs WHERE run_id=? AND tenant_id=?')) {
             return ['rows' => array_values(array_filter($docs, fn($d) => $d['run_id'] === $p[0] && $d['tenant_id'] === $p[1]))];
         }
-        if (str_starts_with($sql, 'SELECT id, title, filename, chars, content_hash, created_at FROM fine_tune_docs WHERE run_id=? AND tenant_id=?')) {
+        if (str_starts_with($sql, 'SELECT id, title, filename, chars, content_hash') && str_contains($sql, 'WHERE run_id=? AND tenant_id=?')) {
             return ['rows' => array_values(array_filter($docs, fn($d) => $d['run_id'] === $p[0] && $d['tenant_id'] === $p[1]))];
         }
-        if (str_starts_with($sql, 'SELECT id, title, filename, chars, content_hash, created_at FROM fine_tune_docs WHERE id=?')) {
+        if (str_starts_with($sql, 'SELECT id, title, filename, chars, content_hash') && str_contains($sql, 'WHERE id=?')) {
             return ['rows' => isset($docs[$p[0]]) ? [$docs[$p[0]]] : []];
         }
         if (str_starts_with($sql, 'SELECT id FROM fine_tune_docs WHERE id=? AND run_id=? AND tenant_id=?')) {
@@ -3160,7 +3160,7 @@ test('fine tuning API: draft runs, documents, edit guards, training queue and ov
             $runs[$p[0]]['manifest_hash'] = '';
             return ['rows' => []];
         }
-        if (str_starts_with($sql, 'SELECT id, title, filename, chars, content_hash, created_at FROM fine_tune_docs')) {
+        if (str_starts_with($sql, 'SELECT id, title, filename, chars, content_hash') && str_contains($sql, 'FROM fine_tune_docs')) {
             return ['rows' => []];
         }
         if (str_starts_with($sql, 'SELECT key, label, status, detail, progress, duration_ms FROM fine_tune_steps')) {
@@ -3336,7 +3336,7 @@ test('fine tuning API: retrieval, live verification/ask, and apply live vs pendi
         if (str_starts_with($sql, 'SELECT * FROM fine_tune_runs WHERE id=? AND tenant_id=?')) {
             return ['rows' => $run['tenant_id'] === $p[1] ? [$run] : []];
         }
-        if (str_starts_with($sql, 'SELECT id, run_id, agent_id, doc_id, seq, title, filename, content, tokens, content_hash, dense_indexed')) {
+        if (str_starts_with($sql, 'SELECT id, run_id, agent_id, doc_id, seq, title, filename, section_path, content, tokens')) {
             return ['rows' => [$chunkRow]];
         }
         if (str_starts_with($sql, "SELECT id, kind, question, expected, evidence FROM fine_tune_checks")) {
@@ -3790,7 +3790,7 @@ test('fine tuning pro upgrades: manifest parity, truncation stats, dense-before-
         if (str_starts_with($sql, 'SELECT * FROM fine_tune_runs WHERE id=?')) {
             return ['rows' => [['id' => $rid, 'tenant_id' => $tid, 'agent_id' => $aid, 'status' => 'completed']]];
         }
-        if (str_starts_with($sql, 'SELECT id, title, filename, content, chars FROM fine_tune_docs WHERE id=?')) {
+        if (str_starts_with($sql, 'SELECT id, title, filename, content, chars') && str_contains($sql, 'FROM fine_tune_docs WHERE id=?')) {
             return ['rows' => [['id' => $did, 'title' => 'Refund Guide', 'filename' => 'refund.md', 'content' => 'Full refund in 14 days.', 'chars' => 23]]];
         }
         if (str_starts_with($sql, 'SELECT id, agent_id, circle_id, title, filename, chars, created_at FROM knowledge_docs WHERE tenant_id=? AND agent_id=? AND lower(title)=lower(?)')) {
@@ -4241,13 +4241,13 @@ test('RAG immediate awareness, unpublished exclusion, Agent Father permissions, 
         if (str_contains($sql, 'SELECT DISTINCT title FROM fine_tune_chunks')) {
             return ['rows' => [['title' => 'Hotel Rates'], ['title' => 'FAQ']]];
         }
-        if (str_starts_with($sql, 'SELECT id, run_id, agent_id, doc_id, seq, title, filename, content, tokens, content_hash, dense_indexed')) {
+        if (str_starts_with($sql, 'SELECT id, run_id, agent_id, doc_id, seq, title, filename, section_path, content, tokens')) {
             return ['rows' => $chunks];
         }
         if (str_starts_with($sql, "SELECT id, name, job, channel_account, state, knowledge_hash FROM agents")) {
             return ['rows' => [['id' => $aid, 'name' => 'Nour', 'job' => 'Concierge', 'channel_account' => '', 'state' => 'active', 'knowledge_hash' => '']]];
         }
-        if (str_starts_with($sql, 'SELECT id, agent_id, circle_id, title, filename, content, chars, created_at FROM knowledge_docs')) {
+        if (str_starts_with($sql, 'SELECT id, agent_id, circle_id, title, filename, content, chars')) {
             return ['rows' => [['id' => 'k1', 'agent_id' => $aid, 'circle_id' => null, 'title' => 'Shuttle Schedule',
                 'filename' => 'shuttle.txt', 'content' => 'Airport shuttle leaves every 30 minutes from Terminal 1.', 'chars' => 58, 'created_at' => '2026-12-29']]];
         }
@@ -4441,6 +4441,219 @@ test('WhatsApp latency optimizations and warm Hermes RAG isolation stay safe', f
         $err = $e->getMessage();
     }
     assert_true(str_contains($err, 'Unsupported voice transcription provider'));
+});
+
+test('doc2md: universal Markdown conversion (TXT, HTML, DOCX, PPTX+notes, XLSX, CSV, JSON, RTF-AR, EML, IPYNB, SRT, ZIP) + service contract', function () {
+    // Plain text auto-structuring
+    $txt = doc2md_php_convert('pricing.txt', "PRICING\n\nFeatures:\n• Fast support\n• 24/7 chat\n\nPlan\tPrice\nBasic\t100 EGP\nPro\t250 EGP");
+    assert_eq('pricing.md', $txt['markdown_filename']);
+    assert_eq('txt', $txt['source_format']);
+    assert_true(str_starts_with($txt['markdown'], "---\n"), 'YAML frontmatter generated');
+    assert_true(str_contains($txt['body_markdown'], '## Pricing'), 'ALL-CAPS heading promoted');
+    assert_true(str_contains($txt['body_markdown'], '### Features'), 'colon label promoted');
+    assert_true(str_contains($txt['body_markdown'], '- Fast support'), 'bullet normalized');
+    assert_true(str_contains($txt['body_markdown'], '| Plan | Price |'), 'tab block converted to Markdown table');
+
+    // HTML tables + headings + links
+    $html = doc2md_php_convert('guide.html', '<html><head><title>FAQ Guide</title></head><body><h1>Refunds</h1><p>Read <a href="https://example.com">terms</a>.</p><table><tr><th>Days</th><th>Fee</th></tr><tr><td>14</td><td>0</td></tr></table></body></html>');
+    assert_true(str_contains($html['body_markdown'], '# Refunds'));
+    assert_true(str_contains($html['body_markdown'], '[terms](https://example.com)'));
+    assert_true(str_contains($html['body_markdown'], '| Days | Fee |'));
+
+    // DOCX with headings, bold, tables, footnotes
+    $docx = test_zip([
+        'word/document.xml' => '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>'
+            . '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Hotel Policy</w:t></w:r></w:p>'
+            . '<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Important:</w:t></w:r><w:r><w:t> Check-in at 14:00.</w:t></w:r></w:p>'
+            . '<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Room</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Rate</w:t></w:r></w:p></w:tc></w:tr>'
+            . '<w:tr><w:tc><w:p><w:r><w:t>Deluxe</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>150 USD</w:t></w:r></w:p></w:tc></w:tr></w:tbl>'
+            . '</w:body></w:document>',
+        'word/footnotes.xml' => '<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:footnote w:id="1"><w:p><w:r><w:t>Taxes included.</w:t></w:r></w:p></w:footnote></w:footnotes>',
+    ]);
+    $dRes = doc2md_php_convert('policy.docx', $docx);
+    assert_true(str_contains($dRes['body_markdown'], '# Hotel Policy'));
+    assert_true(str_contains($dRes['body_markdown'], '**Important:**'));
+    assert_true(str_contains($dRes['body_markdown'], '| Room | Rate |'));
+    assert_true(str_contains($dRes['body_markdown'], '## Footnotes'));
+    assert_eq(1, $dRes['meta']['tables']);
+
+    // PPTX with slide titles + speaker notes + tables
+    $pptx = test_zip([
+        'ppt/slides/slide1.xml' => '<p:sld><a:p><a:r><a:t>Overview</a:t></a:r></a:p><a:p><a:r><a:t>Point A</a:t></a:r></a:p></p:sld>',
+        'ppt/notesSlides/notesSlide1.xml' => '<p:notes><a:p><a:r><a:t>Mention 10% early bird discount.</a:t></a:r></a:p></p:notes>',
+    ]);
+    $pRes = doc2md_php_convert('deck.pptx', $pptx);
+    assert_true(str_contains($pRes['body_markdown'], '## Slide 1: Overview'));
+    assert_true(str_contains($pRes['body_markdown'], '- Point A'));
+    assert_true(str_contains($pRes['body_markdown'], '### Speaker Notes'));
+    assert_true(str_contains($pRes['body_markdown'], 'early bird discount'));
+
+    // XLSX -> Markdown table
+    $xlsx = test_zip([
+        'xl/workbook.xml' => '<workbook><sheets><sheet name="Rates" sheetId="1"/></sheets></workbook>',
+        'xl/sharedStrings.xml' => '<sst><si><t>Item</t></si><si><t>Price</t></si><si><t>Coffee</t></si></sst>',
+        'xl/worksheets/sheet1.xml' => '<worksheet><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row><row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2"><v>45</v></c></row></sheetData></worksheet>',
+    ]);
+    $xRes = doc2md_php_convert('rates.xlsx', $xlsx);
+    assert_true(str_contains($xRes['body_markdown'], '## Sheet: Rates'));
+    assert_true(str_contains($xRes['body_markdown'], '| Item | Price |'));
+    assert_true(str_contains($xRes['body_markdown'], '| Coffee | 45 |'));
+
+    // CSV semicolon auto-detect, JSON array -> table, RTF Arabic escape, EML, IPYNB, SRT, ZIP
+    $csv = doc2md_php_convert('items.csv', "Name;Cost\nBook;120\nPen;15");
+    assert_true(str_contains($csv['body_markdown'], '| Name | Cost |'));
+    $json = doc2md_php_convert('plans.json', json_encode([['plan' => 'Starter', 'price' => 29], ['plan' => 'Team', 'price' => 99]]));
+    assert_true(str_contains($json['body_markdown'], '| plan | price |'));
+    $rtf = doc2md_php_convert('ar.rtf', '{\rtf1\ansi\ansicpg1256 {\fonttbl} \u1605?\u1585?\u1581?\u1576?\u1575?}');
+    assert_true(str_contains($rtf['body_markdown'], 'مرحبا'));
+    assert_eq('ar', $rtf['language']);
+    $eml = doc2md_php_convert('notice.eml', "From: team@example.com\nSubject: Closure Notice\n\nWe are closed Friday.");
+    assert_true(str_contains($eml['body_markdown'], '# Closure Notice') && str_contains($eml['body_markdown'], 'team@example.com'));
+    $nb = doc2md_php_convert('demo.ipynb', json_encode(['cells' => [['cell_type' => 'markdown', 'source' => ['## Intro']], ['cell_type' => 'code', 'source' => ['print(42)']]]]));
+    assert_true(str_contains($nb['body_markdown'], '## Intro') && str_contains($nb['body_markdown'], "```python\nprint(42)"));
+    $srt = doc2md_php_convert('call.srt', "1\n00:01:05,000 --> 00:01:08,000\nWelcome everyone.\n");
+    assert_true(str_contains($srt['body_markdown'], '### [00:01]') && str_contains($srt['body_markdown'], 'Welcome everyone.'));
+    $zip = test_zip(['hello.txt' => 'Hello inside archive', 'data.csv' => "A,B\n1,2"]);
+    $zRes = doc2md_php_convert('bundle.zip', $zip);
+    assert_true(str_contains($zRes['body_markdown'], '## File: hello.txt') && str_contains($zRes['body_markdown'], '| A | B |'));
+
+    // Service mock: 200 passthrough, 422 propagated, 500 falls back to PHP converter
+    set_doc2md_handler(fn($p) => [200, ['title' => 'Mocked', 'filename' => $p['filename'], 'markdown_filename' => 'mock.md', 'source_format' => 'pdf', 'engine' => 'doc2md:pymupdf4llm', 'language' => 'en', 'word_count' => 3, 'char_count' => 20, 'markdown' => "# Mocked\n\nClean MD", 'body_markdown' => "# Mocked\n\nClean MD", 'warnings' => [], 'meta' => ['pages' => 2]]]);
+    try {
+        $svc = doc2md_convert('report.pdf', '%PDF-1.4 mock');
+        assert_eq('doc2md:pymupdf4llm', $svc['engine']);
+        assert_eq(2, $svc['meta']['pages']);
+        set_doc2md_handler(fn() => [422, ['detail' => 'Password protected']]);
+        assert_throws(HttpError::class, fn() => doc2md_convert('enc.pdf', '%PDF-1.4'), 422);
+        set_doc2md_handler(fn() => [500, ['detail' => 'down']]);
+        $fb = doc2md_convert('note.txt', 'Fallback works');
+        assert_eq('php-fallback:txt', $fb['engine']);
+    } finally {
+        set_doc2md_handler(null);
+    }
+    assert_throws(HttpError::class, fn() => doc2md_convert('bad.exe', 'MZ'), 422);
+});
+
+test('Markdown-aware RAG chunker, Arabic-Indic digits, cross-lingual reranking, and diversity selection', function () {
+    // Arabic-Indic digits normalized so ١٥٠٠ matches 1500
+    assert_eq('سعر الغرفه 1500 جنيه', fine_tune_normalize('سعر الغرفة ١٥٠٠ جنيه'));
+    assert_eq('1500', knowledge_normalize_text('١٥٠٠'));
+    assert_true(fine_tune_is_abstain('مش موجود في الملفات'));
+
+    // Frontmatter stripped, section_path breadcrumb tracked, Markdown tables preserved with repeated headers!
+    $tableRows = ['| Service | Price |', '| --- | --- |'];
+    for ($i = 1; $i <= 30; $i++) {
+        $tableRows[] = "| Package Number {$i} Description | " . ($i * 100) . ' EGP |';
+    }
+    $md = "---\ntitle: \"Catalog\"\nsource_format: \"pdf\"\n---\n\n# Catalog\n\n## Pricing\n\n" . implode("\n", $tableRows) . "\n\n## Code Example\n\n```python\ndef hello():\n    return 42\n```";
+    $chunks = fine_tune_chunk_document(['title' => 'Catalog', 'content' => $md], 350, 60);
+    assert_true(count($chunks) >= 3, 'large table splits across multiple chunks');
+    assert_true(!str_contains($chunks[0]['content'], 'source_format:'), 'YAML frontmatter stripped from chunks');
+    $tableChunks = array_values(array_filter($chunks, fn($c) => str_contains($c['content'], '| Service | Price |')));
+    assert_true(count($tableChunks) >= 2, 'table header row repeated on every continuation chunk');
+    assert_eq('Catalog > Pricing', $tableChunks[0]['section_path']);
+    $codeChunks = array_values(array_filter($chunks, fn($c) => str_contains($c['content'], '```python')));
+    assert_true($codeChunks !== [] && str_contains($codeChunks[0]['content'], 'return 42'), 'fenced code block stays intact');
+
+    // Context builder includes section_path breadcrumb
+    $ctx = fine_tune_build_context([['title' => 'Catalog', 'section_path' => 'Catalog > Pricing', 'seq' => 2, 'content' => 'Deluxe 1500 EGP']]);
+    assert_true(str_contains($ctx, 'Catalog · Catalog > Pricing · chunk #2'));
+
+    // Cross-lingual dense hit ranks above weak lexical-only hit
+    $reranked = fine_tune_rerank_candidates([
+        ['seq' => 1, 'rrf' => 0.016, 'bm25' => 0.0, 'tfidf' => 0.0, 'dense' => 0.90, 'title_match' => false, 'section_match' => false],
+        ['seq' => 2, 'rrf' => 0.032, 'bm25' => 1.0, 'tfidf' => 0.08, 'dense' => 0.05, 'title_match' => false, 'section_match' => false],
+    ]);
+    assert_eq(1, $reranked[0]['seq'], 'strong semantic cross-lingual match beats weak keyword hit');
+
+    // Manifest compiler selects round-robin across documents when chunks exceed 120
+    $manyChunks = [];
+    for ($i = 1; $i <= 100; $i++) {
+        $manyChunks[] = ['seq' => $i, 'title' => 'Doc A', 'content' => "Alpha item $i", 'tokens' => ['alpha']];
+    }
+    for ($i = 101; $i <= 200; $i++) {
+        $manyChunks[] = ['seq' => $i, 'title' => 'Doc B', 'content' => "Beta item $i", 'tokens' => ['beta']];
+    }
+    $compiled = fine_tune_compile_manifest(['id' => 'r-div'], [], $manyChunks, 90);
+    $titles = array_unique(array_column($compiled['chunks'], 'title'));
+    assert_eq(120, count($compiled['chunks']));
+    assert_true(in_array('Doc A', $titles, true) && in_array('Doc B', $titles, true), 'both docs represented in 120-chunk runtime cache');
+});
+
+test('Hermes v1.1.2 upgrade, Agent Father fixes, multimodal images, RAG MCP tools, and AI polish', function () {
+    // Hermes config version 61, v1.1.2 toolsets, chained voice mode
+    $afCfg = af_hermes_config('openai', 'gpt-4.1', 'http://api:8000/internal/mcp');
+    assert_true(str_contains($afCfg, '_config_version: 61'));
+    assert_true(str_contains($afCfg, "voice:\n  voice_chat_mode: chained"));
+    assert_true(!str_contains($afCfg, 'yuanbao'), 'legacy yuanbao removed');
+    assert_true(str_contains($afCfg, 'desktop_ui') && str_contains($afCfg, 'spotify'));
+    assert_true(!in_array('yuanbao', HERMES_TOOLSETS, true) && in_array('bot_room', HERMES_TOOLSETS, true));
+
+    // OpenAI multimodal image payload shape for Hermes v1.1.2 api_server.py
+    $textOnly = af_hermes_message_payload('Hello');
+    assert_eq(['message' => 'Hello'], $textOnly);
+    $withImg = af_hermes_message_payload('Describe this', [['name' => 'a.png', 'mime_type' => 'image/png', 'data_base64' => 'AAAA']]);
+    assert_true(is_array($withImg['message']));
+    assert_eq('text', $withImg['message'][0]['type']);
+    assert_eq('image_url', $withImg['message'][1]['type']);
+    assert_eq('data:image/png;base64,AAAA', $withImg['message'][1]['image_url']['url']);
+
+    // Expanded tool status labels
+    assert_eq('Searching RAG knowledge', af_tool_status_label('mcp__agent_factory__search_agent_rag'));
+    assert_eq('Checking RAG status', af_tool_status_label('get_rag_status'));
+    assert_eq('Checking providers', af_tool_status_label('list_connected_providers'));
+    assert_eq('Checking team members', af_tool_status_label('list_team'));
+
+    // New read-only MCP tools present
+    $toolNames = array_column(af_mcp_tools(), 'name');
+    assert_true(in_array('get_rag_status', $toolNames, true) && in_array('search_agent_rag', $toolNames, true));
+
+    // af_update_proposal enforces validate_config bounds (no oversized edits that break Approve & Apply)
+    $pid = '11111111-1111-4111-8111-111111111199';
+    $tid = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    $uid = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    set_pdo(new MockPdo(function (string $sql) use ($pid, $tid, $uid): array {
+        if (str_starts_with($sql, 'SELECT * FROM agentfather_proposals WHERE id=?')) {
+            return ['rows' => [['id' => $pid, 'tenant_id' => $tid, 'user_id' => $uid, 'status' => 'pending', 'action_type' => 'create', 'payload' => json_encode(['config' => ['name' => 'Nova']])]]];
+        }
+        return ['rows' => []];
+    }));
+    assert_throws(HttpError::class, fn() => af_update_proposal($pid, ['id' => $uid, 'tenant_id' => $tid], ['name' => str_repeat('A', 45)]), 422);
+    assert_throws(HttpError::class, fn() => af_update_proposal($pid, ['id' => $uid, 'tenant_id' => $tid], ['instructions' => str_repeat('x', 4500)]), 422);
+
+    // broker af_markdown_polish uses Agent Father's key, strips outer ```markdown fence, redacts secrets
+    $dir = sys_get_temp_dir() . '/af-polish-' . bin2hex(random_bytes(4));
+    mkdir($dir, 0700, true);
+    try {
+        assert_throws(HttpError::class, fn() => af_markdown_polish(['title' => 'T', 'markdown' => 'Hello'], $dir, ''), 409);
+        $openaiKey = 'sk-proj-' . str_repeat('p', 28);
+        file_put_contents(af_provider_file($dir, ''), json_encode(['provider' => 'openai', 'model' => 'gpt-4.1', 'kind' => 'api_key', 'value' => $openaiKey]));
+        chmod(af_provider_file($dir, ''), 0600);
+        $polished = af_markdown_polish(['title' => 'Doc', 'markdown' => 'raw text'], $dir, '', function (string $prov, string $model, string $key) use ($openaiKey): array {
+            assert_eq('openai', $prov);
+            assert_eq($openaiKey, $key);
+            return [200, json_encode(['choices' => [['message' => ['content' => "```markdown\n# Doc\n\nClean $openaiKey\n```"]]]])];
+        });
+        assert_eq('openai', $polished['provider']);
+        assert_true(str_starts_with($polished['markdown'], '# Doc') && !str_contains($polished['markdown'], $openaiKey));
+    } finally {
+        array_map('unlink', glob("$dir/*") ?: []);
+        @rmdir($dir);
+    }
+
+    // broker voice_transcribe regression: falls back to Agent Father Groq key properly (previously passed 'groq' as $secretsDir!)
+    $vdir = sys_get_temp_dir() . '/af-vaf-' . bin2hex(random_bytes(4));
+    mkdir($vdir, 0700, true);
+    try {
+        $groqKey = 'gsk_' . str_repeat('z', 30);
+        file_put_contents(af_provider_file($vdir, ''), json_encode(['provider' => 'groq', 'model' => 'openai/gpt-oss-120b', 'kind' => 'api_key', 'value' => $groqKey]));
+        chmod(af_provider_file($vdir, ''), 0600);
+        $vRes = voice_transcribe(['audio_base64' => base64_encode('audio'), 'mime_type' => 'audio/ogg', 'provider' => 'groq'], $vdir, '', fn($p, $k) => [200, json_encode(['text' => "ok"])]);
+        assert_eq('groq', $vRes['provider']);
+    } finally {
+        array_map('unlink', glob("$vdir/*") ?: []);
+        @rmdir($vdir);
+    }
 });
 
 echo "\nSummary: $passed passed, $failed failed\n";

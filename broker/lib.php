@@ -58,18 +58,20 @@ const BROKER_WEAK_TOKENS = [
     'example',
 ];
 
-/** Hermes toolsets (from `hermes tools list --platform telegram` in the pinned image): all off. */
+/** Hermes toolsets (aligned with nousresearch/hermes-agent v1.1.2): default deny unless unlocked. */
 const HERMES_TOOLSETS = [
     'web', 'browser', 'terminal', 'file', 'code_execution', 'vision', 'video', 'image_gen',
     'video_gen', 'x_search', 'tts', 'stt', 'skills', 'todo', 'kanban', 'memory', 'context_engine', 'session_search',
-    'connections', 'clarify', 'delegation', 'cronjob', 'yuanbao', 'computer_use', 'discord', 'discord_admin', 'a2a',
+    'connections', 'clarify', 'delegation', 'cronjob', 'computer_use', 'discord', 'discord_admin', 'a2a',
+    'project', 'bot_room', 'desktop_ui', 'onboarding', 'catalog', 'spotify',
 ];
 
 /** Toolsets permanently disabled for the isolated Agent Father Hermes container (uses MCP + skills + memory). */
 const AF_DISABLED_TOOLSETS = [
     'web', 'browser', 'terminal', 'file', 'code_execution', 'vision', 'video', 'image_gen',
     'video_gen', 'x_search', 'tts', 'stt', 'kanban', 'connections', 'delegation', 'cronjob',
-    'yuanbao', 'computer_use', 'discord', 'discord_admin', 'a2a',
+    'computer_use', 'discord', 'discord_admin', 'a2a', 'project', 'bot_room', 'desktop_ui',
+    'onboarding', 'catalog', 'spotify',
 ];
 
 const SKILL_ID_RE = '/^[a-z0-9][a-z0-9\-]{1,49}$/';
@@ -775,6 +777,10 @@ _OVERVIEW_TERMS = {
 _TRANS = str.maketrans({
     "\u0623": "\u0627", "\u0625": "\u0627", "\u0622": "\u0627", "\u0671": "\u0627",
     "\u0649": "\u064a", "\u0626": "\u064a", "\u0624": "\u0648", "\u0629": "\u0647",
+    "\u0660": "0", "\u0661": "1", "\u0662": "2", "\u0663": "3", "\u0664": "4",
+    "\u0665": "5", "\u0666": "6", "\u0667": "7", "\u0668": "8", "\u0669": "9",
+    "\u06f0": "0", "\u06f1": "1", "\u06f2": "2", "\u06f3": "3", "\u06f4": "4",
+    "\u06f5": "5", "\u06f6": "6", "\u06f7": "7", "\u06f8": "8", "\u06f9": "9",
 })
 _DIACRITICS = re.compile("[\u064b-\u065f\u0670\u06d6-\u06ed\u0640]")
 _WORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
@@ -1664,7 +1670,7 @@ function hermes_config(array $m): string
     }
     $memOn = !empty($features['memory']) ? 'true' : 'false';
     $lines = [
-        '_config_version: 56',
+        '_config_version: 61',
         'model:',
         '  provider: ' . ($model['provider'] === 'groq' ? 'custom:groq' : $model['provider']),
         '  default: ' . $model['hermes'],
@@ -1675,6 +1681,8 @@ function hermes_config(array $m): string
         'memory:',
         "  memory_enabled: $memOn",
         "  user_profile_enabled: $memOn",
+        'voice:',
+        '  voice_chat_mode: chained',
         '',
     ];
     if (knowledge_prompt_limit($m) > 0) {
@@ -2754,7 +2762,7 @@ function af_hermes_config(string $provider, string $model, string $mcpUrl): stri
         default => $provider,
     };
     $lines = [
-        '_config_version: 56',
+        '_config_version: 61',
         'model:',
         '  provider: ' . $hermesProvider,
         '  default: ' . $model,
@@ -2782,12 +2790,14 @@ function af_hermes_config(string $provider, string $model, string $mcpUrl): stri
         'memory:',
         '  memory_enabled: true',
         '  user_profile_enabled: true',
+        'voice:',
+        '  voice_chat_mode: chained',
         'mcp_servers:',
         '  agent_factory:',
         "    url: $quotedUrl",
         '    headers:',
         '      X-MCP-Token: "${AGENT_FATHER_MCP_TOKEN}"',
-        '    timeout: 30',
+        '    timeout: 45',
         ''
     );
     return implode("\n", $lines);
@@ -2978,7 +2988,7 @@ ONLY when the user asks to **create, edit, or configure an Agent Factory agent**
    - **Never ask the user to paste a Telegram bot token in normal conversation.** `propose_create_agent` shows a secure confirmation prompt where the token goes straight to the secrets store.
 
 ## What You Can Do
-1. **Inspect & Audit**: `get_company_profile`, `list_agents`, `get_agent`, `get_agent_logs`, `list_connected_providers`, `list_skill_catalog`, `list_connected_apps`.
+1. **Inspect & Audit**: `get_company_profile`, `list_agents`, `get_agent`, `get_agent_logs`, `get_rag_status`, `search_agent_rag`, `list_connected_providers`, `list_skill_catalog`, `list_connected_apps`.
 2. **Create New Agents**: `propose_create_agent`.
 3. **Edit Existing Agents**: `propose_edit_agent` (name, job, instructions, prohibited tasks, model, runtime, allowed Telegram users).
 4. **Manage Skills**: `propose_manage_skills` (attach catalog skills or write custom `SKILL.md` skills, toggle, remove).
@@ -2996,8 +3006,8 @@ A company can have several people. A **manager** sees and manages every agent of
 
 ## Knowledge files, Fine Tuning (RAG), and circles
 Agents learn from files on the **Knowledge** page of the dashboard (PDF, Word, PowerPoint, Excel, text, CSV, or a written note): drag a file onto an agent to give it to that agent only. A manager can group agents into a **knowledge circle**: members learn the circle's shared files, can also share their own files with each other, and know their teammates (name, job, Telegram) so they send a person to the right colleague. After a change, the page shows **Teach them now**, which restarts the agents for a few seconds (conversations are kept).
-- **Fine Tuning / RAG**: Every agent also supports verified RAG training runs (Qdrant dense vectors + BM25 + TF-IDF + Arabic light-stemming) on the same page. As soon as a run finishes (or Knowledge docs are uploaded), the agent knows about it immediately on WhatsApp, the 3D office, live verification, and Telegram (once published live).
-- **`list_agents` and `get_agent` return a `rag` field** (`active`, `status`, `rag_mode`, `files`, `chunks`, `verification_score`, `pending_deploy`, `knowledge_docs`). Always inspect it when asked whether an agent is trained or has RAG data.
+- **Fine Tuning / RAG & Auto Markdown (`doc2md`)**: Every file uploaded on the Knowledge page or attached to chat (PDF including scanned PDFs via OCR EN/AR/FR, Word `.docx`/`.doc`, PowerPoint `.pptx`/`.ppt` + speaker notes, Excel `.xlsx`/`.xls`, ODF `.odt`/`.odp`/`.ods`, HTML, RTF, CSV/TSV, JSON/JSONL, XML/SVG, EPUB, EML/MBOX, IPYNB, SRT/VTT, images, ZIP, text, and code) is **automatically converted to structured Markdown (`.md`) with YAML frontmatter** before Markdown-aware chunking (preserving headings, breadcrumbs, and tables) and hybrid RAG indexing (`ft_chunks` + `kn_chunks` in Qdrant + BM25 + TF-IDF + Arabic light-stemming).
+- **`list_agents`, `get_agent`, and `get_rag_status` return RAG details** (`active`, `status`, `rag_mode`, `files`, `chunks`, `verification_score`, `pending_deploy`, `knowledge_docs`). Use `search_agent_rag` to inspect what an agent actually retrieves before advising the owner.
 - **No unwarranted refusals**: Whenever you create or edit an agent (`propose_create_agent` / `propose_edit_agent`), explicitly authorize it to share, summarize, explain, and quote facts from its attached RAG / Fine Tuning / Knowledge files clearly and professionally, and keep `prohibited_tasks` focused on real business/safety red lines (never vague blanket bans like "never share documents or data" that would block RAG answers).
 - When someone wants agents to "share knowledge", "work together" or "know the same things", explain circles and point to the Knowledge page. You cannot upload files yourself; ask them to drop the file there.
 - A circle can also have **Shared memory**: what one member learns while talking with people (things the team tells it, corrections, new prices…) is shared automatically and live with the other members, within a few minutes and without restarting them. Managers see and can forget each learned fact on the Knowledge page.
@@ -3275,8 +3285,11 @@ function voice_transcribe(array $input, string $secretsDir = SECRETS_DIR, string
         }
     }
 
-    $groqCred = provider_credential('groq', $secretsDir, $scope) ?? af_provider_credential('groq', $secretsDir, $scope);
-    $geminiCred = provider_credential('gemini', $secretsDir, $scope) ?? af_provider_credential('gemini', $secretsDir, $scope);
+    $afCred = af_provider_credential($secretsDir, $scope);
+    $groqCred = provider_credential('groq', $secretsDir, $scope)
+        ?? (($afCred !== null && $afCred['provider'] === 'groq') ? ['kind' => $afCred['kind'], 'value' => $afCred['value'], 'source' => $afCred['source']] : null);
+    $geminiCred = provider_credential('gemini', $secretsDir, $scope)
+        ?? (($afCred !== null && $afCred['provider'] === 'gemini') ? ['kind' => $afCred['kind'], 'value' => $afCred['value'], 'source' => $afCred['source']] : null);
     $chosen = match ($requested) {
         'groq' => $groqCred !== null ? 'groq' : fail(409, 'Groq API key is not connected in Model providers.'),
         'gemini' => $geminiCred !== null ? 'gemini' : fail(409, 'Gemini API key is not connected in Model providers.'),
@@ -3369,4 +3382,95 @@ function voice_transcribe(array $input, string $secretsDir = SECRETS_DIR, string
         }
     }
     return ['text' => broker_redact(trim($text)), 'provider' => 'gemini', 'model' => 'gemini-2.5-flash'];
+}
+
+/**
+ * Optional AI-assisted Markdown polishing using Agent Father's configured LLM provider key.
+ * Keys never leave broker. Strict anti-hallucination prompt keeps every number/price/table intact.
+ */
+function af_markdown_polish(array $input, string $secretsDir = SECRETS_DIR, string $scope = '', ?callable $transport = null): array
+{
+    $cred = af_provider_credential($secretsDir, $scope);
+    if ($cred === null) {
+        fail(409, 'Connect an Agent Father provider key in Model providers to enable AI Markdown polish.');
+    }
+    $title = trim((string)($input['title'] ?? 'Document'));
+    $markdown = trim((string)($input['markdown'] ?? ''));
+    if ($markdown === '') {
+        fail(422, 'Markdown content is required.');
+    }
+    if (mb_strlen($markdown) > 32000) {
+        $markdown = mb_substr($markdown, 0, 32000);
+    }
+    $sysPrompt = 'You are a strict Document-to-Markdown formatter. Reformat the provided document into clean, well-structured Markdown '
+        . 'preserving 100% of facts, numbers, prices, dates, tables, Arabic/English/French text, and URLs verbatim. '
+        . 'Do NOT summarize, omit, invent, translate, or alter any value. Fix broken line wraps, promote clear section headings (#, ##, ###), '
+        . 'normalize bullet lists and Markdown tables, and output ONLY the formatted Markdown with no preamble and no outer ```markdown fence.';
+    $userPrompt = "Document title: {$title}\n\n---\n\n{$markdown}";
+
+    $provider = $cred['provider'];
+    $model = $cred['model'];
+    $key = $cred['value'];
+    $kind = $cred['kind'];
+
+    if ($transport !== null) {
+        [$code, $respBody] = $transport($provider, $model, $key, $sysPrompt, $userPrompt);
+    } else {
+        [$url, $headers, $payload] = match ($provider) {
+            'anthropic' => [
+                'https://api.anthropic.com/v1/messages',
+                array_merge(
+                    ['Content-Type: application/json', 'anthropic-version: 2023-06-01'],
+                    $kind === 'oauth' ? ["Authorization: Bearer $key", 'anthropic-beta: oauth-2025-04-20'] : ["x-api-key: $key"]
+                ),
+                ['model' => $model, 'max_tokens' => 8192, 'temperature' => 0, 'system' => $sysPrompt, 'messages' => [['role' => 'user', 'content' => $userPrompt]]],
+            ],
+            'gemini' => [
+                'https://generativelanguage.googleapis.com/v1beta/models/' . rawurlencode($model) . ':generateContent',
+                ['Content-Type: application/json', "x-goog-api-key: $key"],
+                ['systemInstruction' => ['parts' => [['text' => $sysPrompt]]], 'contents' => [['role' => 'user', 'parts' => [['text' => $userPrompt]]]], 'generationConfig' => ['temperature' => 0]],
+            ],
+            'groq' => [
+                'https://api.groq.com/openai/v1/chat/completions',
+                ['Content-Type: application/json', "Authorization: Bearer $key"],
+                ['model' => $model, 'temperature' => 0, 'messages' => [['role' => 'system', 'content' => $sysPrompt], ['role' => 'user', 'content' => $userPrompt]]],
+            ],
+            default => [ // openai
+                'https://api.openai.com/v1/chat/completions',
+                ['Content-Type: application/json', "Authorization: Bearer $key"],
+                ['model' => $model, 'temperature' => 0, 'messages' => [['role' => 'system', 'content' => $sysPrompt], ['role' => 'user', 'content' => $userPrompt]]],
+            ],
+        };
+        $ch = curl_init($url);
+        curl_setopt_array($ch, [
+            CURLOPT_POST => true,
+            CURLOPT_HTTPHEADER => $headers,
+            CURLOPT_POSTFIELDS => json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_TIMEOUT => 80,
+            CURLOPT_CONNECTTIMEOUT => 8,
+        ]);
+        $respBody = (string)curl_exec($ch);
+        $code = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+        curl_close($ch);
+    }
+
+    if ($code < 200 || $code >= 300) {
+        fail($code === 401 || $code === 403 ? 422 : 502, 'AI Markdown polish failed on provider ' . $provider . '.');
+    }
+    $data = json_decode((string)$respBody, true);
+    $text = match ($provider) {
+        'anthropic' => implode('', array_map(fn($p) => is_string($p['text'] ?? null) ? $p['text'] : '', (array)($data['content'] ?? []))),
+        'gemini' => implode('', array_map(fn($p) => is_string($p['text'] ?? null) ? $p['text'] : '', (array)($data['candidates'][0]['content']['parts'] ?? []))),
+        default => (string)($data['choices'][0]['message']['content'] ?? ''),
+    };
+    $text = trim($text);
+    // Strip accidental outer ```markdown ... ``` wrapper
+    if (preg_match('/\A```(?:markdown|md)?\r?\n(.*)\r?\n```\z/s', $text, $wm)) {
+        $text = trim($wm[1]);
+    }
+    if ($text === '') {
+        fail(502, 'Provider returned empty polished Markdown.');
+    }
+    return ['markdown' => broker_redact($text), 'provider' => $provider, 'model' => $model];
 }

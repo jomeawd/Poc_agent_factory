@@ -498,7 +498,9 @@ function office_agentfather(array $u, int $after): array
         $u['tenant_id'],
         $u['id']
     );
-    $cur = q1('SELECT live, extract(epoch from checked_at)::bigint AS checked_at, error FROM agent_activity_cursor WHERE agent_id=?', OFFICE_AF_CURSOR);
+    $afScope = key_scope_for((string)$u['tenant_id']);
+    $afCursorKey = $afScope === '' ? OFFICE_AF_CURSOR : $afScope;
+    $cur = q1('SELECT live, extract(epoch from checked_at)::bigint AS checked_at, error FROM agent_activity_cursor WHERE agent_id=?', $afCursorKey);
     $live = $cur !== null && in_array($cur['live'], [true, 't', 'true', 1, '1'], true) && $now - (int)$cur['checked_at'] <= OFFICE_LIVE_MAX_AGE;
     [$afSql, $afArgs] = office_af_filter($u);
     $last = q1("SELECT * FROM agentfather_activity WHERE tenant_id=?$afSql ORDER BY ts DESC, id DESC LIMIT 1", $u['tenant_id'], ...$afArgs);

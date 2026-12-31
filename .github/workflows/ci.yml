@@ -76,7 +76,7 @@ jobs:
 
       - name: Dockerfile lint (hadolint)
         run: |
-          for f in api broker web egress channels; do
+          for f in api broker web egress channels doc2md; do
             echo "::group::$f/Dockerfile"
             docker run --rm -i hadolint/hadolint:v2.12.0 hadolint --failure-threshold error - < "$f/Dockerfile"
             echo "::endgroup::"
@@ -115,7 +115,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        service: [api, broker, web, egress, channels, asr]
+        service: [api, broker, web, egress, channels, asr, doc2md]
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3

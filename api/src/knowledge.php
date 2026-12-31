@@ -14,8 +14,10 @@ declare(strict_types=1);
  *    agent's next deploy: the API compares a hash of what the agent would learn with what it learned.
  */
 
+require_once __DIR__ . '/doc2md.php';
+
 const KNOWLEDGE_AGENT_BUDGET = 40000;      // characters of documents written into one agent's instructions
-const KNOWLEDGE_DOC_MAX_CHARS = 200000;    // characters kept from one file
+const KNOWLEDGE_DOC_MAX_CHARS = 300000;    // characters of converted Markdown kept from one file
 const KNOWLEDGE_MAX_FILE_BYTES = 15728640; // 15 MB uploaded file
 const KNOWLEDGE_MAX_BODY_BYTES = 23068672; // base64 of the file + JSON (~22 MB)
 const KNOWLEDGE_MAX_DOCS = 150;            // per company
@@ -35,12 +37,8 @@ const KNOWLEDGE_SYNC_LEASE_SECONDS = 45;
 const KNOWLEDGE_REVIEW_LEASE_SECONDS = 240;
 const KNOWLEDGE_NOTIFY_CHANNEL = 'knowledge_sync';
 const KNOWLEDGE_COLORS = ['violet', 'blue', 'teal', 'green', 'amber', 'rose'];
-const KNOWLEDGE_TEXT_EXT = [
-    'txt', 'md', 'markdown', 'csv', 'tsv', 'json', 'xml', 'yaml', 'yml', 'log', 'ini', 'html', 'htm',
-    'rtf', 'sql', 'toml', 'conf', 'cfg', 'rst', 'adoc', 'tex',
-    'py', 'js', 'ts', 'tsx', 'jsx', 'php', 'css', 'go', 'rs', 'sh', 'java', 'c', 'cpp', 'h',
-];
-const KNOWLEDGE_EXT = [...KNOWLEDGE_TEXT_EXT, 'pdf', 'docx', 'pptx', 'xlsx', 'odt'];
+const KNOWLEDGE_TEXT_EXT = [...DOC2MD_TEXT_EXT, ...DOC2MD_CONFIG_EXT, ...DOC2MD_CODE_EXT];
+const KNOWLEDGE_EXT = DOC2MD_EXT;
 
 // ---------------------------------------------------------------- text extraction (pure)
 
@@ -472,7 +470,7 @@ function knowledge_tenant_data(string $tenantId): array
     foreach (q("SELECT id, name, job, channel_account, state, knowledge_hash FROM agents WHERE tenant_id=? AND state <> 'deleted' ORDER BY created_at", $tenantId) as $a) {
         $agents[$a['id']] = $a;
     }
-    $docs = q('SELECT id, agent_id, circle_id, title, filename, content, chars, created_at FROM knowledge_docs WHERE tenant_id=? ORDER BY created_at', $tenantId);
+    $docs = q('SELECT id, agent_id, circle_id, title, filename, content, chars, source_format, markdown_filename, conversion_engine, conversion_meta, created_at FROM knowledge_docs WHERE tenant_id=? ORDER BY created_at', $tenantId);
     $docs = array_values(array_filter($docs, fn($d) => empty($d['agent_id']) || isset($agents[$d['agent_id']])));
     $circles = [];
     foreach (q('SELECT id, name, color, pool, memory, memory_personal, live FROM knowledge_circles WHERE tenant_id=? ORDER BY created_at', $tenantId) as $c) {
@@ -557,8 +555,21 @@ function knowledge_docs_for_agent(string $tenantId, string $agentId): array
 
 function knowledge_doc_out(array $d): array
 {
+    $metaRaw = $d['conversion_meta'] ?? '{}';
+    $meta = is_array($metaRaw) ? $metaRaw : (json_decode((string)$metaRaw, true) ?: []);
+    $srcFmt = (string)($d['source_format'] ?? '');
+    if ($srcFmt === '' && !empty($d['filename'])) {
+        $srcFmt = doc2md_extension_of((string)$d['filename']);
+    }
+    $mdFile = (string)($d['markdown_filename'] ?? '');
+    if ($mdFile === '' && !empty($d['filename'])) {
+        $mdFile = doc2md_markdown_filename((string)$d['filename']);
+    }
     return [
         'id' => $d['id'], 'title' => $d['title'], 'filename' => $d['filename'], 'chars' => (int)$d['chars'],
+        'source_format' => $srcFmt, 'markdown_filename' => $mdFile,
+        'conversion_engine' => (string)($d['conversion_engine'] ?? ''),
+        'conversion_meta' => (object)$meta,
         'created_at' => $d['created_at'], 'agent_id' => $d['agent_id'] ?: null, 'circle_id' => $d['circle_id'] ?: null,
     ];
 }
@@ -645,8 +656,12 @@ function knowledge_overview(array $u): array
     ];
 }
 
-/** Text of a new document from the request: an uploaded file (base64) or a written note. */
-function knowledge_doc_input(array $b): array
+/**
+ * Converts an uploaded file (base64) or written note into clean, structured Markdown (.md)
+ * ready for RAG chunking, Knowledge Circles, and Agent Father.
+ * @return array{title:string, filename:string, content:string, source_format:string, markdown_filename:string, conversion_engine:string, conversion_meta:array<string,mixed>, warnings:list<string>}
+ */
+function knowledge_doc_convert_input(array $b): array
 {
     $title = trim((string)($b['title'] ?? ''));
     if (isset($b['data_base64'])) {
@@ -661,25 +676,59 @@ function knowledge_doc_input(array $b): array
         if (strlen($bytes) > KNOWLEDGE_MAX_FILE_BYTES) {
             api_fail(413, 'This file is larger than ' . (KNOWLEDGE_MAX_FILE_BYTES / 1048576) . ' MB.');
         }
-        $text = knowledge_extract($filename, $bytes);
-        $title = $title !== '' ? $title : knowledge_title_from($filename);
+        $conv = doc2md_convert($filename, $bytes, true, $title !== '' ? $title : null);
+        $title = $title !== '' ? $title : $conv['title'];
+        $text = $conv['markdown'];
+        $srcFmt = $conv['source_format'];
+        $mdFile = $conv['markdown_filename'];
+        $engine = $conv['engine'];
+        $meta = $conv['meta'] + ['language' => $conv['language'], 'word_count' => $conv['word_count']];
+        $warnings = $conv['warnings'];
     } else {
-        $text = knowledge_clean_text((string)($b['text'] ?? ''));
-        if ($text === '') {
+        $rawText = knowledge_clean_text((string)($b['text'] ?? ''));
+        if ($rawText === '') {
             api_fail(422, 'Write the note, or choose a file.');
         }
         if ($title === '') {
             api_fail(422, 'Give the note a title.');
         }
         $filename = '';
+        $body = doc2md_structure_plain_text($rawText, $title);
+        $lang = doc2md_detect_language($body);
+        $words = preg_match_all('/[\p{L}\p{N}]+/u', $body);
+        $headings = preg_match_all('/^#{1,6}\s+/m', $body);
+        $tables = preg_match_all('/^\|(?:\s*:?-{3,}:?\s*\|)+\s*$/m', $body);
+        $meta = ['language' => $lang, 'word_count' => $words, 'headings' => $headings, 'tables' => $tables];
+        $engine = 'note:markdown';
+        $srcFmt = 'note';
+        $mdFile = doc2md_markdown_filename($title);
+        $text = doc2md_build_frontmatter($title, $title, $srcFmt, $engine, $lang, $words, $meta) . "\n\n" . $body;
+        $warnings = [];
     }
     if (mb_strlen($title) > 120) {
         api_fail(422, 'The title is too long (120 characters at most).');
     }
     if (mb_strlen($text) > KNOWLEDGE_DOC_MAX_CHARS) {
         $text = mb_substr($text, 0, KNOWLEDGE_DOC_MAX_CHARS);
+        $warnings[] = 'Converted Markdown trimmed to ' . number_format(KNOWLEDGE_DOC_MAX_CHARS) . ' characters.';
     }
-    return [$title, $filename, $text];
+    return [
+        'title' => $title,
+        'filename' => $filename,
+        'content' => $text,
+        'source_format' => $srcFmt,
+        'markdown_filename' => $mdFile,
+        'conversion_engine' => $engine,
+        'conversion_meta' => $meta,
+        'warnings' => $warnings,
+    ];
+}
+
+/** Text of a new document from the request: an uploaded file (base64) or a written note. */
+function knowledge_doc_input(array $b): array
+{
+    $c = knowledge_doc_convert_input($b);
+    return [$c['title'], $c['filename'], $c['content']];
 }
 
 function knowledge_add_doc(array $u, ?string $agentId, ?string $circleId, array $b): array
@@ -696,14 +745,30 @@ function knowledge_add_doc(array $u, ?string $agentId, ?string $circleId, array 
     if ((int)(q1('SELECT count(*) AS n FROM knowledge_docs WHERE tenant_id=?', $u['tenant_id'])['n'] ?? 0) >= KNOWLEDGE_MAX_DOCS) {
         api_fail(409, 'Your company already has ' . KNOWLEDGE_MAX_DOCS . ' knowledge files. Remove some before adding more.');
     }
-    [$title, $filename, $text] = knowledge_doc_input($b);
+    $in = knowledge_doc_convert_input($b);
+    $text = $in['content'];
     $id = uuid4();
     q(
-        'INSERT INTO knowledge_docs(id, tenant_id, agent_id, circle_id, title, filename, content, chars, created_by) VALUES (?,?,?,?,?,?,?,?,?)',
-        $id, $u['tenant_id'], $agentId, $circleId, $title, $filename, $text, mb_strlen($text), $u['id'] ?? null
+        'INSERT INTO knowledge_docs(id, tenant_id, agent_id, circle_id, title, filename, content, chars, source_format, markdown_filename, conversion_engine, conversion_meta, created_by)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?::jsonb,?)',
+        $id, $u['tenant_id'], $agentId, $circleId, $in['title'], $in['filename'], $text, mb_strlen($text),
+        $in['source_format'], $in['markdown_filename'], $in['conversion_engine'],
+        json_encode($in['conversion_meta'], JSON_UNESCAPED_UNICODE), $u['id'] ?? null
     );
-    $row = q1('SELECT id, agent_id, circle_id, title, filename, chars, created_at FROM knowledge_docs WHERE id=?', $id);
-    return ['doc' => knowledge_doc_out($row), 'preview' => mb_substr($text, 0, 400)];
+    // Index converted Markdown into Qdrant (soft-fail if embeddings/Qdrant are unreachable).
+    if (function_exists('knowledge_rag_index_doc')) {
+        knowledge_rag_index_doc($u['tenant_id'], $id, $agentId, $circleId, $in['title'], $in['filename'], $text);
+    }
+    $row = q1('SELECT id, agent_id, circle_id, title, filename, chars, source_format, markdown_filename, conversion_engine, conversion_meta, created_at FROM knowledge_docs WHERE id=?', $id);
+    if (!$row) {
+        $row = [
+            'id' => $id, 'agent_id' => $agentId, 'circle_id' => $circleId, 'title' => $in['title'],
+            'filename' => $in['filename'], 'chars' => mb_strlen($text), 'source_format' => $in['source_format'],
+            'markdown_filename' => $in['markdown_filename'], 'conversion_engine' => $in['conversion_engine'],
+            'conversion_meta' => $in['conversion_meta'], 'created_at' => gmdate('c'),
+        ];
+    }
+    return ['doc' => knowledge_doc_out($row), 'preview' => mb_substr($text, 0, 400), 'warnings' => $in['warnings']];
 }
 
 function knowledge_doc_row(array $u, string $docId): array
@@ -739,7 +804,31 @@ function knowledge_delete_doc(array $u, string $docId): array
         require_manager($u, 'remove files from a knowledge circle');
     }
     q('DELETE FROM knowledge_docs WHERE id=? AND tenant_id=?', $d['id'], $u['tenant_id']);
+    if (function_exists('knowledge_rag_delete_doc')) {
+        knowledge_rag_delete_doc($u['tenant_id'], (string)$d['id']);
+    }
     return ['ok' => true];
+}
+
+/** Optional AI polish for an existing Knowledge document's Markdown (via broker / Agent Father provider). */
+function knowledge_polish_doc(array $u, string $docId): array
+{
+    $d = knowledge_doc_row($u, $docId);
+    if (!empty($d['circle_id'])) {
+        require_manager($u, 'polish files in a knowledge circle');
+    }
+    $scope = function_exists('key_scope_for') ? key_scope_for($u['tenant_id']) : '';
+    $polished = doc2md_polish_with_ai((string)$d['content'], (string)$d['title'], $scope);
+    q(
+        'UPDATE knowledge_docs SET content=?, chars=?, conversion_engine=?, conversion_meta=?::jsonb WHERE id=? AND tenant_id=?',
+        $polished['markdown'], $polished['chars'], $polished['engine'],
+        json_encode($polished['meta'], JSON_UNESCAPED_UNICODE), $d['id'], $u['tenant_id']
+    );
+    if (function_exists('knowledge_rag_index_doc')) {
+        knowledge_rag_index_doc($u['tenant_id'], (string)$d['id'], $d['agent_id'] ?: null, $d['circle_id'] ?: null, (string)$d['title'], (string)$d['filename'], $polished['markdown']);
+    }
+    $row = q1('SELECT id, agent_id, circle_id, title, filename, chars, source_format, markdown_filename, conversion_engine, conversion_meta, created_at FROM knowledge_docs WHERE id=?', $d['id']);
+    return ['doc' => knowledge_doc_out($row ?: $d) + ['content' => $polished['markdown']], 'truncated' => $polished['truncated']];
 }
 
 function knowledge_circle_row(array $u, string $id): array
@@ -1456,13 +1545,15 @@ function knowledge_normalize_text(string $s): string
     $s = mb_strtolower($s, 'UTF-8');
     // Remove Arabic diacritics (tashkeel) and tatweel
     $s = preg_replace('/[\x{0610}-\x{061A}\x{064B}-\x{065F}\x{0670}\x{0640}]/u', '', $s) ?? $s;
-    // Normalize common Arabic character variants
-    $s = str_replace(['أ', 'إ', 'آ', 'ٱ'], 'ا', $s);
-    $s = str_replace(['ى'], 'ي', $s);
-    $s = str_replace(['ة'], 'ه', $s);
-    $s = str_replace(['ؤ'], 'و', $s);
-    $s = str_replace(['ئ'], 'ي', $s);
-    return $s;
+    // Normalize common Arabic character variants and Arabic-Indic digits
+    return strtr($s, [
+        'أ' => 'ا', 'إ' => 'ا', 'آ' => 'ا', 'ٱ' => 'ا',
+        'ى' => 'ي', 'ة' => 'ه', 'ؤ' => 'و', 'ئ' => 'ي',
+        '٠' => '0', '١' => '1', '٢' => '2', '٣' => '3', '٤' => '4',
+        '٥' => '5', '٦' => '6', '٧' => '7', '٨' => '8', '٩' => '9',
+        '۰' => '0', '۱' => '1', '۲' => '2', '۳' => '3', '۴' => '4',
+        '۵' => '5', '۶' => '6', '۷' => '7', '۸' => '8', '۹' => '9',
+    ]);
 }
 
 function knowledge_fact_key(string $f): string
@@ -2218,6 +2309,27 @@ function knowledge_search(array $u, string $query, ?string $agentId = null, int 
             'source' => $allowedDocSources[$d['id']],
             'score' => round($s, 2),
         ];
+    }
+
+    // 1b. Merge semantic Qdrant matches from kn_chunks (cross-lingual Arabic/English/French recall)
+    if ($allowedDocSources !== [] && function_exists('knowledge_rag_search')) {
+        $seenDocIds = array_fill_keys(array_column(array_filter($results, fn($r) => $r['type'] === 'doc'), 'id'), true);
+        $semHits = knowledge_rag_search($u['tenant_id'], array_keys($allowedDocSources), $qTrim, $limit, 3);
+        foreach ($semHits as $sh) {
+            $did = (string)($sh['doc_id'] ?? '');
+            if ($did === '' || !isset($allowedDocSources[$did]) || isset($seenDocIds[$did])) {
+                continue;
+            }
+            $seenDocIds[$did] = true;
+            $results[] = [
+                'type' => 'doc',
+                'id' => $did,
+                'title' => (string)$sh['title'],
+                'snippet' => mb_substr((string)$sh['content'], 0, 260),
+                'source' => $allowedDocSources[$did] . ' (semantic)',
+                'score' => round((float)$sh['dense_score'] * 10.0, 2),
+            ];
+        }
     }
 
     // 2. Score ALL matching shared memory facts in the agent's/user's circles

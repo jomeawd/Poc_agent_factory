@@ -49,6 +49,14 @@ services:
     mem_limit: 512m
     cpus: 1
 
+  # Document-to-Markdown converter for RAG (PDF/OCR EN+AR+FR, Word, PPT, Excel, ODF, HTML, EPUB, EML, etc.).
+  doc2md:
+    build: ./doc2md
+    networks: [platform]
+    restart: unless-stopped
+    mem_limit: 512m
+    cpus: 0.75
+
   # The ONLY service that gets the Docker socket.
   broker:
     build: ./broker
@@ -67,7 +75,7 @@ services:
       AGENT_FATHER_MODEL: ${AGENT_FATHER_MODEL:-}
       AGENT_FATHER_API_KEY: ${AGENT_FATHER_API_KEY:-}
       OPENCLAW_IMAGE: ghcr.io/openclaw/openclaw:2026.11.2@sha256:55294524dac01370288fb4beb16714b60f75cec0e96e07e662054cf29900965a
-      HERMES_IMAGE: nousresearch/hermes-agent:v0.23.6@sha256:0baca7f8fc79c3cac0b06d3537e8d2e98b5ee1283f2d7d73a763d42cabfa579b
+      HERMES_IMAGE: nousresearch/hermes-agent:v1.1.2@sha256:9f8dd7b15c93167a77a9fc0b72eca822d1ff35c322f5cdd0381c3bb18ca3d312
       EGRESS_CONTAINER: ${EGRESS_NAME:-af-egress}
       EGRESS_OPEN_CONTAINER: ${EGRESS_OPEN_NAME:-af-egress-open}
       AGENT_FATHER_CONTAINER: ${AGENT_FATHER_NAME:-af-agentfather}
@@ -104,7 +112,9 @@ services:
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
       QDRANT_URL: ${QDRANT_URL:-http://qdrant:6333}
       EMBEDDINGS_SERVICE_URL: ${EMBEDDINGS_SERVICE_URL:-http://embeddings:8101}
+      DOC2MD_URL: ${DOC2MD_URL:-http://doc2md:8103}
       FT_QDRANT_COLLECTION: ${FT_QDRANT_COLLECTION:-ft_chunks}
+      KN_QDRANT_COLLECTION: ${KN_QDRANT_COLLECTION:-kn_chunks}
       # Public address used in invitation emails (default: the address the manager is using).
       PUBLIC_URL: ${PUBLIC_URL:-}
       AGENT_FATHER_CONTAINER: ${AGENT_FATHER_NAME:-af-agentfather}
@@ -113,6 +123,7 @@ services:
       broker: { condition: service_healthy }
       qdrant: { condition: service_started }
       embeddings: { condition: service_started }
+      doc2md: { condition: service_started }
       asr: { condition: service_started }
     healthcheck:
       test: ["CMD", "php", "-r", "exit(@file_get_contents('http://127.0.0.1:8000/api/health') === false ? 1 : 0);"]
@@ -159,12 +170,15 @@ services:
       OWNER_PASSWORD: ${OWNER_PASSWORD:-}
       QDRANT_URL: ${QDRANT_URL:-http://qdrant:6333}
       EMBEDDINGS_SERVICE_URL: ${EMBEDDINGS_SERVICE_URL:-http://embeddings:8101}
+      DOC2MD_URL: ${DOC2MD_URL:-http://doc2md:8103}
       FT_QDRANT_COLLECTION: ${FT_QDRANT_COLLECTION:-ft_chunks}
+      KN_QDRANT_COLLECTION: ${KN_QDRANT_COLLECTION:-kn_chunks}
     depends_on:
       db: { condition: service_healthy }
       broker: { condition: service_healthy }
       qdrant: { condition: service_started }
       embeddings: { condition: service_started }
+      doc2md: { condition: service_started }
       asr: { condition: service_started }
     networks: [platform]
     restart: unless-stopped
