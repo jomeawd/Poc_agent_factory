@@ -29,28 +29,30 @@ require_once __DIR__ . '/security.php';
 require_once __DIR__ . '/team.php';
 
 const FINE_TUNE_AGENT_BUDGET = 18000;       // characters of training documents written into the instructions
-const FINE_TUNE_DOC_MAX_CHARS = 200000;     // characters kept from one file
+const FINE_TUNE_DOC_MAX_CHARS = 300000;     // characters of converted Markdown kept from one file
 const FINE_TUNE_DOCS_PER_RUN = 50;
 const FINE_TUNE_MAX_FILE_BYTES = KNOWLEDGE_MAX_FILE_BYTES;
 const FINE_TUNE_MAX_BODY_BYTES = KNOWLEDGE_MAX_BODY_BYTES;
 const FINE_TUNE_CHUNK_CHARS = 900;
 const FINE_TUNE_CHUNK_OVERLAP = 140;
-const FINE_TUNE_MAX_CHUNKS = 120;            // stored / indexed chunks per run
-const FINE_TUNE_MANIFEST_CHUNKS = 120;       // all indexed chunks sent to the runtime (matches broker ceiling)
+const FINE_TUNE_MAX_CHUNKS = 120;            // embedded runtime manifest chunk limit (matches broker ceiling)
+const FINE_TUNE_SERVER_MAX_CHUNKS = 600;     // full PostgreSQL + Qdrant live RAG index ceiling
+const FINE_TUNE_MANIFEST_CHUNKS = 120;       // compact runtime cache sent to container (matches broker ceiling)
 const FINE_TUNE_MANIFEST_CHUNK_CHARS = 125000;
 const FINE_TUNE_MAX_CHUNK_CHARS = 1000;     // broker validation ceiling for one chunk
 const FINE_TUNE_MAX_MANIFEST_DOCS_CHARS = 25000; // broker validation ceiling for manifest docs
 const FINE_TUNE_PASS_SCORE = 65;            // minimum verification score (out of 100)
 const FINE_TUNE_MAX_CHECKS = 5;             // factual checks (plus 2 negative controls)
 const FINE_TUNE_LEASE_SECONDS = 240;
-const FINE_TUNE_RAG_COLLECTION = 'ft_chunks'; // Qdrant collection for dense chunk vectors
+const FINE_TUNE_RAG_COLLECTION = 'ft_chunks'; // Qdrant collection for Fine Tuning dense chunk vectors
+const KNOWLEDGE_RAG_COLLECTION = 'kn_chunks'; // Qdrant collection for Knowledge Circle dense chunk vectors
 const FINE_TUNE_BM25_K1 = 1.5;
 const FINE_TUNE_BM25_B = 0.75;
 const FINE_TUNE_RRF_K = 60;
 
 // ---------------------------------------------------------------- pure: normalization & tokens
 
-/** Lowercased, diacritic-free text with common Arabic letter variants unified. */
+/** Lowercased, diacritic-free text with common Arabic letter variants & Arabic-Indic digits unified. */
 function fine_tune_normalize(string $s): string
 {
     $s = mb_strtolower($s, 'UTF-8');
@@ -58,6 +60,10 @@ function fine_tune_normalize(string $s): string
     return strtr($s, [
         'أ' => 'ا', 'إ' => 'ا', 'آ' => 'ا', 'ٱ' => 'ا',
         'ى' => 'ي', 'ئ' => 'ي', 'ؤ' => 'و', 'ة' => 'ه',
+        '٠' => '0', '١' => '1', '٢' => '2', '٣' => '3', '٤' => '4',
+        '٥' => '5', '٦' => '6', '٧' => '7', '٨' => '8', '٩' => '9',
+        '۰' => '0', '۱' => '1', '۲' => '2', '۳' => '3', '۴' => '4',
+        '۵' => '5', '۶' => '6', '۷' => '7', '۸' => '8', '۹' => '9',
     ]);
 }
 
@@ -216,16 +222,68 @@ function fine_tune_split_long_sentence(string $sentence, int $max, int $overlap)
     return $out;
 }
 
+/** True when text uses Markdown structure (headings, tables, or fenced code blocks). */
+function fine_tune_is_markdown(string $text): bool
+{
+    return (bool)preg_match('/(^#{1,6}\s+|^\|.+\|\s*$|^```)/m', $text);
+}
+
 /**
- * Splits one document into sentence-aware overlapping chunks.
- * @return list<array{title:string, content:string, tokens:list<string>}>
+ * Splits a Markdown table into chunk-sized pieces while repeating the header + separator
+ * row at the top of every continuation chunk so RAG never loses column labels.
+ * @return list<string>
+ */
+function fine_tune_split_md_table(string $tableBlock, int $maxChars): array
+{
+    $lines = array_values(array_filter(explode("\n", trim($tableBlock)), fn($l) => trim($l) !== ''));
+    if (count($lines) <= 2 || mb_strlen($tableBlock) <= $maxChars) {
+        return [trim($tableBlock)];
+    }
+    $header = $lines[0] . "\n" . $lines[1];
+    $headerLen = mb_strlen($header);
+    $rows = array_slice($lines, 2);
+    $out = [];
+    $cur = $header;
+    foreach ($rows as $row) {
+        $cand = $cur . "\n" . $row;
+        if (mb_strlen($cand) > $maxChars && $cur !== $header) {
+            $out[] = mb_substr($cur, 0, FINE_TUNE_MAX_CHUNK_CHARS);
+            $cur = $header . "\n" . $row;
+        } else {
+            $cur = $cand;
+        }
+        if ($headerLen >= $maxChars - 40) {
+            $out[] = mb_substr($cur, 0, FINE_TUNE_MAX_CHUNK_CHARS);
+            $cur = $header;
+        }
+    }
+    if ($cur !== $header || $out === []) {
+        $out[] = mb_substr($cur, 0, FINE_TUNE_MAX_CHUNK_CHARS);
+    }
+    return $out;
+}
+
+/**
+ * Markdown-aware structural chunker: strips YAML frontmatter into metadata, tracks the
+ * active heading hierarchy breadcrumb (`section_path`), keeps Markdown tables intact
+ * (repeating header rows if split), and keeps fenced code blocks intact.
+ * Falls back cleanly to sentence-aware chunking for plain text without Markdown structure.
+ * @return list<array{title:string, content:string, tokens:list<string>, section_path?:string}>
  */
 function fine_tune_chunk_document(array $doc, int $maxChars = FINE_TUNE_CHUNK_CHARS, int $overlap = FINE_TUNE_CHUNK_OVERLAP): array
 {
     $title = trim((string)($doc['title'] ?? '')) ?: 'Untitled';
-    $content = trim((string)($doc['content'] ?? ''));
+    $rawContent = trim((string)($doc['content'] ?? ''));
+    if ($rawContent === '') {
+        return [];
+    }
+    $parsed = function_exists('doc2md_parse_frontmatter') ? doc2md_parse_frontmatter($rawContent) : ['meta' => [], 'body' => $rawContent];
+    $content = trim((string)$parsed['body']);
     if ($content === '') {
         return [];
+    }
+    if (fine_tune_is_markdown($content)) {
+        return fine_tune_chunk_markdown($title, $content, $maxChars, $overlap);
     }
     $sentences = [];
     foreach (fine_tune_split_sentences($content) as $s) {
@@ -246,6 +304,7 @@ function fine_tune_chunk_document(array $doc, int $maxChars = FINE_TUNE_CHUNK_CH
             $chunks[] = [
                 'title' => $title,
                 'content' => $text,
+                'section_path' => '',
                 'tokens' => array_slice(fine_tune_tokens($title . ' ' . $text), 0, 160),
             ];
         }
@@ -289,6 +348,178 @@ function fine_tune_chunk_document(array $doc, int $maxChars = FINE_TUNE_CHUNK_CH
 }
 
 /**
+ * Splits structured Markdown into heading-scoped, table-safe, code-safe chunks.
+ * @return list<array{title:string, content:string, tokens:list<string>, section_path:string}>
+ */
+function fine_tune_chunk_markdown(string $title, string $content, int $maxChars = FINE_TUNE_CHUNK_CHARS, int $overlap = FINE_TUNE_CHUNK_OVERLAP): array
+{
+    $lines = explode("\n", str_replace(["\r\n", "\r"], "\n", $content));
+    $n = count($lines);
+    $headingStack = [];
+    $blocks = [];
+    $buf = [];
+    $flushBuf = function () use (&$buf, &$blocks, &$headingStack): void {
+        $text = trim(implode("\n", $buf));
+        $buf = [];
+        if ($text !== '') {
+            $blocks[] = ['kind' => 'prose', 'text' => $text, 'section' => implode(' > ', array_values($headingStack))];
+        }
+    };
+
+    for ($i = 0; $i < $n; $i++) {
+        $line = $lines[$i];
+        $trim = trim($line);
+        // Fenced code block
+        if (str_starts_with($trim, '```')) {
+            $flushBuf();
+            $fence = [$line];
+            $i++;
+            while ($i < $n) {
+                $fence[] = $lines[$i];
+                if (str_starts_with(trim($lines[$i]), '```')) {
+                    break;
+                }
+                $i++;
+            }
+            $blocks[] = ['kind' => 'code', 'text' => implode("\n", $fence), 'section' => implode(' > ', array_values($headingStack))];
+            continue;
+        }
+        // ATX heading
+        if (preg_match('/^(#{1,6})\s+(.+)$/', $trim, $hm)) {
+            $flushBuf();
+            $lvl = strlen($hm[1]);
+            $hText = trim($hm[2]);
+            foreach (array_keys($headingStack) as $k) {
+                if ($k >= $lvl) {
+                    unset($headingStack[$k]);
+                }
+            }
+            $headingStack[$lvl] = mb_substr($hText, 0, 80);
+            ksort($headingStack);
+            $blocks[] = ['kind' => 'heading', 'text' => $trim, 'section' => implode(' > ', array_values($headingStack))];
+            continue;
+        }
+        // Markdown table block (header + separator + rows)
+        if ($trim !== '' && str_starts_with($trim, '|') && $i + 1 < $n && preg_match('/^\|(?:\s*:?-{2,}:?\s*\|)+\s*$/', trim($lines[$i + 1]))) {
+            $flushBuf();
+            $tbl = [$line, $lines[$i + 1]];
+            $i += 2;
+            while ($i < $n && str_starts_with(trim($lines[$i]), '|')) {
+                $tbl[] = $lines[$i];
+                $i++;
+            }
+            $i--;
+            $blocks[] = ['kind' => 'table', 'text' => implode("\n", $tbl), 'section' => implode(' > ', array_values($headingStack))];
+            continue;
+        }
+        if ($trim === '') {
+            $flushBuf();
+            continue;
+        }
+        $buf[] = $line;
+    }
+    $flushBuf();
+
+    $chunks = [];
+    $curParts = [];
+    $curLen = 0;
+    $curSection = '';
+    $pushChunk = function (string $text, string $section) use (&$chunks, $title): void {
+        $text = trim($text);
+        if ($text === '') {
+            return;
+        }
+        $text = mb_substr($text, 0, FINE_TUNE_MAX_CHUNK_CHARS);
+        $chunks[] = [
+            'title' => $title,
+            'content' => $text,
+            'section_path' => mb_substr($section, 0, 200),
+            'tokens' => array_slice(fine_tune_tokens($title . ' ' . $section . ' ' . $text), 0, 160),
+        ];
+    };
+    $flushCur = function () use (&$curParts, &$curLen, &$curSection, $pushChunk): void {
+        if ($curParts === []) {
+            return;
+        }
+        $pushChunk(implode("\n\n", $curParts), $curSection);
+        $curParts = [];
+        $curLen = 0;
+    };
+
+    foreach ($blocks as $b) {
+        $kind = $b['kind'];
+        $text = $b['text'];
+        $sec = $b['section'];
+        $tLen = mb_strlen($text);
+
+        if ($kind === 'heading') {
+            if ($curParts !== [] && $curLen > (int)($maxChars * 0.35)) {
+                $flushCur();
+            }
+            $curParts[] = $text;
+            $curLen += $tLen + 2;
+            $curSection = $sec;
+            continue;
+        }
+        if ($kind === 'table') {
+            $pieces = fine_tune_split_md_table($text, $maxChars);
+            if (count($pieces) === 1 && $curParts !== [] && $curLen + 2 + mb_strlen($pieces[0]) <= $maxChars) {
+                $curParts[] = $pieces[0];
+                $curLen += mb_strlen($pieces[0]) + 2;
+                $curSection = $sec ?: $curSection;
+            } else {
+                // Keep standalone headings attached to the table start if tiny
+                $prefix = '';
+                if (count($curParts) === 1 && preg_match('/^#{1,6}\s+/', $curParts[0]) && mb_strlen($curParts[0]) + 2 + mb_strlen($pieces[0]) <= $maxChars) {
+                    $prefix = array_pop($curParts) . "\n\n";
+                    $curLen = 0;
+                } else {
+                    $flushCur();
+                }
+                foreach ($pieces as $pi => $pc) {
+                    $pushChunk(($pi === 0 ? $prefix : '') . $pc, $sec);
+                }
+                $curSection = $sec;
+            }
+            continue;
+        }
+        if ($kind === 'code') {
+            if ($tLen > $maxChars) {
+                $flushCur();
+                foreach (fine_tune_split_long_sentence($text, $maxChars, 0) as $pc) {
+                    $pushChunk($pc, $sec);
+                }
+                continue;
+            }
+            if ($curParts !== [] && $curLen + 2 + $tLen > $maxChars) {
+                $flushCur();
+            }
+            $curParts[] = $text;
+            $curLen += $tLen + 2;
+            $curSection = $sec ?: $curSection;
+            continue;
+        }
+        // Prose/list block
+        if ($tLen > $maxChars) {
+            $flushCur();
+            foreach (fine_tune_split_long_sentence($text, $maxChars, $overlap) as $pc) {
+                $pushChunk($pc, $sec);
+            }
+            $curSection = $sec;
+            continue;
+        }
+        if ($curParts !== [] && $curLen + 2 + $tLen > $maxChars) {
+            $flushCur();
+        }
+        $curParts[] = $text;
+        $curLen += $tLen + 2;
+        $curSection = $sec ?: $curSection;
+    }
+    $flushCur();
+    return $chunks;
+}
+
+/**
  * Chunks every document of a run, with sequential ids.
  * Optionally populates $droppedChunks with the number of unique chunks skipped past $maxChunks.
  * @return list<array{seq:int, doc_id:?string, title:string, content:string, tokens:list<string>}>
@@ -320,6 +551,7 @@ function fine_tune_chunk_docs(array $docs, int $maxChars = FINE_TUNE_CHUNK_CHARS
                 'filename' => $filename,
                 'source' => $filename !== '' ? $filename : $c['title'],
                 'ext' => $ext,
+                'section_path' => (string)($c['section_path'] ?? ''),
                 'content' => $c['content'],
                 'tokens' => $c['tokens'],
                 'content_hash' => $hash,
@@ -566,26 +798,42 @@ function fine_tune_rrf(array $rankings, int $k = FINE_TUNE_RRF_K): array
 }
 
 /**
- * Re-ranks fused candidates with a weighted combination of the normalized
- * fusion score, BM25, TF-IDF cosine and (when available) dense cosine.
- * Each candidate: ['seq'=>int, 'rrf'=>float, 'bm25'=>float, 'tfidf'=>float, 'dense'=>?float, 'title_match'=>bool]
+ * Re-ranks fused candidates with mode-aware weights so cross-lingual dense hits
+ * (e.g., Arabic query -> English document) are never buried by weak keyword noise.
+ * Each candidate: ['seq'=>int, 'rrf'=>float, 'bm25'=>float, 'tfidf'=>float, 'dense'=>?float, 'title_match'=>bool, 'section_match'?:bool]
  */
 function fine_tune_rerank_candidates(array $candidates): array
 {
     if ($candidates === []) {
         return [];
     }
+    $hasDense = false;
+    foreach ($candidates as $c) {
+        if (($c['dense'] ?? null) !== null) {
+            $hasDense = true;
+            break;
+        }
+    }
     $maxRrf = max(1e-9, max(array_column($candidates, 'rrf')));
     $maxBm25 = max(1e-9, max(array_column($candidates, 'bm25')));
     foreach ($candidates as &$c) {
-        $score = 0.45 * ((float)$c['rrf'] / $maxRrf)
-            + 0.20 * ((float)$c['bm25'] / $maxBm25)
-            + 0.20 * (float)($c['tfidf'] ?? 0.0);
-        if (($c['dense'] ?? null) !== null) {
-            $score += 0.15 * (float)$c['dense'];
+        $rrfNorm = (float)$c['rrf'] / $maxRrf;
+        $bm25Norm = (float)$c['bm25'] / $maxBm25;
+        $tfidf = (float)($c['tfidf'] ?? 0.0);
+        if ($hasDense) {
+            $dense = (float)($c['dense'] ?? 0.0);
+            // Soft-saturate BM25 so a single weak stray keyword hit doesn't normalize to 1.0 over strong semantic matches.
+            $bm25Raw = max(0.0, (float)($c['bm25'] ?? 0.0));
+            $bm25Soft = $bm25Raw / ($bm25Raw + 1.5);
+            $score = 0.28 * $rrfNorm + 0.44 * $dense + 0.16 * $bm25Soft + 0.12 * $tfidf;
+        } else {
+            $score = 0.45 * $rrfNorm + 0.30 * $bm25Norm + 0.25 * $tfidf;
         }
         if (!empty($c['title_match'])) {
             $score += 0.05;
+        }
+        if (!empty($c['section_match'])) {
+            $score += 0.04;
         }
         $c['rerank_score'] = round(min(1.0, max(0.0, $score)), 4);
     }
@@ -596,8 +844,8 @@ function fine_tune_rerank_candidates(array $candidates): array
 
 /**
  * Hybrid retrieval engine: TF-IDF + BM25 sparse legs, optional dense-vector leg
- * (seq => cosine score from Qdrant), Reciprocal Rank Fusion, then re-ranking.
- * Rows keep the legacy fields (id/seq/title/content/tokens/score) plus a score breakdown.
+ * (seq => cosine score from Qdrant), Reciprocal Rank Fusion, mode-aware re-ranking,
+ * and Jaccard diversity deduplication so top-K covers distinct evidence.
  */
 function fine_tune_hybrid_retrieve(array $chunks, string $query, int $limit = 4, ?array $denseBySeq = null): array
 {
@@ -610,8 +858,8 @@ function fine_tune_hybrid_retrieve(array $chunks, string $query, int $limit = 4,
     foreach ($chunks as $i => $c) {
         $bySeq[(int)($c['seq'] ?? ($i + 1))] = $c;
     }
-    $tfidfRows = fine_tune_tfidf_search($chunks, $query, 20);
-    $bm25Rows = fine_tune_bm25_search($chunks, $query, 20);
+    $tfidfRows = fine_tune_tfidf_search($chunks, $query, 24);
+    $bm25Rows = fine_tune_bm25_search($chunks, $query, 24);
     $tfidfBySeq = [];
     foreach ($tfidfRows as $r) {
         $tfidfBySeq[(int)$r['seq']] = (float)$r['score'];
@@ -624,8 +872,14 @@ function fine_tune_hybrid_retrieve(array $chunks, string $query, int $limit = 4,
     if ($denseBySeq) {
         $pairs = [];
         foreach ($denseBySeq as $seq => $score) {
-            if ((float)$score > 0.0 && isset($bySeq[(int)$seq])) {
-                $pairs[] = [(int)$seq, (float)$score];
+            $sVal = (float)$score;
+            $seqInt = (int)$seq;
+            if ($sVal > 0.0 && isset($bySeq[$seqInt])) {
+                // Suppress ultra-low dense-only noise when lexical legs have zero match
+                if ($sVal < 0.22 && empty($bm25BySeq[$seqInt]) && empty($tfidfBySeq[$seqInt])) {
+                    continue;
+                }
+                $pairs[] = [$seqInt, $sVal];
             }
         }
         usort($pairs, fn($a, $b) => $b[1] <=> $a[1] ?: $a[0] <=> $b[0]);
@@ -639,7 +893,7 @@ function fine_tune_hybrid_retrieve(array $chunks, string $query, int $limit = 4,
     if ($fused === []) {
         return [];
     }
-    $qTitleSet = array_flip(fine_tune_tokens($query));
+    $qTitleSet = array_flip(fine_tune_expand_tokens(fine_tune_tokens($query)));
     $candidates = [];
     foreach ($fused as $seq => $rrf) {
         $seq = (int)$seq;
@@ -648,10 +902,20 @@ function fine_tune_hybrid_retrieve(array $chunks, string $query, int $limit = 4,
             continue;
         }
         $titleMatch = false;
-        foreach (fine_tune_tokens((string)($chunk['title'] ?? '')) as $t) {
+        foreach (fine_tune_expand_tokens(fine_tune_tokens((string)($chunk['title'] ?? ''))) as $t) {
             if (isset($qTitleSet[$t])) {
                 $titleMatch = true;
                 break;
+            }
+        }
+        $sectionMatch = false;
+        $sectionPath = trim((string)($chunk['section_path'] ?? ''));
+        if ($sectionPath !== '') {
+            foreach (fine_tune_expand_tokens(fine_tune_tokens($sectionPath)) as $t) {
+                if (isset($qTitleSet[$t])) {
+                    $sectionMatch = true;
+                    break;
+                }
             }
         }
         $candidates[] = [
@@ -661,21 +925,45 @@ function fine_tune_hybrid_retrieve(array $chunks, string $query, int $limit = 4,
             'tfidf' => (float)($tfidfBySeq[$seq] ?? 0.0),
             'dense' => $denseBySeq !== null && array_key_exists($seq, $denseBySeq) ? max(0.0, (float)$denseBySeq[$seq]) : null,
             'title_match' => $titleMatch,
+            'section_match' => $sectionMatch,
         ];
     }
     $ranked = fine_tune_rerank_candidates($candidates);
     $out = [];
-    foreach (array_slice($ranked, 0, $limit) as $cand) {
+    $selectedTokenSets = [];
+    foreach ($ranked as $cand) {
+        if (count($out) >= $limit) {
+            break;
+        }
         $chunk = $bySeq[$cand['seq']];
+        $toks = isset($chunk['tokens']) && is_array($chunk['tokens']) ? $chunk['tokens'] : fine_tune_tokens((string)($chunk['content'] ?? ''));
+        // Jaccard diversity deduplication: skip near-duplicate overlapping chunks (> 82% overlap)
+        $tokSet = array_flip(array_map('strval', $toks));
+        $tooSimilar = false;
+        if ($tokSet !== []) {
+            foreach ($selectedTokenSets as $prevSet) {
+                $inter = count(array_intersect_key($tokSet, $prevSet));
+                $union = count($tokSet) + count($prevSet) - $inter;
+                if ($union > 0 && ($inter / $union) > 0.82) {
+                    $tooSimilar = true;
+                    break;
+                }
+            }
+        }
+        if ($tooSimilar) {
+            continue;
+        }
+        $selectedTokenSets[] = $tokSet;
         $out[] = [
             'id' => $chunk['id'] ?? null,
             'seq' => $cand['seq'],
             'doc_id' => $chunk['doc_id'] ?? null,
             'title' => (string)($chunk['title'] ?? 'Untitled'),
+            'section_path' => (string)($chunk['section_path'] ?? ''),
             'source' => (string)($chunk['source'] ?? $chunk['filename'] ?? $chunk['title'] ?? 'Untitled'),
             'filename' => (string)($chunk['filename'] ?? ''),
             'content' => (string)($chunk['content'] ?? ''),
-            'tokens' => isset($chunk['tokens']) && is_array($chunk['tokens']) ? $chunk['tokens'] : [],
+            'tokens' => $toks,
             'score' => $cand['rerank_score'],
             'tfidf_score' => round((float)$cand['tfidf'], 4),
             'bm25_score' => round((float)$cand['bm25'], 4),
@@ -688,7 +976,7 @@ function fine_tune_hybrid_retrieve(array $chunks, string $query, int $limit = 4,
 
 /**
  * Context Builder: assembles the selected chunks into one grounded context
- * block with explicit source references, respecting a character budget.
+ * block with explicit source & section breadcrumb references, respecting a character budget.
  */
 function fine_tune_build_context(array $matches, int $maxChars = 4000): string
 {
@@ -697,12 +985,14 @@ function fine_tune_build_context(array $matches, int $maxChars = 4000): string
     $used = 0;
     foreach ($matches as $m) {
         $title = trim((string)($m['title'] ?? 'Untitled')) ?: 'Untitled';
+        $section = trim((string)($m['section_path'] ?? ''));
         $seq = (int)($m['seq'] ?? 0);
         $content = trim((string)($m['content'] ?? ''));
         if ($content === '') {
             continue;
         }
-        $block = "[Source: {$title}" . ($seq > 0 ? " · chunk #{$seq}" : '') . "]\n" . $content;
+        $label = $title . ($section !== '' && $section !== $title ? " · {$section}" : '') . ($seq > 0 ? " · chunk #{$seq}" : '');
+        $block = "[Source: {$label}]\n" . $content;
         $extra = ($blocks === [] ? 0 : 2) + mb_strlen($block);
         if ($used + $extra > $maxChars) {
             if ($blocks === []) {
@@ -788,7 +1078,7 @@ function fine_tune_is_abstain(string $answer): bool
         return true;
     }
     return (bool)preg_match(
-        "/don't know|do not know|doesn't know|not mentioned|no information|not enough information|not in the (material|document|training|files)|cannot find|can't find|not specified|no data|غير مذكور|غير متوفر|غير متاح|لا أعرف|لا اعرف|لا توجد|لا تتوفر|لا أملك|لا املك|لم يذكر|لا معلومات|لا يوجد|لا يتوفر/u",
+        "/don't know|do not know|doesn't know|not mentioned|no information|not enough information|not in the (material|document|training|files)|cannot find|can't find|not specified|no data|غير مذكور|غير متوفر|غير متاح|لا أعرف|لا اعرف|لا توجد|لا تتوفر|لا أملك|لا املك|لم يذكر|لا معلومات|لا يوجد|لا يتوفر|مش موجود|مش مذكور|مفيش معلوم|مش متوفر|لا تتضمن|لا يحتوي/u",
         $a
     );
 }
@@ -994,7 +1284,12 @@ function fine_tune_compile_manifest(array $run, array $docs, array $chunks, int 
     }
     $chunksOut = [];
     $chunkChars = 0;
-    foreach ($chunks as $c) {
+    // When the server index holds more chunks than the embedded runtime cache (e.g. 600 vs 120),
+    // select round-robin across documents so every file is represented in the local fallback cache.
+    $manifestCandidates = count($chunks) > FINE_TUNE_MANIFEST_CHUNKS
+        ? fine_tune_pick_diverse_chunks($chunks, FINE_TUNE_MANIFEST_CHUNKS)
+        : $chunks;
+    foreach ($manifestCandidates as $c) {
         if (count($chunksOut) >= FINE_TUNE_MANIFEST_CHUNKS) {
             break;
         }
@@ -1052,7 +1347,7 @@ function fine_tune_compile_manifest(array $run, array $docs, array $chunks, int 
  *   so dense Qdrant vectors are indexed and ACTUALLY scored during verification (step 5).
  * - $customChecks: list of manager-authored Q&A checks preserved across re-training.
  */
-function fine_tune_analyze(array $run, array $docs, ?callable $onStep = null, ?callable $denseIndexer = null, array $customChecks = []): array
+function fine_tune_analyze(array $run, array $docs, ?callable $onStep = null, ?callable $denseIndexer = null, array $customChecks = [], int $maxChunks = FINE_TUNE_MAX_CHUNKS): array
 {
     $steps = [];
     $emit = function (string $key, string $label, string $status, string $detail, int $progress) use (&$steps, $onStep): void {
@@ -1129,9 +1424,10 @@ function fine_tune_analyze(array $run, array $docs, ?callable $onStep = null, ?c
         . ($duplicatesSkipped > 0 ? " · {$duplicatesSkipped} duplicate(s) skipped" : '');
     $emit('extract', 'Extract, clean & deduplicate', 'completed', $extractDetail, 20);
 
-    $emit('chunk', 'Chunk & metadata', 'running', 'Splitting into sentence-aware chunks', 24);
+    $emit('chunk', 'Chunk & metadata', 'running', 'Splitting into Markdown-aware chunks', 24);
     $droppedChunks = 0;
-    $chunks = fine_tune_chunk_docs($normDocs, FINE_TUNE_CHUNK_CHARS, FINE_TUNE_MAX_CHUNKS, $droppedChunks);
+    $chunkLimit = max(FINE_TUNE_MAX_CHUNKS, $maxChunks);
+    $chunks = fine_tune_chunk_docs($normDocs, FINE_TUNE_CHUNK_CHARS, $chunkLimit, $droppedChunks);
     if ($chunks === []) {
         $error = 'The documents did not produce any readable chunks.';
         $emit('chunk', 'Chunk & metadata', 'failed', $error, 24);
@@ -1139,7 +1435,7 @@ function fine_tune_analyze(array $run, array $docs, ?callable $onStep = null, ?c
     }
     $totalUniqueChunks = count($chunks) + $droppedChunks;
     $chunkDetail = count($chunks) . ' chunks · ~' . FINE_TUNE_CHUNK_CHARS . ' chars each'
-        . ($droppedChunks > 0 ? " · {$droppedChunks} dropped (limit " . FINE_TUNE_MAX_CHUNKS . ')' : '');
+        . ($droppedChunks > 0 ? " · {$droppedChunks} dropped (limit {$chunkLimit})" : '');
     $emit('chunk', 'Chunk & metadata', 'completed', $chunkDetail, 38);
 
     $emit('index', 'Embed, Qdrant & BM25 index', 'running', 'Building BM25 + TF-IDF lexical index', 42);
@@ -1280,6 +1576,7 @@ function fine_tune_rag_config(): array
         'qdrant_url' => rtrim($env('QDRANT_URL', 'http://qdrant:6333'), '/'),
         'embeddings_url' => rtrim($env('EMBEDDINGS_SERVICE_URL', $env('EMBEDDINGS_URL', 'http://embeddings:8101')), '/'),
         'collection' => $env('FT_QDRANT_COLLECTION', FINE_TUNE_RAG_COLLECTION),
+        'knowledge_collection' => $env('KN_QDRANT_COLLECTION', KNOWLEDGE_RAG_COLLECTION),
     ];
 }
 
@@ -1378,13 +1675,19 @@ function fine_tune_embed_one(string $text, int $timeout = 20): ?array
     return $vectors[0] ?? null;
 }
 
-/** Ensures the Qdrant collection exists with the given vector size. */
-function fine_tune_qdrant_ensure(int $dim): bool
+/** Ensures a Qdrant collection exists with matching vector dimension and keyword payload indexes. */
+function fine_tune_qdrant_ensure(int $dim, ?string $collection = null): bool
 {
     $cfg = fine_tune_rag_config();
-    $base = $cfg['qdrant_url'] . '/collections/' . rawurlencode($cfg['collection']);
-    [$status] = fine_tune_http_json('GET', $base, null, 5);
+    $col = $collection ?? $cfg['collection'];
+    $base = $cfg['qdrant_url'] . '/collections/' . rawurlencode($col);
+    [$status, $info] = fine_tune_http_json('GET', $base, null, 5);
     if ($status >= 200 && $status < 300) {
+        $existingSize = $info['result']['config']['params']['vectors']['size'] ?? null;
+        if (is_int($existingSize) && $existingSize > 0 && $existingSize !== $dim) {
+            error_log("Qdrant collection $col dimension mismatch: existing=$existingSize expected=$dim");
+            return false;
+        }
         return true;
     }
     // Fail fast when Qdrant is unreachable instead of stalling another 15s on PUT.
@@ -1392,23 +1695,31 @@ function fine_tune_qdrant_ensure(int $dim): bool
         return false;
     }
     [$created] = fine_tune_http_json('PUT', $base, ['vectors' => ['size' => $dim, 'distance' => 'Cosine']], 15);
-    return $created >= 200 && $created < 300;
+    if ($created < 200 || $created >= 300) {
+        return false;
+    }
+    // Create keyword payload indexes for fast multi-tenant filtering (best-effort).
+    foreach (['tenant_id', 'agent_id', 'run_id', 'doc_id', 'circle_id'] as $field) {
+        fine_tune_http_json('PUT', $base . '/index', ['field_name' => $field, 'field_schema' => 'keyword'], 5);
+    }
+    return true;
 }
 
 /** Deletes Qdrant points matching payload equalities, e.g. ['tenant_id'=>..,'run_id'=>..]. Best effort. */
-function fine_tune_qdrant_delete(array $must): void
+function fine_tune_qdrant_delete(array $must, ?string $collection = null): void
 {
     if ($must === []) {
         return;
     }
     $cfg = fine_tune_rag_config();
+    $col = $collection ?? $cfg['collection'];
     $conditions = [];
     foreach ($must as $key => $value) {
         $conditions[] = ['key' => (string)$key, 'match' => ['value' => $value]];
     }
     fine_tune_http_json(
         'POST',
-        $cfg['qdrant_url'] . '/collections/' . rawurlencode($cfg['collection']) . '/points/delete?wait=true',
+        $cfg['qdrant_url'] . '/collections/' . rawurlencode($col) . '/points/delete?wait=true',
         ['filter' => ['must' => $conditions]],
         15
     );
@@ -1452,7 +1763,7 @@ function fine_tune_rag_index_run(array $run, array $storedChunks, string $versio
         $runId = (string)$run['id'];
         fine_tune_qdrant_delete(['tenant_id' => $tenantId, 'run_id' => $runId]);
         $texts = array_map(
-            fn($c) => trim((string)($c['title'] ?? '')) . "\n" . (string)($c['content'] ?? ''),
+            fn($c) => trim((string)($c['title'] ?? '') . ((string)($c['section_path'] ?? '') !== '' ? ' · ' . (string)$c['section_path'] : '')) . "\n" . (string)($c['content'] ?? ''),
             $storedChunks
         );
         $vectors = [];
@@ -1490,6 +1801,7 @@ function fine_tune_rag_index_run(array $run, array $storedChunks, string $versio
                     'doc_id' => isset($c['doc_id']) && $c['doc_id'] !== null ? (string)$c['doc_id'] : null,
                     'seq' => $seq,
                     'title' => (string)($c['title'] ?? ''),
+                    'section_path' => (string)($c['section_path'] ?? ''),
                     'filename' => (string)($c['filename'] ?? ''),
                     'source' => (string)($c['source'] ?? $c['title'] ?? ''),
                     'version' => $version,
@@ -1497,14 +1809,16 @@ function fine_tune_rag_index_run(array $run, array $storedChunks, string $versio
                 ],
             ];
         }
-        [$status] = fine_tune_http_json(
-            'PUT',
-            $cfg['qdrant_url'] . '/collections/' . rawurlencode($cfg['collection']) . '/points?wait=true',
-            ['points' => $points],
-            60
-        );
-        if ($status < 200 || $status >= 300) {
-            return $fallback;
+        foreach (array_chunk($points, 100) as $batchPoints) {
+            [$status] = fine_tune_http_json(
+                'PUT',
+                $cfg['qdrant_url'] . '/collections/' . rawurlencode($cfg['collection']) . '/points?wait=true',
+                ['points' => $batchPoints],
+                60
+            );
+            if ($status < 200 || $status >= 300) {
+                return $fallback;
+            }
         }
         if ($hasDbIds) {
             q('UPDATE fine_tune_chunks SET dense_indexed=true WHERE run_id=? AND tenant_id=?', $runId, $tenantId);
@@ -1627,6 +1941,148 @@ function fine_tune_dense_scores_batch(string $tenantId, string $agentId, string 
     return $out;
 }
 
+/**
+ * Indexes one Knowledge document (converted Markdown) into the dedicated `kn_chunks`
+ * Qdrant collection so Knowledge Circles get live multilingual semantic RAG alongside
+ * Fine Tuning runs without sharing lifecycle/deletes with `ft_chunks`. Best-effort.
+ */
+function knowledge_rag_index_doc(string $tenantId, string $docId, ?string $agentId, ?string $circleId, string $title, string $filename, string $markdown): int
+{
+    try {
+        if (trim((string)(getenv('QDRANT_URL') ?: '')) === '' && trim((string)(getenv('BROKER_URL') ?: '')) === '') {
+            return 0;
+        }
+        $cfg = fine_tune_rag_config();
+        [$probe] = fine_tune_http_json('GET', $cfg['qdrant_url'] . '/collections', null, 2);
+        if ($probe === 0 || $probe >= 500) {
+            return 0;
+        }
+        $col = $cfg['knowledge_collection'];
+        fine_tune_qdrant_delete(['tenant_id' => $tenantId, 'doc_id' => $docId], $col);
+        $chunks = fine_tune_chunk_docs([['id' => $docId, 'title' => $title, 'filename' => $filename, 'content' => $markdown]], FINE_TUNE_CHUNK_CHARS, 160);
+        if ($chunks === []) {
+            return 0;
+        }
+        $texts = array_map(
+            fn($c) => trim($c['title'] . ($c['section_path'] !== '' ? ' · ' . $c['section_path'] : '')) . "\n" . $c['content'],
+            $chunks
+        );
+        $vectors = [];
+        foreach (array_chunk($texts, 32) as $batch) {
+            $bv = fine_tune_embed_texts($batch, 45);
+            if ($bv === null || count($bv) !== count($batch)) {
+                return 0;
+            }
+            foreach ($bv as $vec) {
+                $vectors[] = $vec;
+            }
+        }
+        if ($vectors === [] || !fine_tune_qdrant_ensure(count($vectors[0]), $col)) {
+            return 0;
+        }
+        $points = [];
+        foreach ($chunks as $i => $c) {
+            $points[] = [
+                'id' => fine_tune_qdrant_point_id('kn:' . $docId, (int)$c['seq']),
+                'vector' => $vectors[$i],
+                'payload' => [
+                    'tenant_id' => $tenantId,
+                    'doc_id' => $docId,
+                    'agent_id' => $agentId ?? '',
+                    'circle_id' => $circleId ?? '',
+                    'seq' => (int)$c['seq'],
+                    'title' => (string)$c['title'],
+                    'section_path' => (string)($c['section_path'] ?? ''),
+                    'filename' => (string)$c['filename'],
+                    'content' => (string)$c['content'],
+                ],
+            ];
+        }
+        foreach (array_chunk($points, 100) as $batchPoints) {
+            fine_tune_http_json('PUT', $cfg['qdrant_url'] . '/collections/' . rawurlencode($col) . '/points?wait=true', ['points' => $batchPoints], 45);
+        }
+        return count($points);
+    } catch (Throwable) {
+        return 0;
+    }
+}
+
+/** Deletes one Knowledge document's vectors from `kn_chunks`. Best-effort. */
+function knowledge_rag_delete_doc(string $tenantId, string $docId): void
+{
+    try {
+        if (trim((string)(getenv('QDRANT_URL') ?: '')) === '' && trim((string)(getenv('BROKER_URL') ?: '')) === '') {
+            return;
+        }
+        $cfg = fine_tune_rag_config();
+        fine_tune_qdrant_delete(['tenant_id' => $tenantId, 'doc_id' => $docId], $cfg['knowledge_collection']);
+    } catch (Throwable) {
+        // Soft fail when Qdrant is offline.
+    }
+}
+
+/**
+ * Semantic Qdrant search across an accessible list of Knowledge doc IDs.
+ * Returns ranked chunk matches with cosine scores, or [] when unavailable.
+ * @param list<string> $allowedDocIds
+ * @return list<array{id:?string, doc_id:string, seq:int, title:string, section_path:string, filename:string, content:string, tokens:list<string>, score:float, dense_score:float}>
+ */
+function knowledge_rag_search(string $tenantId, array $allowedDocIds, string $query, int $limit = 4, int $timeout = 4): array
+{
+    if ($allowedDocIds === [] || trim($query) === '') {
+        return [];
+    }
+    try {
+        if (trim((string)(getenv('QDRANT_URL') ?: '')) === '' && trim((string)(getenv('BROKER_URL') ?: '')) === '') {
+            return [];
+        }
+        $vector = fine_tune_embed_one($query, $timeout);
+        if ($vector === null) {
+            return [];
+        }
+        $cfg = fine_tune_rag_config();
+        $col = $cfg['knowledge_collection'];
+        [$status, $data] = fine_tune_http_json('POST', $cfg['qdrant_url'] . '/collections/' . rawurlencode($col) . '/points/query', [
+            'query' => $vector,
+            'filter' => ['must' => [
+                ['key' => 'tenant_id', 'match' => ['value' => $tenantId]],
+                ['key' => 'doc_id', 'match' => ['any' => array_values(array_unique($allowedDocIds))]],
+            ]],
+            'limit' => max(1, min(16, $limit)),
+            'with_payload' => true,
+        ], $timeout);
+        if ($status < 200 || $status >= 300 || !is_array($data)) {
+            return [];
+        }
+        $result = $data['result'] ?? [];
+        $points = is_array($result) && isset($result['points']) && is_array($result['points']) ? $result['points'] : (is_array($result) ? $result : []);
+        $out = [];
+        foreach ($points as $pt) {
+            $score = (float)($pt['score'] ?? 0.0);
+            $pl = is_array($pt['payload'] ?? null) ? $pt['payload'] : [];
+            $content = trim((string)($pl['content'] ?? ''));
+            if ($score < 0.25 || $content === '') {
+                continue;
+            }
+            $out[] = [
+                'id' => null,
+                'doc_id' => (string)($pl['doc_id'] ?? ''),
+                'seq' => (int)($pl['seq'] ?? 0),
+                'title' => (string)($pl['title'] ?? 'Knowledge'),
+                'section_path' => (string)($pl['section_path'] ?? ''),
+                'filename' => (string)($pl['filename'] ?? ''),
+                'content' => $content,
+                'tokens' => fine_tune_tokens($content),
+                'score' => round($score, 4),
+                'dense_score' => round($score, 4),
+            ];
+        }
+        return $out;
+    } catch (Throwable) {
+        return [];
+    }
+}
+
 // ---------------------------------------------------------------- database: access & output
 
 function fine_tune_bool(mixed $v): bool
@@ -1672,9 +2128,22 @@ function fine_tune_run_row(array $u, string $runId): array
 
 function fine_tune_doc_out(array $d): array
 {
+    $metaRaw = $d['conversion_meta'] ?? '{}';
+    $meta = is_array($metaRaw) ? $metaRaw : (json_decode((string)$metaRaw, true) ?: []);
+    $srcFmt = (string)($d['source_format'] ?? '');
+    if ($srcFmt === '' && !empty($d['filename']) && function_exists('doc2md_extension_of')) {
+        $srcFmt = doc2md_extension_of((string)$d['filename']);
+    }
+    $mdFile = (string)($d['markdown_filename'] ?? '');
+    if ($mdFile === '' && !empty($d['filename']) && function_exists('doc2md_markdown_filename')) {
+        $mdFile = doc2md_markdown_filename((string)$d['filename']);
+    }
     return [
         'id' => $d['id'], 'title' => $d['title'], 'filename' => $d['filename'] ?? '',
         'chars' => (int)($d['chars'] ?? 0), 'content_hash' => (string)($d['content_hash'] ?? ''),
+        'source_format' => $srcFmt, 'markdown_filename' => $mdFile,
+        'conversion_engine' => (string)($d['conversion_engine'] ?? ''),
+        'conversion_meta' => (object)$meta,
         'created_at' => $d['created_at'] ?? null,
     ];
 }
@@ -1698,7 +2167,7 @@ function fine_tune_run_out(array $run, bool $detail = true): array
         return $out;
     }
     $out['docs'] = array_map('fine_tune_doc_out', q(
-        'SELECT id, title, filename, chars, content_hash, created_at FROM fine_tune_docs WHERE run_id=? AND tenant_id=? ORDER BY created_at, id',
+        'SELECT id, title, filename, chars, content_hash, source_format, markdown_filename, conversion_engine, conversion_meta, created_at FROM fine_tune_docs WHERE run_id=? AND tenant_id=? ORDER BY created_at, id',
         $run['id'],
         $run['tenant_id']
     ));
@@ -1915,6 +2384,7 @@ function agent_build_rag_context(array $agent, string $query, array $options = [
     $maxChars = max(1200, min(7400, (int)($options['max_chars'] ?? 7000)));
     $defaultDenseTimeout = $channel === 'whatsapp' ? 2 : 4;
     $denseTimeout = max(1, min(15, (int)($options['dense_timeout'] ?? $defaultDenseTimeout)));
+    $ftLimit = max(1, min(8, (int)($options['limit'] ?? 4)));
     $tenantId = (string)($agent['tenant_id'] ?? '');
     $agentId = (string)($agent['id'] ?? '');
     $name = trim((string)($agent['name'] ?? 'Assistant'));
@@ -1980,16 +2450,16 @@ function agent_build_rag_context(array $agent, string $query, array $options = [
 
                     $denseBySeq = fine_tune_dense_scores($tenantId, $agentId, $runId, $chunks, $query, 10, false, $denseTimeout);
                     $meta['rag_mode'] = ($denseBySeq !== null && $denseBySeq !== []) ? 'hybrid' : 'lexical';
-                    $ftMatches = fine_tune_hybrid_retrieve($chunks, $query, 4, $denseBySeq);
+                    $ftMatches = fine_tune_hybrid_retrieve($chunks, $query, $ftLimit, $denseBySeq);
                     if ($ftMatches === [] || ($isOverview && count($ftTitles) > 1)) {
-                        $diverse = fine_tune_pick_diverse_chunks($chunks, $isOverview ? 5 : 3);
+                        $diverse = fine_tune_pick_diverse_chunks($chunks, $isOverview ? max(5, $ftLimit) : min(3, $ftLimit));
                         $seenSeq = array_fill_keys(array_column($ftMatches, 'seq'), true);
                         foreach ($diverse as $dc) {
                             if (!isset($seenSeq[$dc['seq']])) {
                                 $ftMatches[] = $dc;
                                 $seenSeq[$dc['seq']] = true;
                             }
-                            if (count($ftMatches) >= 5) {
+                            if (count($ftMatches) >= max(5, $ftLimit)) {
                                 break;
                             }
                         }
@@ -2018,16 +2488,31 @@ function agent_build_rag_context(array $agent, string $query, array $options = [
                 if ($meta['rag_mode'] === 'none') {
                     $meta['rag_mode'] = 'knowledge';
                 }
-                $kChunks = fine_tune_chunk_docs($kdocs, FINE_TUNE_CHUNK_CHARS, 60);
+                $kChunks = fine_tune_chunk_docs($kdocs, FINE_TUNE_CHUNK_CHARS, 120);
                 $kChunks = array_values(array_filter($kChunks, fn($c) => !isset($seenHashes[(string)($c['content_hash'] ?? '')])));
-                if ($kChunks !== []) {
-                    $limitKn = $ftMatches === [] ? 4 : 2;
-                    $foundKn = fine_tune_hybrid_retrieve($kChunks, $query, $limitKn, null);
-                    if ($foundKn === [] && ($isOverview || $ftMatches === [])) {
-                        $foundKn = fine_tune_pick_diverse_chunks($kChunks, min($limitKn, 3));
+                $limitKn = $ftMatches === [] ? $ftLimit : min(2, max(1, $ftLimit));
+                $semanticKn = knowledge_rag_search($tenantId, array_column($kdocs, 'id'), $query, $limitKn + 2, $denseTimeout);
+                $lexicalKn = $kChunks !== [] ? fine_tune_hybrid_retrieve($kChunks, $query, $limitKn, null) : [];
+                $mergedKn = [];
+                $seenKnHash = $seenHashes;
+                foreach ([...$semanticKn, ...$lexicalKn] as $km) {
+                    $kh = hash('sha256', fine_tune_normalize((string)($km['content'] ?? '')));
+                    if (isset($seenKnHash[$kh])) {
+                        continue;
                     }
-                    $knMatches = $foundKn;
+                    $seenKnHash[$kh] = true;
+                    $mergedKn[] = $km;
+                    if (count($mergedKn) >= $limitKn) {
+                        break;
+                    }
                 }
+                if ($semanticKn !== [] && $meta['rag_mode'] === 'knowledge') {
+                    $meta['rag_mode'] = 'hybrid';
+                }
+                if ($mergedKn === [] && $kChunks !== [] && ($isOverview || $ftMatches === [])) {
+                    $mergedKn = fine_tune_pick_diverse_chunks($kChunks, min($limitKn, 3));
+                }
+                $knMatches = $mergedKn;
             }
         } catch (Throwable) {
             // Soft fail when knowledge tables are unavailable in unit tests.
@@ -2131,7 +2616,8 @@ function fine_tune_overview(array $u): array
         'agents' => $out,
         'budget' => FINE_TUNE_AGENT_BUDGET,
         'max_file_mb' => (int)(FINE_TUNE_MAX_FILE_BYTES / 1048576),
-        'max_chunks' => FINE_TUNE_MAX_CHUNKS,
+        'max_chunks' => FINE_TUNE_SERVER_MAX_CHUNKS,
+        'runtime_max_chunks' => FINE_TUNE_MAX_CHUNKS,
         'extensions' => KNOWLEDGE_EXT,
         'threshold' => FINE_TUNE_PASS_SCORE,
         'pass_score' => FINE_TUNE_PASS_SCORE,
@@ -2181,23 +2667,41 @@ function fine_tune_add_doc(array $u, string $runId, array $b): array
     if ($count >= FINE_TUNE_DOCS_PER_RUN) {
         api_fail(409, 'A training run can hold at most ' . FINE_TUNE_DOCS_PER_RUN . ' files.');
     }
-    [$title, $filename, $text] = knowledge_doc_input($b);
+    $in = function_exists('knowledge_doc_convert_input')
+        ? knowledge_doc_convert_input($b)
+        : (function () use ($b): array {
+            [$t, $f, $c] = knowledge_doc_input($b);
+            return ['title' => $t, 'filename' => $f, 'content' => $c, 'source_format' => '', 'markdown_filename' => '', 'conversion_engine' => '', 'conversion_meta' => [], 'warnings' => []];
+        })();
+    $title = $in['title'];
+    $filename = $in['filename'];
+    $text = $in['content'];
     if (mb_strlen($text) > FINE_TUNE_DOC_MAX_CHARS) {
         $text = mb_substr($text, 0, FINE_TUNE_DOC_MAX_CHARS);
     }
     $id = uuid4();
     $contentHash = hash('sha256', fine_tune_normalize($text));
     q(
-        'INSERT INTO fine_tune_docs(id, run_id, tenant_id, title, filename, content, chars, created_by, content_hash) VALUES (?,?,?,?,?,?,?,?,?)',
-        $id, $run['id'], $u['tenant_id'], $title, $filename, $text, mb_strlen($text), $u['id'] ?? null, $contentHash
+        'INSERT INTO fine_tune_docs(id, run_id, tenant_id, title, filename, content, chars, created_by, content_hash, source_format, markdown_filename, conversion_engine, conversion_meta) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?::jsonb)',
+        $id, $run['id'], $u['tenant_id'], $title, $filename, $text, mb_strlen($text), $u['id'] ?? null, $contentHash,
+        $in['source_format'], $in['markdown_filename'], $in['conversion_engine'],
+        json_encode($in['conversion_meta'], JSON_UNESCAPED_UNICODE)
     );
     if ($run['status'] === 'failed') {
         q("UPDATE fine_tune_runs SET status='draft', error=NULL, updated_at=now() WHERE id=? AND tenant_id=?", $run['id'], $u['tenant_id']);
     } else {
         q('UPDATE fine_tune_runs SET updated_at=now() WHERE id=? AND tenant_id=?', $run['id'], $u['tenant_id']);
     }
-    $doc = q1('SELECT id, title, filename, chars, content_hash, created_at FROM fine_tune_docs WHERE id=?', $id);
-    return ['doc' => fine_tune_doc_out($doc), 'run' => fine_tune_run_get($u, $run['id'])];
+    $doc = q1('SELECT id, title, filename, chars, content_hash, source_format, markdown_filename, conversion_engine, conversion_meta, created_at FROM fine_tune_docs WHERE id=?', $id);
+    if (!$doc) {
+        $doc = [
+            'id' => $id, 'title' => $title, 'filename' => $filename, 'chars' => mb_strlen($text),
+            'content_hash' => $contentHash, 'source_format' => $in['source_format'],
+            'markdown_filename' => $in['markdown_filename'], 'conversion_engine' => $in['conversion_engine'],
+            'conversion_meta' => $in['conversion_meta'], 'created_at' => gmdate('c'),
+        ];
+    }
+    return ['doc' => fine_tune_doc_out($doc), 'run' => fine_tune_run_get($u, $run['id']), 'warnings' => $in['warnings']];
 }
 
 function fine_tune_delete_doc(array $u, string $runId, string $docId): array
@@ -2260,13 +2764,14 @@ function fine_tune_train_start(array $u, string $runId): array
 function fine_tune_stored_chunks(string $tenantId, string $runId): array
 {
     $rows = q(
-        'SELECT id, run_id, agent_id, doc_id, seq, title, filename, content, tokens, content_hash, dense_indexed
+        'SELECT id, run_id, agent_id, doc_id, seq, title, filename, section_path, content, tokens, content_hash, dense_indexed
          FROM fine_tune_chunks WHERE run_id=? AND tenant_id=? ORDER BY seq, id',
         $runId, $tenantId
     );
     return array_map(fn($r) => [
         'id' => $r['id'], 'seq' => (int)$r['seq'], 'doc_id' => $r['doc_id'],
         'title' => $r['title'], 'filename' => (string)($r['filename'] ?? ''),
+        'section_path' => (string)($r['section_path'] ?? ''),
         'source' => (string)($r['filename'] ?? '') !== '' ? (string)$r['filename'] : (string)$r['title'],
         'content' => $r['content'], 'tokens' => fine_tune_json($r['tokens'] ?? []),
         'content_hash' => (string)($r['content_hash'] ?? ''),
@@ -2294,7 +2799,8 @@ function fine_tune_retrieve_api(array $u, string $runId, array $b): array
         'query' => $query,
         'rag_mode' => $denseBySeq !== null && $denseBySeq !== [] ? 'hybrid' : 'lexical',
         'matches' => array_map(fn($m) => [
-            'id' => $m['id'], 'seq' => $m['seq'], 'title' => $m['title'], 'content' => $m['content'],
+            'id' => $m['id'], 'seq' => $m['seq'], 'title' => $m['title'],
+            'section_path' => $m['section_path'] ?? '', 'content' => $m['content'],
             'score' => $m['score'],
             'dense_score' => $m['dense_score'] ?? null,
             'bm25_score' => $m['bm25_score'] ?? null,
@@ -2424,13 +2930,40 @@ function fine_tune_doc_get(array $u, string $runId, string $docId): array
         api_fail(404, 'Document not found');
     }
     $d = q1(
-        'SELECT id, title, filename, content, chars, content_hash, created_at FROM fine_tune_docs WHERE id=? AND run_id=? AND tenant_id=?',
+        'SELECT id, title, filename, content, chars, content_hash, source_format, markdown_filename, conversion_engine, conversion_meta, created_at FROM fine_tune_docs WHERE id=? AND run_id=? AND tenant_id=?',
         $docId, $run['id'], $u['tenant_id']
     );
     if (!$d) {
         api_fail(404, 'Document not found');
     }
     return fine_tune_doc_out($d) + ['content' => (string)$d['content']];
+}
+
+/** Optional AI Markdown polish for a draft/failed Fine Tuning document (via broker / Agent Father provider). */
+function fine_tune_polish_doc(array $u, string $runId, string $docId): array
+{
+    $run = fine_tune_run_row($u, $runId);
+    fine_tune_edit_guard($run);
+    if (!is_uuid($docId)) {
+        api_fail(404, 'Document not found');
+    }
+    $d = q1(
+        'SELECT id, title, filename, content, chars, content_hash, source_format, markdown_filename, conversion_engine, conversion_meta, created_at FROM fine_tune_docs WHERE id=? AND run_id=? AND tenant_id=?',
+        $docId, $run['id'], $u['tenant_id']
+    );
+    if (!$d) {
+        api_fail(404, 'Document not found');
+    }
+    $scope = function_exists('key_scope_for') ? key_scope_for($u['tenant_id']) : '';
+    $polished = doc2md_polish_with_ai((string)$d['content'], (string)$d['title'], $scope);
+    $newHash = hash('sha256', fine_tune_normalize($polished['markdown']));
+    q(
+        'UPDATE fine_tune_docs SET content=?, chars=?, content_hash=?, conversion_engine=?, conversion_meta=?::jsonb WHERE id=? AND run_id=? AND tenant_id=?',
+        $polished['markdown'], $polished['chars'], $newHash, $polished['engine'],
+        json_encode($polished['meta'], JSON_UNESCAPED_UNICODE), $docId, $run['id'], $u['tenant_id']
+    );
+    $row = q1('SELECT id, title, filename, content, chars, content_hash, source_format, markdown_filename, conversion_engine, conversion_meta, created_at FROM fine_tune_docs WHERE id=?', $docId);
+    return ['doc' => fine_tune_doc_out($row ?: $d) + ['content' => $polished['markdown']], 'truncated' => $polished['truncated']];
 }
 
 /**
@@ -2444,7 +2977,7 @@ function fine_tune_share_doc_to_knowledge(array $u, string $runId, string $docId
         api_fail(404, 'Document not found');
     }
     $d = q1(
-        'SELECT id, title, filename, content, chars FROM fine_tune_docs WHERE id=? AND run_id=? AND tenant_id=?',
+        'SELECT id, title, filename, content, chars, source_format, markdown_filename, conversion_engine, conversion_meta FROM fine_tune_docs WHERE id=? AND run_id=? AND tenant_id=?',
         $docId, $run['id'], $u['tenant_id']
     );
     if (!$d) {
@@ -2461,13 +2994,17 @@ function fine_tune_share_doc_to_knowledge(array $u, string $runId, string $docId
         api_fail(409, 'Your company already has ' . KNOWLEDGE_MAX_DOCS . ' knowledge files. Remove some before sharing more.');
     }
     $id = uuid4();
+    $convMetaRaw = $d['conversion_meta'] ?? '{}';
+    $convMetaJson = is_string($convMetaRaw) ? $convMetaRaw : json_encode($convMetaRaw, JSON_UNESCAPED_UNICODE);
     q(
-        'INSERT INTO knowledge_docs(id, tenant_id, agent_id, circle_id, title, filename, content, chars, created_by) VALUES (?,?,?,?,?,?,?,?,?)',
+        'INSERT INTO knowledge_docs(id, tenant_id, agent_id, circle_id, title, filename, content, chars, source_format, markdown_filename, conversion_engine, conversion_meta, created_by) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
         $id, $u['tenant_id'], $run['agent_id'], null, (string)$d['title'], (string)($d['filename'] ?? ''),
-        (string)$d['content'], (int)$d['chars'], $u['id'] ?? null
+        (string)$d['content'], (int)$d['chars'], (string)($d['source_format'] ?? ''), (string)($d['markdown_filename'] ?? ''),
+        (string)($d['conversion_engine'] ?? ''), $convMetaJson, $u['id'] ?? null
     );
+    knowledge_rag_index_doc($u['tenant_id'], $id, (string)$run['agent_id'], null, (string)$d['title'], (string)($d['filename'] ?? ''), (string)$d['content']);
     $row = q1('SELECT id, agent_id, circle_id, title, filename, chars, created_at FROM knowledge_docs WHERE id=?', $id);
-    return ['doc' => knowledge_doc_out($row), 'already_shared' => false];
+    return ['doc' => knowledge_doc_out($row ?: ['id' => $id, 'agent_id' => $run['agent_id'], 'circle_id' => null, 'title' => $d['title'], 'filename' => $d['filename'] ?? '', 'chars' => $d['chars'], 'created_at' => gmdate('c')]), 'already_shared' => false];
 }
 
 /** Adds a manager-authored Q&A verification check to a training run and evaluates it immediately. */
@@ -2750,15 +3287,16 @@ function fine_tune_process_run(array $run): void
             return ['rag' => $rag, 'scorer' => $scorer, 'batch_scorer' => $batchScorer];
         };
 
-        $res = fine_tune_analyze($run, $docs, $onStep, $denseIndexer, $customChecks);
+        $res = fine_tune_analyze($run, $docs, $onStep, $denseIndexer, $customChecks, FINE_TUNE_SERVER_MAX_CHUNKS);
         q('DELETE FROM fine_tune_chunks WHERE run_id=? AND tenant_id=?', $runId, $tenantId);
         q('DELETE FROM fine_tune_checks WHERE run_id=? AND tenant_id=?', $runId, $tenantId);
         $denseFlag = !empty($res['summary']['dense_indexed']);
         foreach ($res['chunks'] as $c) {
             q(
-                'INSERT INTO fine_tune_chunks(run_id, tenant_id, agent_id, doc_id, seq, title, filename, content, tokens, content_hash, dense_indexed)
-                 VALUES (?,?,?,?,?,?,?,?,?::jsonb,?,?)',
-                $runId, $tenantId, $agentId, $c['doc_id'], (int)$c['seq'], $c['title'], (string)($c['filename'] ?? ''), $c['content'],
+                'INSERT INTO fine_tune_chunks(run_id, tenant_id, agent_id, doc_id, seq, title, filename, section_path, content, tokens, content_hash, dense_indexed)
+                 VALUES (?,?,?,?,?,?,?,?,?,?::jsonb,?,?)',
+                $runId, $tenantId, $agentId, $c['doc_id'], (int)$c['seq'], $c['title'], (string)($c['filename'] ?? ''),
+                (string)($c['section_path'] ?? ''), $c['content'],
                 json_encode($c['tokens'], JSON_UNESCAPED_UNICODE), (string)($c['content_hash'] ?? ''), $denseFlag
             );
         }

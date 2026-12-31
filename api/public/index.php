@@ -507,6 +507,9 @@ if ($route('POST', '/api/knowledge/circles/([0-9a-f-]+)/docs')) {
 if ($route('GET', '/api/knowledge/docs/([0-9a-f-]+)')) {
     json_out(knowledge_doc_get($u, $m[1]));
 }
+if ($route('POST', '/api/knowledge/docs/([0-9a-f-]+)/polish')) {
+    json_out(knowledge_polish_doc($u, $m[1]));
+}
 if ($route('DELETE', '/api/knowledge/docs/([0-9a-f-]+)')) {
     json_out(knowledge_delete_doc($u, $m[1]));
 }
@@ -574,6 +577,9 @@ if ($route('POST', '/api/fine-tuning/runs/([0-9a-f-]+)/docs')) {
 }
 if ($route('GET', '/api/fine-tuning/runs/([0-9a-f-]+)/docs/([0-9a-f-]+)')) {
     json_out(fine_tune_doc_get($u, $m[1], $m[2]));
+}
+if ($route('POST', '/api/fine-tuning/runs/([0-9a-f-]+)/docs/([0-9a-f-]+)/polish')) {
+    json_out(fine_tune_polish_doc($u, $m[1], $m[2]));
 }
 if ($route('POST', '/api/fine-tuning/runs/([0-9a-f-]+)/docs/([0-9a-f-]+)/share')) {
     json_out(fine_tune_share_doc_to_knowledge($u, $m[1], $m[2]), 201);
@@ -767,11 +773,17 @@ if ($route('DELETE', '/api/agent-father/chats/([0-9a-f-]+)')) {
 }
 
 if ($route('POST', '/api/agent-father/extract')) {
-    [$title, $filename, $text] = knowledge_doc_input(body(KNOWLEDGE_MAX_BODY_BYTES));
-    $trimmed = mb_substr($text, 0, 18000);
+    $in = knowledge_doc_convert_input(body(KNOWLEDGE_MAX_BODY_BYTES));
+    $text = $in['content'];
+    $trimmed = mb_substr($text, 0, 20000);
     json_out([
-        'title' => $title,
-        'filename' => $filename,
+        'title' => $in['title'],
+        'filename' => $in['filename'],
+        'markdown_filename' => $in['markdown_filename'],
+        'source_format' => $in['source_format'],
+        'conversion_engine' => $in['conversion_engine'],
+        'conversion_meta' => $in['conversion_meta'],
+        'warnings' => $in['warnings'],
         'chars' => mb_strlen($text),
         'truncated' => mb_strlen($text) > mb_strlen($trimmed),
         'text' => $trimmed,

@@ -640,4 +640,8 @@ if ($route('POST', '/voice/transcribe')) {
     out(voice_transcribe(body(VOICE_BROKER_BODY_BYTES), SECRETS_DIR, $scope));
 }
 
+if ($route('POST', '/agentfather/markdown-polish')) {
+    out(af_markdown_polish(body(), SECRETS_DIR, $scope));
+}
+
 fail(404, 'not found');

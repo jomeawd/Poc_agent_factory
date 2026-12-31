@@ -283,8 +283,8 @@
             <section class="kn-ft-section" id="kn-ft-section">
               <div class="kn-ft-head">
                 <div>
-                  <h2 class="kn-section-title">Fine Tuning <span class="ft-mode-badge">Hybrid RAG</span></h2>
-                  <p class="muted small kn-section-sub">Upload documents or notes to train each agent using BM25 + TF-IDF + Qdrant semantic embeddings (not model weight retraining), verify with custom &amp; automated checks, and publish live.</p>
+                  <h2 class="kn-section-title">Fine Tuning <span class="ft-mode-badge">MD → Hybrid RAG</span></h2>
+                  <p class="muted small kn-section-sub">Every uploaded file (PDF/OCR, Word, PowerPoint, Excel, ODF, HTML, EPUB, EML, CSV, JSON, code, images &amp; more) is automatically converted to clean structured Markdown (<code>.md</code>) before Markdown-aware chunking, BM25 + TF-IDF + Qdrant semantic embeddings, and verification.</p>
                 </div>
                 <div class="kn-ft-stats" id="ft-stats"></div>
               </div>
@@ -294,10 +294,10 @@
                 <div class="ft-agents" id="ft-agents"></div>
                 <div id="ft-workspace"></div>
                 <p class="ft-limits muted small" id="ft-limits"></p>
-                <input type="file" id="ft-file" multiple hidden accept=".pdf,.docx,.pptx,.xlsx,.odt,.rtf,.txt,.md,.markdown,.csv,.tsv,.json,.xml,.yaml,.yml,.log,.ini,.html,.htm,.sql,.toml,.conf,.cfg,.rst,.adoc,.tex,.py,.js,.ts,.tsx,.jsx,.php,.css,.go,.rs,.sh,.java,.c,.cpp,.h">
+                <input type="file" id="ft-file" multiple hidden accept=".pdf,.doc,.docx,.docm,.ppt,.pptx,.pptm,.xls,.xlsx,.xlsm,.odt,.odp,.ods,.rtf,.txt,.md,.markdown,.csv,.tsv,.json,.jsonl,.ndjson,.xml,.svg,.yaml,.yml,.log,.ini,.html,.htm,.xhtml,.sql,.toml,.conf,.cfg,.properties,.env,.rst,.adoc,.asciidoc,.org,.tex,.wiki,.epub,.eml,.mbox,.ipynb,.srt,.vtt,.zip,.png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff,.gif,.py,.js,.mjs,.cjs,.ts,.tsx,.jsx,.php,.css,.scss,.go,.rs,.sh,.bash,.zsh,.java,.kt,.c,.cpp,.hpp,.h,.cs,.rb,.graphql,.proto,.r,.swift,.dart">
               </div>
             </section>
-            <input type="file" id="kn-file" multiple hidden accept=".pdf,.docx,.pptx,.xlsx,.odt,.rtf,.txt,.md,.markdown,.csv,.tsv,.json,.xml,.yaml,.yml,.log,.ini,.html,.htm,.sql,.toml,.conf,.cfg,.rst,.adoc,.tex,.py,.js,.ts,.tsx,.jsx,.php,.css,.go,.rs,.sh,.java,.c,.cpp,.h">
+            <input type="file" id="kn-file" multiple hidden accept=".pdf,.doc,.docx,.docm,.ppt,.pptx,.pptm,.xls,.xlsx,.xlsm,.odt,.odp,.ods,.rtf,.txt,.md,.markdown,.csv,.tsv,.json,.jsonl,.ndjson,.xml,.svg,.yaml,.yml,.log,.ini,.html,.htm,.xhtml,.sql,.toml,.conf,.cfg,.properties,.env,.rst,.adoc,.asciidoc,.org,.tex,.wiki,.epub,.eml,.mbox,.ipynb,.srt,.vtt,.zip,.png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff,.gif,.py,.js,.mjs,.cjs,.ts,.tsx,.jsx,.php,.css,.scss,.go,.rs,.sh,.bash,.zsh,.java,.kt,.c,.cpp,.hpp,.h,.cs,.rb,.graphql,.proto,.r,.swift,.dart">
           </div>
         </div>
 
@@ -419,7 +419,7 @@
               <div class="af-question-dock" id="af-question-dock" hidden></div>
               <form class="af-composer" id="af-form">
                 <div class="af-attach-tray" id="af-attach-tray" hidden></div>
-                <input type="file" id="af-file-input" multiple hidden accept=".png,.jpg,.jpeg,.webp,.gif,.pdf,.docx,.pptx,.xlsx,.odt,.rtf,.txt,.md,.markdown,.csv,.tsv,.json,.xml,.yaml,.yml,.log,.ini,.html,.htm,.sql,.toml,.conf,.cfg,.rst,.adoc,.tex,.py,.js,.ts,.tsx,.jsx,.php,.css,.go,.rs,.sh,.java,.c,.cpp,.h">
+                <input type="file" id="af-file-input" multiple hidden accept=".png,.jpg,.jpeg,.webp,.gif,.bmp,.tif,.tiff,.pdf,.doc,.docx,.docm,.ppt,.pptx,.pptm,.xls,.xlsx,.xlsm,.odt,.odp,.ods,.rtf,.txt,.md,.markdown,.csv,.tsv,.json,.jsonl,.ndjson,.xml,.svg,.yaml,.yml,.log,.ini,.html,.htm,.xhtml,.sql,.toml,.conf,.cfg,.properties,.env,.rst,.adoc,.asciidoc,.org,.tex,.wiki,.epub,.eml,.mbox,.ipynb,.srt,.vtt,.zip,.py,.js,.mjs,.cjs,.ts,.tsx,.jsx,.php,.css,.scss,.go,.rs,.sh,.bash,.zsh,.java,.kt,.c,.cpp,.hpp,.h,.cs,.rb,.graphql,.proto,.r,.swift,.dart">
                 <textarea id="af-input" rows="2" dir="auto" placeholder="Assign a task to Agent Father or type / for commands…"></textarea>
 
                 <div class="af-comp-bar">
@@ -531,7 +531,14 @@
 </div>
 
 <dialog id="kn-doc-dialog" class="pw-dialog kn-doc-dialog" aria-labelledby="kn-doc-title">
-  <div class="kn-doc-head"><h3 id="kn-doc-title">File</h3><button class="btn small" type="button" id="kn-doc-close">Close</button></div>
+  <div class="kn-doc-head">
+    <h3 id="kn-doc-title">File</h3>
+    <div class="row-btns">
+      <button class="btn small" type="button" id="kn-doc-polish" title="Optionally polish Markdown structure with Agent Father's AI provider (preserves all facts verbatim)" hidden>✨ Polish with AI</button>
+      <button class="btn small" type="button" id="kn-doc-download" title="Download converted Markdown (.md)">Download .md</button>
+      <button class="btn small" type="button" id="kn-doc-close">Close</button>
+    </div>
+  </div>
   <p class="muted small" id="kn-doc-meta"></p>
   <pre class="kn-doc-body" id="kn-doc-body"></pre>
 </dialog>

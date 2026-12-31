@@ -169,20 +169,33 @@ function af_sanitize_chat_images(array $raw): array
     return $out;
 }
 
+/** Builds a Hermes v1.1.2-compatible session chat payload (OpenAI multimodal content parts for images). */
+function af_hermes_message_payload(string $message, array $images = []): array
+{
+    if ($images === []) {
+        return ['message' => $message];
+    }
+    $parts = [['type' => 'text', 'text' => $message]];
+    foreach ($images as $img) {
+        $mime = (string)($img['mime_type'] ?? 'image/png');
+        $b64 = (string)($img['data_base64'] ?? '');
+        if ($b64 === '') {
+            continue;
+        }
+        $parts[] = [
+            'type' => 'image_url',
+            'image_url' => ['url' => 'data:' . $mime . ';base64,' . $b64],
+        ];
+    }
+    return ['message' => count($parts) > 1 ? $parts : $message];
+}
+
 function send_hermes_chat_turn(array $runtime, string $hermesSessionId, string $message, array $images = [], bool $assumeSessionExists = false): string
 {
     if (!$assumeSessionExists) {
         ensure_hermes_session($runtime, $hermesSessionId);
     }
-    $payload = ['message' => $message];
-    if ($images !== []) {
-        $payload['images'] = array_map(fn(array $img): array => [
-            'name' => $img['name'],
-            'mime_type' => $img['mime_type'],
-            'data' => $img['data_base64'],
-            'url' => 'data:' . $img['mime_type'] . ';base64,' . $img['data_base64'],
-        ], $images);
-    }
+    $payload = af_hermes_message_payload($message, $images);
     [$code, $resp] = hermes_api_call(
         $runtime,
         'POST',
@@ -233,13 +246,23 @@ function af_tool_status_label(string $toolName): string
         '_thinking', 'thinking', 'reasoning' => 'Thinking',
         'list_agents' => 'Checking your agents',
         'get_agent' => 'Reading agent details',
-        'list_providers' => 'Checking providers',
-        'list_skills', 'get_skills_catalog' => 'Checking skills',
+        'get_agent_logs' => 'Reading agent logs',
+        'list_team' => 'Checking team members',
+        'list_providers', 'list_connected_providers' => 'Checking providers',
+        'list_skills', 'get_skills_catalog', 'list_skill_catalog' => 'Checking skills',
         'get_company_profile' => 'Reading company profile',
+        'list_connected_apps' => 'Checking connected apps',
+        'get_rag_status' => 'Checking RAG status',
+        'search_agent_rag' => 'Searching RAG knowledge',
+        'github_list_repos' => 'Listing GitHub repos',
+        'github_list_issues' => 'Checking GitHub issues',
+        'github_create_issue' => 'Creating GitHub issue',
+        'github_read_file' => 'Reading GitHub file',
+        'email_list_recent' => 'Checking recent emails',
         'propose_create_agent' => 'Drafting new agent',
         'propose_edit_agent' => 'Drafting agent updates',
-        'propose_update_skills' => 'Preparing skills update',
-        'propose_update_features' => 'Preparing feature changes',
+        'propose_update_skills', 'propose_manage_skills' => 'Preparing skills update',
+        'propose_update_features', 'propose_manage_features' => 'Preparing feature changes',
         'propose_switch_agent' => 'Preparing status change',
         'propose_redeploy_agent' => 'Preparing redeploy',
         'propose_delete_agent' => 'Preparing removal',
@@ -345,15 +368,7 @@ function send_hermes_chat_stream(
     if (!$assumeSessionExists) {
         ensure_hermes_session($runtime, $hermesSessionId);
     }
-    $payload = ['message' => $message];
-    if ($images !== []) {
-        $payload['images'] = array_map(fn(array $img): array => [
-            'name' => $img['name'],
-            'mime_type' => $img['mime_type'],
-            'data' => $img['data_base64'],
-            'url' => 'data:' . $img['mime_type'] . ';base64,' . $img['data_base64'],
-        ], $images);
-    }
+    $payload = af_hermes_message_payload($message, $images);
 
     $custom = hermes_stream_handler();
     $attempt = function (array $reqPayload) use ($runtime, $hermesSessionId, $onEvent, $shouldAbort, $custom): array {
@@ -1048,7 +1063,7 @@ function af_apply_proposal(string $proposalId, array $u, array $body = []): arra
                 );
                 $targetAgentId = $agent['id'];
                 $note = $token === ''
-                    ? "Created agent {$agent['name']} (WhatsApp code #{$agent['id'][0]}{$agent['id'][1]}{$agent['id'][2]}{$agent['id'][3]}{$agent['id'][4]}{$agent['id'][5]}{$agent['id'][6]}{$agent['id'][7]}). Deployment started."
+                    ? "Created agent {$agent['name']} (WhatsApp code #" . substr(strtolower((string)$agent['id']), 0, 8) . "). Deployment started."
                     : "Created agent {$agent['name']} ({$agent['channel_account']}). Deployment started.";
                 break;
             case 'edit':
@@ -1123,22 +1138,22 @@ function af_update_proposal(string $proposalId, array $u, array $body): array
     $cfg = is_array($payload['config'] ?? null) ? $payload['config'] : [];
     if (array_key_exists('name', $body)) {
         $name = trim((string)$body['name']);
-        if (mb_strlen($name) < 2 || mb_strlen($name) > 60) {
-            api_fail(422, 'Name must be 2 to 60 characters.');
+        if (!preg_match("/^[A-Za-z0-9][A-Za-z0-9 _'\-]{1,39}$/", $name)) {
+            api_fail(422, "Name must be 2–40 letters, digits, spaces, - _ '.");
         }
         $cfg['name'] = $name;
     }
     if (array_key_exists('job', $body)) {
         $job = trim((string)$body['job']);
-        if ($job === '' || mb_strlen($job) > 200) {
-            api_fail(422, 'Job description must be 1 to 200 characters.');
+        if (mb_strlen($job) < 3 || mb_strlen($job) > 160) {
+            api_fail(422, 'Job description must be 3 to 160 characters.');
         }
         $cfg['job'] = $job;
     }
     if (array_key_exists('instructions', $body)) {
         $inst = trim((string)$body['instructions']);
-        if ($inst === '' || mb_strlen($inst) > 8000) {
-            api_fail(422, 'Instructions must be 1 to 8000 characters.');
+        if (mb_strlen($inst) < 5 || mb_strlen($inst) > AF_INSTRUCTIONS_MAX) {
+            api_fail(422, 'Instructions must be 5 to ' . AF_INSTRUCTIONS_MAX . ' characters.');
         }
         $cfg['instructions'] = $inst;
     }
@@ -1150,7 +1165,18 @@ function af_update_proposal(string $proposalId, array $u, array $body): array
         if (!is_array($raw)) {
             api_fail(422, 'Red lines must be a list of rules.');
         }
-        $cfg['prohibited_tasks'] = array_values(array_slice(array_filter(array_map('strval', $raw), fn($s) => trim($s) !== ''), 0, 20));
+        $tasks = [];
+        foreach (array_slice($raw, 0, 20) as $rule) {
+            $r = trim((string)$rule);
+            if ($r === '') {
+                continue;
+            }
+            if (mb_strlen($r) > 300) {
+                api_fail(422, 'Each red line must be under 300 characters.');
+            }
+            $tasks[] = $r;
+        }
+        $cfg['prohibited_tasks'] = $tasks;
     }
     $payload['config'] = $cfg;
     $title = 'Create ' . ($cfg['name'] ?? 'agent');
@@ -1441,6 +1467,28 @@ function af_mcp_tools(): array
             'inputSchema' => [
                 'type' => 'object',
                 'properties' => ['limit' => ['type' => 'integer', 'description' => 'Number of recent emails (1-15, default 8)']],
+            ],
+        ],
+        [
+            'name' => 'get_rag_status',
+            'description' => 'Inspect detailed RAG & Document-to-Markdown status for an agent (attached files, formats, conversion engine, chunk count, Qdrant dense index, verification score, Knowledge docs).',
+            'inputSchema' => [
+                'type' => 'object',
+                'properties' => ['agent' => ['type' => 'string', 'description' => 'Agent UUID or exact name']],
+                'required' => ['agent'],
+            ],
+        ],
+        [
+            'name' => 'search_agent_rag',
+            'description' => 'Run a live read-only hybrid RAG search (Qdrant dense + BM25 + TF-IDF + Arabic light-stemming) across an agent\'s trained files and Knowledge Circle documents to inspect grounding and coverage.',
+            'inputSchema' => [
+                'type' => 'object',
+                'properties' => [
+                    'agent' => ['type' => 'string', 'description' => 'Agent UUID or exact name'],
+                    'query' => ['type' => 'string', 'description' => 'Search query or question (1-500 chars)'],
+                    'limit' => ['type' => 'integer', 'description' => 'Max excerpts (1-8, default 4)'],
+                ],
+                'required' => ['agent', 'query'],
             ],
         ],
         [
@@ -1864,6 +1912,50 @@ function mcp_call_tool(string $name, array $args, ?array $ctxOverride = null): a
 
         case 'email_list_recent':
             return connectors_email_list($u, (int)($args['limit'] ?? 8));
+
+        case 'get_rag_status':
+            $a = mcp_resolve_agent((string)($args['agent'] ?? ''), $u);
+            $rag = function_exists('agent_rag_summary') ? agent_rag_summary($u['tenant_id'], (string)$a['id']) : ['active' => false];
+            $docFormats = [];
+            try {
+                if (!empty($rag['run_id'])) {
+                    foreach (q('SELECT source_format, conversion_engine, count(*) AS n FROM fine_tune_docs WHERE tenant_id=? AND run_id=? GROUP BY source_format, conversion_engine', $u['tenant_id'], (string)$rag['run_id']) as $fr) {
+                        $docFormats[] = ['format' => (string)($fr['source_format'] ?? ''), 'engine' => (string)($fr['conversion_engine'] ?? ''), 'count' => (int)($fr['n'] ?? 0)];
+                    }
+                }
+            } catch (Throwable) {
+                // Soft defaults in minimal mocks.
+            }
+            return [
+                'agent_id' => $a['id'],
+                'name' => $a['name'],
+                'rag' => $rag,
+                'doc_formats' => $docFormats,
+                'doc2md_enabled' => true,
+            ];
+
+        case 'search_agent_rag':
+            $a = mcp_resolve_agent((string)($args['agent'] ?? ''), $u);
+            $query = trim((string)($args['query'] ?? ''));
+            if ($query === '' || mb_strlen($query) > 500) {
+                api_fail(422, 'Provide a search query (1 to 500 characters).');
+            }
+            $limit = max(1, min(8, (int)($args['limit'] ?? 4)));
+            if (!function_exists('agent_build_rag_context')) {
+                return ['agent_id' => $a['id'], 'name' => $a['name'], 'has_rag' => false, 'context' => ''];
+            }
+            $built = agent_build_rag_context($a, $query, ['channel' => 'fine_tuning', 'max_chars' => 5500, 'dense_timeout' => 5, 'limit' => $limit]);
+            return [
+                'agent_id' => $a['id'],
+                'name' => $a['name'],
+                'query' => $query,
+                'limit' => $limit,
+                'has_rag' => (bool)($built['meta']['has_rag'] ?? false),
+                'rag_mode' => (string)($built['meta']['rag_mode'] ?? 'none'),
+                'files' => $built['meta']['files'] ?? [],
+                'chunks_used' => (int)($built['meta']['chunks_used'] ?? 0),
+                'context' => $built['context'],
+            ];
 
         case 'propose_send_email':
             $to = trim((string)($args['to'] ?? ''));

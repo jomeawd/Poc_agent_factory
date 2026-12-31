@@ -275,6 +275,16 @@ ALTER TABLE fine_tune_docs ADD COLUMN IF NOT EXISTS content_hash text NOT NULL D
 ALTER TABLE fine_tune_chunks ADD COLUMN IF NOT EXISTS filename text NOT NULL DEFAULT '';
 ALTER TABLE fine_tune_chunks ADD COLUMN IF NOT EXISTS content_hash text NOT NULL DEFAULT '';
 ALTER TABLE fine_tune_chunks ADD COLUMN IF NOT EXISTS dense_indexed boolean NOT NULL DEFAULT false;
+ALTER TABLE fine_tune_chunks ADD COLUMN IF NOT EXISTS section_path text NOT NULL DEFAULT '';
+-- Document-to-Markdown conversion provenance metadata on Knowledge & Fine Tuning docs.
+ALTER TABLE knowledge_docs ADD COLUMN IF NOT EXISTS source_format text NOT NULL DEFAULT '';
+ALTER TABLE knowledge_docs ADD COLUMN IF NOT EXISTS markdown_filename text NOT NULL DEFAULT '';
+ALTER TABLE knowledge_docs ADD COLUMN IF NOT EXISTS conversion_engine text NOT NULL DEFAULT '';
+ALTER TABLE knowledge_docs ADD COLUMN IF NOT EXISTS conversion_meta jsonb NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE fine_tune_docs ADD COLUMN IF NOT EXISTS source_format text NOT NULL DEFAULT '';
+ALTER TABLE fine_tune_docs ADD COLUMN IF NOT EXISTS markdown_filename text NOT NULL DEFAULT '';
+ALTER TABLE fine_tune_docs ADD COLUMN IF NOT EXISTS conversion_engine text NOT NULL DEFAULT '';
+ALTER TABLE fine_tune_docs ADD COLUMN IF NOT EXISTS conversion_meta jsonb NOT NULL DEFAULT '{}'::jsonb;
 CREATE INDEX IF NOT EXISTS fine_tune_chunks_hash ON fine_tune_chunks (run_id, content_hash);
 SQL;
 

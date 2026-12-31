@@ -624,7 +624,7 @@ function renderAfProvider(): void {
   box.innerHTML = `<div class="prov-card af-prov-card ${st?.configured ? 'on' : ''}">
     <div class="prov-head">
       <span class="prov-icon">${meta.icon}</span>
-      <div class="prov-title"><b>Agent Father</b><span class="muted">Hermes v0.23.6 runtime</span></div>
+      <div class="prov-title"><b>Agent Father</b><span class="muted">Hermes v1.1.2 runtime</span></div>
       ${badge}
     </div>
     <div class="prov-models">${currentInfo}</div>
@@ -6507,7 +6507,30 @@ $('#pw-form').addEventListener('submit', (e) => {
 });
 
 // ---------------------------------------------------------------- knowledge (files + circles)
-interface KnDoc { id: string; title: string; filename: string; chars: number; created_at: string; agent_id: string | null; circle_id: string | null }
+interface KnDocMeta {
+  language?: string; word_count?: number; pages?: number; slides?: number; sheets?: number;
+  tables?: number; headings?: number; ocr_used?: boolean; ai_polished?: boolean;
+}
+interface KnDoc {
+  id: string; title: string; filename: string; chars: number; created_at: string; agent_id: string | null; circle_id: string | null;
+  source_format?: string; markdown_filename?: string; conversion_engine?: string; conversion_meta?: KnDocMeta;
+}
+let knDocPreview: {kind: 'knowledge' | 'ft'; docId: string; runId?: string; filename: string; content: string; canPolish: boolean} | null = null;
+function formatDocMeta(d: {source_format?: string; conversion_engine?: string; conversion_meta?: KnDocMeta}): string {
+  const m = d.conversion_meta ?? {};
+  const bits: string[] = [];
+  if (d.source_format && d.source_format !== 'md' && d.source_format !== 'markdown') bits.push(`${d.source_format.toUpperCase()} → MD`);
+  else bits.push('MD');
+  if (m.pages) bits.push(`${m.pages} page${m.pages === 1 ? '' : 's'}`);
+  if (m.slides) bits.push(`${m.slides} slide${m.slides === 1 ? '' : 's'}`);
+  if (m.sheets) bits.push(`${m.sheets} sheet${m.sheets === 1 ? '' : 's'}`);
+  if (m.tables) bits.push(`${m.tables} table${m.tables === 1 ? '' : 's'}`);
+  if (m.ocr_used) bits.push('OCR');
+  if (m.ai_polished) bits.push('AI polished');
+  if (m.language && m.language !== 'unknown') bits.push(m.language.toUpperCase());
+  if (d.conversion_engine) bits.push(d.conversion_engine);
+  return bits.join(' · ');
+}
 interface KnLearn { id: string; title: string; source: string; status: 'full' | 'cut' | 'left_out'; chars: number }
 interface KnAgentSync { status: 'pending' | 'syncing' | 'synced' | 'error'; pending: boolean; attempts: number; error: string | null; last_synced_at: string | null }
 interface KnAgent {
@@ -7095,7 +7118,7 @@ async function knUpload(target: string, files: File[]): Promise<void> {
       errors.push(`${file.name}: larger than ${knData?.max_file_mb ?? 15} MB`);
       continue;
     }
-    knBusy.set(target, `Reading ${file.name}…`);
+    knBusy.set(target, `Converting ${file.name} → Markdown…`);
     renderKnowledge();
     try {
       await api(knTargetPath(target), {method: 'POST', body: {filename: file.name, data_base64: await knReadBase64(file)}});
@@ -7112,14 +7135,58 @@ async function knUpload(target: string, files: File[]): Promise<void> {
 async function knShowDoc(id: string): Promise<void> {
   try {
     const d = await api<KnDoc & {content: string}>(`/knowledge/docs/${encodeURIComponent(id)}`);
+    const mdName = d.markdown_filename || `${d.title.replace(/[^\p{L}\p{N}.\- ]+/gu, '_') || 'document'}.md`;
+    knDocPreview = {kind: 'knowledge', docId: id, filename: mdName, content: d.content, canPolish: !d.circle_id || Boolean(knData?.can_manage_circles)};
     $('#kn-doc-title').textContent = d.title;
-    $('#kn-doc-meta').textContent = `${d.filename || 'Note'} · ${knChars(d.chars)} · this is the text the agents learn`;
+    $('#kn-doc-meta').textContent = `${d.filename || 'Note'} → ${mdName} · ${knChars(d.chars)} · ${formatDocMeta(d)}`;
     $('#kn-doc-body').textContent = d.content;
+    const polishBtn = $<HTMLButtonElement>('#kn-doc-polish');
+    polishBtn.hidden = !knDocPreview.canPolish;
+    polishBtn.disabled = false;
+    polishBtn.textContent = '✨ Polish with AI';
     $<HTMLDialogElement>('#kn-doc-dialog').showModal();
   } catch (e) {
     showKnError((e as Error).message);
   }
 }
+
+$('#kn-doc-download')?.addEventListener('click', () => {
+  if (!knDocPreview) return;
+  const blob = new Blob([knDocPreview.content], {type: 'text/markdown;charset=utf-8'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = knDocPreview.filename.endsWith('.md') ? knDocPreview.filename : `${knDocPreview.filename}.md`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+});
+
+$('#kn-doc-polish')?.addEventListener('click', () => {
+  if (!knDocPreview || !knDocPreview.canPolish) return;
+  const btn = $<HTMLButtonElement>('#kn-doc-polish');
+  btn.disabled = true;
+  btn.textContent = 'Polishing…';
+  const target = knDocPreview;
+  const path = target.kind === 'ft' && target.runId
+    ? `/fine-tuning/runs/${encodeURIComponent(target.runId)}/docs/${encodeURIComponent(target.docId)}/polish`
+    : `/knowledge/docs/${encodeURIComponent(target.docId)}/polish`;
+  void api<{doc: (KnDoc | FtDoc) & {content: string}; truncated?: boolean}>(path, {method: 'POST'})
+    .then((res) => {
+      target.content = res.doc.content;
+      $('#kn-doc-body').textContent = res.doc.content;
+      $('#kn-doc-meta').textContent = `${res.doc.filename || 'Note'} → ${target.filename} · ${knChars(res.doc.chars)} · ${formatDocMeta(res.doc)}${res.truncated ? ' · (first 28k chars polished)' : ''}`;
+      btn.textContent = '✨ Polished';
+      if (target.kind === 'knowledge') void loadKnowledge();
+      else if (target.runId) void ftRefreshOverview().then(() => renderFineTuning());
+    })
+    .catch((e) => {
+      btn.disabled = false;
+      btn.textContent = '✨ Polish with AI';
+      $('#kn-doc-meta').textContent = `AI polish failed: ${(e as Error).message}`;
+    });
+});
 
 $('#kn-doc-close').addEventListener('click', () => $<HTMLDialogElement>('#kn-doc-dialog').close());
 $('#kn-new-circle').addEventListener('click', () => { knResetImport(); knEditCircle = 'new'; renderKnCircleForm(); });
@@ -7435,7 +7502,10 @@ setInterval(() => {
 }, 20000);
 
 // ---------------------------------------------------------------- Fine Tuning (per-agent training pipeline)
-interface FtDoc { id: string; title: string; filename: string; chars: number; content_hash?: string; created_at: string }
+interface FtDoc {
+  id: string; title: string; filename: string; chars: number; content_hash?: string; created_at: string;
+  source_format?: string; markdown_filename?: string; conversion_engine?: string; conversion_meta?: KnDocMeta;
+}
 interface FtStep {
   key: string; label: string; status: 'pending' | 'running' | 'completed' | 'failed' | 'skipped';
   detail: string; progress: number; duration_ms: number | null;
@@ -7471,7 +7541,7 @@ interface FtOverview {
 }
 interface FtRetrieveResult {
   query: string; rag_mode?: string;
-  matches: Array<{id: string; seq: number; title: string; content: string; score: number;
+  matches: Array<{id: string; seq: number; title: string; section_path?: string; content: string; score: number;
     dense_score?: number | null; bm25_score?: number | null; tfidf_score?: number | null; fused_score?: number | null}>;
   answer: string; abstained: boolean; sources: unknown[]; score: number; context?: string;
 }
@@ -7731,7 +7801,7 @@ function renderFtAgents(): void {
 
 function ftDropzone(): string {
   if (ftUploading) {
-    return `<div class="ft-drop busy"><span class="ft-spin" aria-hidden="true"></span> Reading &amp; extracting ${esc(ftUploading)}…</div>`;
+    return `<div class="ft-drop busy"><span class="ft-spin" aria-hidden="true"></span> Converting ${esc(ftUploading)} → Markdown…</div>`;
   }
   return `<div class="ft-drop" data-ft-drop>
     <button type="button" class="ft-add-row" data-ft-browse ${ftWorking ? 'disabled' : ''}><span class="ft-add" aria-hidden="true">+</span><span>Add files</span><small class="muted">or drop them here</small></button>
@@ -7752,9 +7822,9 @@ function ftNoteForm(): string {
 }
 
 function ftDocBadge(d: FtDoc): string {
-  if (!d.filename) return 'NOTE';
-  const ext = d.filename.split('.').pop() ?? 'FILE';
-  return ext.toUpperCase().slice(0, 4);
+  if (!d.filename) return 'MD';
+  const ext = (d.source_format || d.filename.split('.').pop() || 'FILE').toUpperCase().slice(0, 4);
+  return ext === 'MD' || ext === 'MARK' ? 'MD' : `${ext}→MD`;
 }
 
 function ftDocsBlock(run: FtRun | null): string {
@@ -7768,7 +7838,7 @@ function ftDocsBlock(run: FtRun | null): string {
     ${docs.length ? `<ul class="ft-docs">
       ${docs.map((d) => `<li class="ft-doc">
         <span class="ft-doc-ico" aria-hidden="true">${esc(ftDocBadge(d))}</span>
-        <span class="ft-doc-main"><b>${esc(d.title)}</b><small class="muted">${esc(d.filename || 'Written note')} · ${esc(knChars(d.chars))}</small></span>
+        <span class="ft-doc-main"><b>${esc(d.title)}</b><small class="muted">${esc(d.filename || 'Written note')} · ${esc(knChars(d.chars))}${d.conversion_meta?.ocr_used ? ' · OCR' : ''}${d.conversion_meta?.tables ? ` · ${d.conversion_meta.tables} table${d.conversion_meta.tables === 1 ? '' : 's'}` : ''}</small></span>
         ${run ? `<div class="ft-doc-actions">
           <button type="button" class="btn small ft-doc-btn" data-ft-doc-view="${esc(d.id)}" data-ft-doc-run="${esc(run.id)}" title="Preview extracted text">View</button>
           <button type="button" class="btn small ft-doc-btn" data-ft-doc-share="${esc(d.id)}" data-ft-doc-run="${esc(run.id)}" title="Copy to this agent's circle-shared files" ${ftWorking ? 'disabled' : ''}>Share</button>
@@ -7909,7 +7979,7 @@ function ftTestersHtml(run: FtRun, agent: FtAgent): string {
         <p>${esc(r.answer)}</p>
         ${r.matches.length ? `<details class="ft-matches"><summary>${r.matches.length} matching chunk${r.matches.length === 1 ? '' : 's'}</summary>
           <ul>${r.matches.map((m) => `<li>
-            <div class="ft-match-head"><b>${esc(m.title)}</b><span class="muted small">chunk #${m.seq} · score ${Math.round(m.score * 100)}%${m.dense_score != null ? ` · dense ${Math.round(m.dense_score * 100)}%` : ''}${m.bm25_score != null ? ` · BM25 ${Number(m.bm25_score).toFixed(2)}` : ''}</span></div>
+            <div class="ft-match-head"><b>${esc(m.title)}${m.section_path ? ` <span class="muted">› ${esc(m.section_path)}</span>` : ''}</b><span class="muted small">chunk #${m.seq} · score ${Math.round(m.score * 100)}%${m.dense_score != null ? ` · dense ${Math.round(m.dense_score * 100)}%` : ''}${m.bm25_score != null ? ` · BM25 ${Number(m.bm25_score).toFixed(2)}` : ''}</span></div>
             <p>${esc(m.content)}</p>
           </li>`).join('')}</ul>
         </details>` : '<p class="muted small">No matching chunks found.</p>'}
@@ -8296,9 +8366,16 @@ async function ftAskAgent(question: string): Promise<void> {
 async function ftPreviewDoc(runId: string, docId: string): Promise<void> {
   try {
     const d = await api<FtDoc & {content: string}>(`/fine-tuning/runs/${encodeURIComponent(runId)}/docs/${encodeURIComponent(docId)}`);
+    const mdName = d.markdown_filename || `${d.title.replace(/[^\p{L}\p{N}.\- ]+/gu, '_') || 'document'}.md`;
+    const editable = !!ftRun && ftRun.id === runId && ftCanEdit(ftRun);
+    knDocPreview = {kind: 'ft', docId, runId, filename: mdName, content: d.content, canPolish: editable};
     $('#kn-doc-title').textContent = d.title;
-    $('#kn-doc-meta').textContent = `${d.filename || 'Written note'} · ${knChars(d.chars)} · extracted training text`;
+    $('#kn-doc-meta').textContent = `${d.filename || 'Written note'} → ${mdName} · ${knChars(d.chars)} · ${formatDocMeta(d)}`;
     $('#kn-doc-body').textContent = d.content;
+    const polishBtn = $<HTMLButtonElement>('#kn-doc-polish');
+    polishBtn.hidden = !editable;
+    polishBtn.disabled = false;
+    polishBtn.textContent = '✨ Polish with AI';
     $<HTMLDialogElement>('#kn-doc-dialog').showModal();
   } catch (e) {
     showFtError((e as Error).message);
