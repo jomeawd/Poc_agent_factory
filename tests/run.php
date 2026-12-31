@@ -1157,7 +1157,7 @@ test('generated images: broker sends them back as files, the web chat stores the
             return [201, '{"Id":"e1"}'];
         }
         return str_ends_with($path, '/start')
-            ? [200, $frame("Voici votre affiche !\n\nMEDIA:/opt/data/cache/generated/images/flux_1.jpg\n\nsession_id: x\n")]
+            ? [200, $frame("Voici votre affiche !\n\nFichier : `/opt/data/cache/generated/images/flux_1.jpg`\n\nMEDIA:/opt/data/cache/generated/images/flux_1.jpg\n\nsession_id: x\n")]
             : [200, '{"ExitCode":0}'];
     };
     $res = message_agent_full('c', 'hermes', 'Fais une affiche', '10000:10000', $t, 'wa-abc');

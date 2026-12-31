@@ -2356,7 +2356,12 @@ function message_agent_full(string $container, string $runtime, string $text, st
         }
         if ($images !== []) {
             // Drop the bare paths (and markdown wrappers around them) the agent wrote for the image.
-            $reply = (string)preg_replace(['#!?\[[^\]\n]*\]\(\s*' . substr(AGENT_GENERATED_IMAGE_RE, 1, -1) . '\s*\)#', '#`?' . substr(AGENT_GENERATED_IMAGE_RE, 1, -1) . '`?#'], '', $reply);
+            $path = substr(AGENT_GENERATED_IMAGE_RE, 1, -1);
+            $reply = (string)preg_replace([
+                '#(?m)^[ \t]*[^\n:]{0,40}:[ \t]*[`*]*' . $path . '[`*]*[ \t]*$#', // a line that is only "File: <path>"
+                '#!?\[[^\]\n]*\]\(\s*' . $path . '\s*\)#',
+                '#`?' . $path . '`?#',
+            ], '', $reply);
         }
     }
     if ($images !== []) {
