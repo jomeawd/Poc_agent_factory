@@ -176,6 +176,7 @@ interface AfChat {
   pending_question: AfPendingQuestion | null;
   proposals: AfProposal[];
   sessions?: AfChatSummary[];
+  turn_active?: boolean;
   created_at: string;
   updated_at: string;
 }
@@ -1485,7 +1486,11 @@ let csrfToken = '';
 
 function isTransientNetworkError(e: unknown): boolean {
   const msg = e instanceof Error ? e.message : String(e ?? '');
-  return /failed to fetch|network\s*error|load failed|network request failed|connection was interrupted|connection reset|err_http2|http2|body stream|stream error|terminated|econnreset|socket hang up|aborted|502|503|504/i.test(msg);
+  if (!msg) return false;
+  if (/not signed in|invalid request|must be under|provider key|api key|authentication|unauthorized|billing|not configured|unsupported/i.test(msg)) {
+    return false;
+  }
+  return /failed to fetch|network\s*error|load failed|connection|reset|interrupted|timed out|timeout|stream|terminated|econnreset|socket|aborted|http2|err_http2|unexpected end|unreachable|temporarily|overloaded|529|request failed \((?:408|409|429|5\d\d)\)|(?:408|409|429|502|503|504|520|521|522|523|524)/i.test(msg);
 }
 
 async function api<T>(path: string, opts: {method?: string; body?: unknown; signal?: AbortSignal} = {}): Promise<T> {
@@ -5605,6 +5610,62 @@ async function openAgentFather(): Promise<void> {
   renderAfSetupNotice();
   renderAfChannelButtons();
   renderAfChat();
+  if (afChat?.turn_active && !afBusy) {
+    void resumeActiveTurnIfNeeded(afChat.id);
+  }
+}
+
+let afResumeChatId: string | null = null;
+async function resumeActiveTurnIfNeeded(chatId: string): Promise<void> {
+  if (afBusy || afResumeChatId === chatId || !afChat || afChat.id !== chatId || !afChat.turn_active) return;
+  afResumeChatId = chatId;
+  afBusy = true;
+  afTurnCancelled = false;
+  afTurnStartedAt = Date.now();
+  afThinkingText = 'Thinking';
+  afChatError = null;
+  afChatNotice = null;
+  renderAfChat();
+  const prevCount = visibleAfMessages(afChat).filter((m) => m.role === 'assistant' && m.content !== AF_LEGACY_GREETING).length;
+  let reveal: {index: number; content: string} | null = null;
+  const elapsedTimer = window.setInterval(() => {
+    if (!afBusy || afTurnCancelled) return;
+    const el = document.getElementById('af-think-elapsed');
+    if (el) el.textContent = `${Math.max(1, Math.floor((Date.now() - afTurnStartedAt) / 1000))}s`;
+  }, 1000);
+  try {
+    const deadline = Date.now() + 270_000;
+    while (Date.now() < deadline && afChat?.id === chatId && !afTurnCancelled) {
+      try {
+        const polled = await api<AfChat & {turn_active?: boolean}>(`/agent-father/chats/${chatId}`);
+        if (afTurnCancelled || afChat?.id !== chatId) return;
+        setAfChat(polled);
+        const vis = visibleAfMessages(polled);
+        const lastIdx = vis.map((m, i) => (m.role === 'assistant' ? i : -1)).filter((i) => i >= 0).pop() ?? -1;
+        const nextCount = vis.filter((m) => m.role === 'assistant').length;
+        if (lastIdx >= 0 && nextCount > prevCount) {
+          reveal = {index: lastIdx, content: vis[lastIdx].content};
+          break;
+        }
+        if (!polled.turn_active) break;
+      } catch {
+        // Keep calmly polling while reconnecting.
+      }
+      await new Promise((r) => setTimeout(r, 1500));
+    }
+  } finally {
+    window.clearInterval(elapsedTimer);
+    if (afResumeChatId === chatId) afResumeChatId = null;
+    if (afBusy) {
+      afBusy = false;
+      afTurnStartedAt = 0;
+      afThinkingText = describeAfThinking();
+    }
+    if (!afTurnCancelled && reveal && afChat?.id === chatId) {
+      startAfReveal(chatId, reveal.index, reveal.content);
+    }
+    renderAfChat();
+  }
 }
 
 async function startNewAfChat(): Promise<void> {
@@ -5646,6 +5707,9 @@ async function switchAfChat(chatId: string): Promise<void> {
     afChatError = (e as Error).message;
   }
   renderAfChat();
+  if (afChat?.id === chatId && afChat.turn_active && !afBusy) {
+    void resumeActiveTurnIfNeeded(chatId);
+  }
 }
 
 async function deleteAfChatById(targetId: string): Promise<void> {
@@ -5701,6 +5765,7 @@ async function sendAfMessage(
   afChatError = null;
   const chatId = afChat.id;
   const prevMsgs = [...afChat.messages];
+  const prevQId = afChat.pending_question?.id ?? null;
   let optimistic = prevMsgs;
   if (retry) {
     if (optimistic.length && optimistic[optimistic.length - 1]?.role === 'assistant') {
@@ -5712,7 +5777,7 @@ async function sendAfMessage(
   const prevAssistantCount = optimistic.filter((m) => m.role === 'assistant' && m.content !== AF_LEGACY_GREETING).length;
   afChat = {...afChat, messages: optimistic};
   renderAfChat();
-  let newReplyToReveal: {index: number; content: string} | null = null;
+  const turnState: {reveal: {index: number; content: string} | null} = {reveal: null};
   const elapsedTimer = window.setInterval(() => {
     if (!afBusy || afTurnCancelled) return;
     const el = document.getElementById('af-think-elapsed');
@@ -5740,7 +5805,7 @@ async function sendAfMessage(
         }
       })
       .catch(() => undefined);
-  }, 1200);
+  }, 1500);
   const setLiveStatusLabel = (label: string): void => {
     const cleanLbl = label.trim() || 'Working';
     if (cleanLbl !== afThinkingText) {
@@ -5755,13 +5820,60 @@ async function sendAfMessage(
     }
   };
   let handingOffToReveal = false;
-  try {
+
+  const waitWhileOffline = async (maxMs: number): Promise<void> => {
+    if (typeof navigator === 'undefined' || navigator.onLine !== false) return;
+    const end = Date.now() + maxMs;
+    while (navigator.onLine === false && Date.now() < end && !afTurnCancelled) {
+      await new Promise((r) => setTimeout(r, 800));
+    }
+  };
+
+  const pollServerTurn = async (waitMs: number): Promise<{recovered: boolean; stillActive: boolean}> => {
+    const deadline = Date.now() + waitMs;
+    let lastTurnActive = false;
+    while (Date.now() < deadline && afChat?.id === chatId && !afTurnCancelled) {
+      try {
+        const polled = await api<AfChat & {turn_active?: boolean}>(`/agent-father/chats/${chatId}`);
+        if (afTurnCancelled) return {recovered: false, stillActive: false};
+        const vis = visibleAfMessages(polled);
+        const lastAssistantIdx = vis.map((m, i) => (m.role === 'assistant' ? i : -1)).filter((i) => i >= 0).pop() ?? -1;
+        const newAssistantCount = vis.filter((m) => m.role === 'assistant').length;
+        const gotQuestion = Boolean(polled.pending_question && polled.pending_question.id !== prevQId);
+        if ((lastAssistantIdx >= 0 && newAssistantCount > prevAssistantCount) || (gotQuestion && !polled.turn_active)) {
+          setAfChat(polled);
+          if (lastAssistantIdx >= 0 && newAssistantCount > prevAssistantCount) {
+            turnState.reveal = {index: lastAssistantIdx, content: vis[lastAssistantIdx].content};
+          }
+          afChatError = null;
+          settleAfComputerTrace('done', true);
+          return {recovered: true, stillActive: false};
+        }
+        lastTurnActive = Boolean(polled.turn_active);
+        if (!lastTurnActive) {
+          return {recovered: false, stillActive: false};
+        }
+      } catch {
+        // Ignore transient poll errors; stay calmly in Thinking while reconnecting.
+      }
+      await new Promise((res) => setTimeout(res, 1500));
+    }
+    return {recovered: false, stillActive: lastTurnActive};
+  };
+
+  const executeAttempt = async (useJsonEndpoint: boolean, isRetryAttempt: boolean): Promise<boolean> => {
     const bodyPayload: Record<string, unknown> = {message: clean, effort: afEffort};
-    if (retry) bodyPayload.retry = true;
+    if (retry || isRetryAttempt) bodyPayload.retry = true;
     if (images.length > 0) bodyPayload.images = images;
-    const headers: Record<string, string> = {'Content-Type': 'application/json', Accept: 'text/event-stream'};
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: useJsonEndpoint ? 'application/json' : 'text/event-stream',
+    };
     if (csrfToken) headers['X-CSRF-Token'] = csrfToken;
-    const res = await fetch(`/api/agent-father/chats/${chatId}/messages/stream`, {
+    const endpoint = useJsonEndpoint
+      ? `/api/agent-father/chats/${chatId}/messages`
+      : `/api/agent-father/chats/${chatId}/messages/stream`;
+    const res = await fetch(endpoint, {
       method: 'POST',
       headers,
       body: JSON.stringify(bodyPayload),
@@ -5769,7 +5881,7 @@ async function sendAfMessage(
     });
     if (res.status === 401) {
       location.href = '/login';
-      return;
+      return true;
     }
     if (!res.ok) {
       const errRaw = await res.text();
@@ -5778,10 +5890,10 @@ async function sendAfMessage(
         const parsed = errRaw.trim() ? (JSON.parse(errRaw) as {detail?: string}) : null;
         if (parsed?.detail) detail = parsed.detail;
       } catch {
-        // Keep generic HTTP message.
+        // Keep generic HTTP status message so transient detection matches cleanly.
       }
       if (res.status === 409) {
-        afChat = {...afChat!, messages: prevMsgs};
+        throw new Error('Request failed (409)');
       }
       throw new Error(detail);
     }
@@ -5789,177 +5901,187 @@ async function sendAfMessage(
     const ct = (res.headers.get('content-type') || '').toLowerCase();
     if (!ct.includes('text/event-stream') || !res.body) {
       const updated = (await res.json()) as AfChat;
-      if (afTurnCancelled) return;
+      if (afTurnCancelled) return true;
+      settleAfComputerTrace('done', true);
       setAfChat(updated);
       const vis = visibleAfMessages(updated);
       const lastAssistantIdx = vis.map((m, i) => (m.role === 'assistant' ? i : -1)).filter((i) => i >= 0).pop() ?? -1;
       const newAssistantCount = vis.filter((m) => m.role === 'assistant').length;
       if (lastAssistantIdx >= 0 && newAssistantCount > prevAssistantCount) {
-        newReplyToReveal = {index: lastAssistantIdx, content: vis[lastAssistantIdx].content};
+        turnState.reveal = {index: lastAssistantIdx, content: vis[lastAssistantIdx].content};
       }
-    } else {
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder('utf-8');
-      let buf = '';
-      let streamError: string | null = null;
-      let streamCancelled = false;
-      let finalChat: AfChat | null = null;
+      return true;
+    }
 
-      const handleBlock = (block: string): void => {
-        let evName = 'message';
-        const dataLines: string[] = [];
-        for (const line of block.split('\n')) {
-          if (!line || line.startsWith(':')) continue;
-          if (line.startsWith('event:')) evName = line.slice(6).trim();
-          else if (line.startsWith('data:')) dataLines.push(line.slice(5).replace(/^ /, ''));
-        }
-        if (!dataLines.length) return;
-        let data: Record<string, unknown>;
-        try {
-          data = JSON.parse(dataLines.join('\n')) as Record<string, unknown>;
-        } catch {
-          return;
-        }
-        if (evName === 'meta') {
-          const nextTitle = typeof data.title === 'string' ? data.title : '';
-          if (nextTitle && afChat && afChat.id === chatId) {
-            afChat = {
-              ...afChat,
-              title: nextTitle,
-              sessions: (afChat.sessions ?? []).map((s) => (s.id === chatId ? {...s, title: nextTitle} : s)),
-            };
-            renderAfSessions();
-          }
-          return;
-        }
-        if (evName === 'status') {
-          if (typeof data.label === 'string') {
-            sawSseStatus = true;
-            setLiveStatusLabel(data.label);
-            const toolId = typeof data.tool === 'string' && data.tool ? data.tool : null;
-            recordAfComputerEvent(data.label, toolId, data.done === true, data.failed === true);
-          }
-          return;
-        }
-        if (evName === 'delta') {
-          if (typeof data.delta === 'string' && data.delta) {
-            pushAfLiveDelta(chatId, data.delta);
-          }
-          return;
-        }
-        if (evName === 'cancelled') {
-          streamCancelled = true;
-          return;
-        }
-        if (evName === 'error') {
-          streamError = typeof data.detail === 'string' && data.detail ? data.detail : 'Agent Father failed to respond.';
-          return;
-        }
-        if (evName === 'done' && data.chat && typeof data.chat === 'object') {
-          finalChat = data.chat as AfChat;
-        }
-      };
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buf = '';
+    let streamError: string | null = null;
+    let streamCancelled = false;
+    let finalChat: AfChat | null = null;
 
-      while (true) {
-        const {value, done} = await reader.read();
-        if (afTurnCancelled) {
-          void reader.cancel().catch(() => undefined);
-          return;
-        }
-        if (value) {
-          buf += decoder.decode(value, {stream: true}).replace(/\r\n/g, '\n');
-          let sep = buf.indexOf('\n\n');
-          while (sep !== -1) {
-            handleBlock(buf.slice(0, sep));
-            buf = buf.slice(sep + 2);
-            sep = buf.indexOf('\n\n');
-          }
-        }
-        if (done) {
-          buf += decoder.decode().replace(/\r\n/g, '\n');
-          if (buf.trim()) handleBlock(buf);
-          break;
-        }
+    const handleBlock = (block: string): void => {
+      let evName = 'message';
+      const dataLines: string[] = [];
+      for (const line of block.split('\n')) {
+        if (!line || line.startsWith(':')) continue;
+        if (line.startsWith('event:')) evName = line.slice(6).trim();
+        else if (line.startsWith('data:')) dataLines.push(line.slice(5).replace(/^ /, ''));
       }
-
-      if (afTurnCancelled || streamCancelled) {
-        stopAfReveal();
-        settleAfComputerTrace('done', true);
+      if (!dataLines.length) return;
+      let data: Record<string, unknown>;
+      try {
+        data = JSON.parse(dataLines.join('\n')) as Record<string, unknown>;
+      } catch {
         return;
       }
-      if (streamError) {
-        stopAfReveal();
-        settleAfComputerTrace('error', true);
+      if (evName === 'meta') {
+        const nextTitle = typeof data.title === 'string' ? data.title : '';
+        if (nextTitle && afChat && afChat.id === chatId) {
+          afChat = {
+            ...afChat,
+            title: nextTitle,
+            sessions: (afChat.sessions ?? []).map((s) => (s.id === chatId ? {...s, title: nextTitle} : s)),
+          };
+          renderAfSessions();
+        }
+        return;
+      }
+      if (evName === 'status') {
+        if (typeof data.label === 'string') {
+          sawSseStatus = true;
+          setLiveStatusLabel(data.label);
+          const toolId = typeof data.tool === 'string' && data.tool ? data.tool : null;
+          recordAfComputerEvent(data.label, toolId, data.done === true, data.failed === true);
+        }
+        return;
+      }
+      if (evName === 'delta') {
+        if (typeof data.delta === 'string' && data.delta) {
+          pushAfLiveDelta(chatId, data.delta);
+        }
+        return;
+      }
+      if (evName === 'cancelled') {
+        streamCancelled = true;
+        return;
+      }
+      if (evName === 'error') {
+        streamError = typeof data.detail === 'string' && data.detail ? data.detail : 'Agent Father failed to respond.';
+        return;
+      }
+      if (evName === 'done' && data.chat && typeof data.chat === 'object') {
+        finalChat = data.chat as AfChat;
+      }
+    };
+
+    while (true) {
+      const {value, done} = await reader.read();
+      if (afTurnCancelled) {
+        void reader.cancel().catch(() => undefined);
+        return true;
+      }
+      if (value) {
+        buf += decoder.decode(value, {stream: true}).replace(/\r\n/g, '\n');
+        let sep = buf.indexOf('\n\n');
+        while (sep !== -1) {
+          handleBlock(buf.slice(0, sep));
+          buf = buf.slice(sep + 2);
+          sep = buf.indexOf('\n\n');
+        }
+      }
+      if (done) {
+        buf += decoder.decode().replace(/\r\n/g, '\n');
+        if (buf.trim()) handleBlock(buf);
+        break;
+      }
+    }
+
+    if (afTurnCancelled || streamCancelled) {
+      stopAfReveal();
+      settleAfComputerTrace('done', true);
+      return true;
+    }
+    if (streamError) {
+      if (isTransientNetworkError(new Error(streamError))) {
         throw new Error(streamError);
       }
-      if (!finalChat) {
-        throw new Error('Failed to fetch');
-      }
-      settleAfComputerTrace('done', true);
-      const doneChat: AfChat = finalChat;
-      const newPending = doneChat.proposals.filter((p) => p.status === 'pending').length;
-      if (newPending > (afChat?.proposals.filter((p) => p.status === 'pending').length ?? 0)
-          && afComputerAutoOpen && !afComputerDismissedThisTurn && window.innerWidth > 900) {
-        afComputerTab = 'queue';
-        setAfComputerOpen(true, false);
-      }
-      const vis = visibleAfMessages(doneChat);
-      const lastAssistantIdx = vis.map((m, i) => (m.role === 'assistant' ? i : -1)).filter((i) => i >= 0).pop() ?? -1;
-      const finalText = lastAssistantIdx >= 0 ? vis[lastAssistantIdx].content : '';
-      if (finalText) {
-        handingOffToReveal = true;
-        reconcileAfStreamFinal(chatId, finalText, doneChat);
-      } else {
-        stopAfReveal();
-        setAfChat(doneChat);
-      }
-    }
-    void api<AfRuntimeStatus>('/agent-father/runtime').then((r) => { afRuntime = r; }).catch(() => undefined);
-    void refresh();
-  } catch (e) {
-    if (afTurnCancelled || (e as Error)?.name === 'AbortError') {
-      return;
-    }
-    const recoverReply = isTransientNetworkError(e);
-    let recovered = false;
-    if (recoverReply) {
-      // The browser connection dropped, but check briefly in case the server finished saving a reply.
-      const deadline = Date.now() + 120_000;
-      while (Date.now() < deadline && afChat?.id === chatId && !afTurnCancelled) {
-        try {
-          const polled = await api<AfChat & {turn_active?: boolean}>(`/agent-father/chats/${chatId}`);
-          if (afTurnCancelled) return;
-          setAfChat(polled);
-          const vis = visibleAfMessages(polled);
-          const lastAssistantIdx = vis.map((m, i) => (m.role === 'assistant' ? i : -1)).filter((i) => i >= 0).pop() ?? -1;
-          const newAssistantCount = vis.filter((m) => m.role === 'assistant').length;
-          if (lastAssistantIdx >= 0 && newAssistantCount > prevAssistantCount) {
-            newReplyToReveal = {index: lastAssistantIdx, content: vis[lastAssistantIdx].content};
-            afChatError = null;
-            recovered = true;
-            settleAfComputerTrace('done', true);
-            break;
-          }
-          if (!polled.turn_active) {
-            break;
-          }
-        } catch {
-          // Keep trying briefly while recovering from a transient blip.
-        }
-        await new Promise((res) => setTimeout(res, 2000));
-      }
-    }
-    if (!recovered && !afTurnCancelled) {
       stopAfReveal();
       settleAfComputerTrace('error', true);
-      afChatError = recoverReply
-        ? afCopy().netInterrupted
-        : (e as Error).message;
+      throw new Error(streamError);
+    }
+    if (!finalChat) {
+      throw new Error('Failed to fetch');
+    }
+    settleAfComputerTrace('done', true);
+    const doneChat: AfChat = finalChat;
+    const newPending = doneChat.proposals.filter((p) => p.status === 'pending').length;
+    if (newPending > (afChat?.proposals.filter((p) => p.status === 'pending').length ?? 0)
+        && afComputerAutoOpen && !afComputerDismissedThisTurn && window.innerWidth > 900) {
+      afComputerTab = 'queue';
+      setAfComputerOpen(true, false);
+    }
+    const vis = visibleAfMessages(doneChat);
+    const lastAssistantIdx = vis.map((m, i) => (m.role === 'assistant' ? i : -1)).filter((i) => i >= 0).pop() ?? -1;
+    const finalText = lastAssistantIdx >= 0 ? vis[lastAssistantIdx].content : '';
+    if (finalText) {
+      handingOffToReveal = true;
+      reconcileAfStreamFinal(chatId, finalText, doneChat);
+    } else {
+      stopAfReveal();
+      setAfChat(doneChat);
+    }
+    return true;
+  };
+
+  try {
+    const MAX_AUTO_RECOVERY = 3;
+    let attempt = 0;
+    let done = false;
+    while (!done && !afTurnCancelled && afChat?.id === chatId) {
+      // Attempts 0-1 use fast SSE streaming; Attempts 2-3 use standard JSON endpoint to bypass any SSE proxy issue.
+      const useJson = attempt >= 2;
+      const isRetryAttempt = attempt > 0;
       try {
-        setAfChat(await api<AfChat>(`/agent-father/chats/${chatId}`));
-      } catch {
-        // Keep optimistic message visible if refresh fails.
+        done = await executeAttempt(useJson, isRetryAttempt);
+      } catch (e) {
+        if (afTurnCancelled || (e as Error)?.name === 'AbortError') {
+          return;
+        }
+        const transient = isTransientNetworkError(e);
+        if (!transient) {
+          stopAfReveal();
+          settleAfComputerTrace('error', true);
+          afChatError = (e as Error).message;
+          break;
+        }
+        // Stay calmly in Thinking state while auto-recovering — NEVER flash scary netInterrupted banners!
+        stopAfReveal();
+        setLiveStatusLabel('Thinking');
+        renderAfChat();
+        await waitWhileOffline(45_000);
+        const pollRes = await pollServerTurn(240_000);
+        if (afTurnCancelled) return;
+        if (pollRes.recovered) {
+          done = true;
+          break;
+        }
+        attempt += 1;
+        if (attempt > MAX_AUTO_RECOVERY) {
+          try {
+            const latest = await api<AfChat>(`/agent-father/chats/${chatId}`);
+            setAfChat(latest);
+          } catch {
+            // Keep optimistic user bubble cleanly; never show scary "connection interrupted" banner.
+          }
+          break;
+        }
+        await new Promise((r) => setTimeout(r, attempt * 1100));
       }
+    }
+    if (done) {
+      void api<AfRuntimeStatus>('/agent-father/runtime').then((r) => { afRuntime = r; }).catch(() => undefined);
+      void refresh();
     }
   } finally {
     window.clearInterval(elapsedTimer);
@@ -5972,8 +6094,8 @@ async function sendAfMessage(
     afBusy = false;
     afTurnStartedAt = 0;
     afThinkingText = describeAfThinking();
-    if (!afTurnCancelled && newReplyToReveal && afChat && afChat.id === chatId) {
-      startAfReveal(chatId, newReplyToReveal.index, newReplyToReveal.content);
+    if (!afTurnCancelled && turnState.reveal && afChat && afChat.id === chatId) {
+      startAfReveal(chatId, turnState.reveal.index, turnState.reveal.content);
     }
     renderAfChat();
   }

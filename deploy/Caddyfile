@@ -1,13 +1,24 @@
 {$SITE_ADDRESS} {
-	encode zstd gzip
+	encode zstd gzip {
+		match {
+			header Content-Type text/*
+			header Content-Type application/json*
+			header Content-Type application/javascript*
+			header Content-Type application/xhtml+xml*
+			header Content-Type image/svg+xml*
+			not {
+				header Content-Type text/event-stream*
+			}
+		}
+	}
 	reverse_proxy web:8080 {
 		# Never pass on a client-supplied X-Forwarded-For: the API rate-limits logins by this address.
 		header_up X-Forwarded-For {remote_host}
 		flush_interval -1
 		transport http {
 			dial_timeout 15s
-			read_timeout 240s
-			write_timeout 240s
+			read_timeout 360s
+			write_timeout 360s
 			keepalive 90s
 		}
 	}

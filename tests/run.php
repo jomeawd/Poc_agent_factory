@@ -4552,6 +4552,10 @@ test('WhatsApp latency optimizations and warm Hermes RAG isolation stay safe', f
     assert_eq('en', doc2md_detect_language('Complete refund and booking policy for our hotel guests and partners.'));
     $srcHermes = (string)file_get_contents(__DIR__ . '/../api/src/agentfather_hermes.php');
     assert_true(!str_contains($srcHermes, "header('Connection: keep-alive');"), 'SSE stream avoids forbidden HTTP/2 Connection: keep-alive header');
+    assert_true(str_contains($srcHermes, "active_turn_expires_at = now() + interval '330 seconds'"), 'SSE active_turn TTL exceeds long high-effort turns');
+    assert_true(str_contains($srcHermes, 'CURLOPT_TCP_KEEPALIVE'), 'upstream Hermes stream enables TCP keepalive');
+    $srcCaddy = (string)file_get_contents(__DIR__ . '/../deploy/Caddyfile');
+    assert_true(str_contains($srcCaddy, 'header Content-Type text/event-stream*'), 'Caddy excludes SSE from zstd/gzip compression');
 
     // Warm helper script refuses to spawn inside Telegram containers and isolates per-session RAG
     assert_true(str_contains(HERMES_WA_WARM_PY, 'TELEGRAM_BOT_TOKEN'));

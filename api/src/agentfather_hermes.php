@@ -84,6 +84,9 @@ function hermes_api_call(array $runtime, string $method, string $path, ?array $j
         CURLOPT_TIMEOUT => $timeout,
         CURLOPT_CONNECTTIMEOUT => 5,
     ];
+    if (defined('CURLOPT_TCP_KEEPALIVE')) {
+        $opts[CURLOPT_TCP_KEEPALIVE] = 1;
+    }
     if ($json !== null) {
         $headers[] = 'Content-Type: application/json';
         $opts[CURLOPT_POSTFIELDS] = json_encode($json, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
@@ -201,7 +204,7 @@ function send_hermes_chat_turn(array $runtime, string $hermesSessionId, string $
         'POST',
         '/api/sessions/' . rawurlencode($hermesSessionId) . '/chat',
         $payload,
-        150
+        240
     );
     // Fallback cleanly if an older Hermes API server rejects the optional images field.
     if ($images !== [] && in_array($code, [400, 422], true)) {
@@ -211,7 +214,7 @@ function send_hermes_chat_turn(array $runtime, string $hermesSessionId, string $
             'POST',
             '/api/sessions/' . rawurlencode($hermesSessionId) . '/chat',
             ['message' => $message . "\n\n[User attached image(s): {$note}]"],
-            150
+            240
         );
     }
     if ($code === 404) {
@@ -221,7 +224,7 @@ function send_hermes_chat_turn(array $runtime, string $hermesSessionId, string $
             'POST',
             '/api/sessions/' . rawurlencode($hermesSessionId) . '/chat',
             $payload,
-            150
+            240
         );
     }
     if ($code >= 400) {
@@ -438,7 +441,7 @@ function send_hermes_chat_stream(
                 },
                 $shouldAbort
             );
-            return [$code, is_string($errBody) ? $errBody : '', $state, false];
+            return [$code, is_string($errBody) ? $errBody : '', $state, false, 0];
         }
 
         $url = rtrim((string)$runtime['url'], '/') . '/api/sessions/' . rawurlencode($hermesSessionId) . '/chat/stream';
@@ -448,10 +451,10 @@ function send_hermes_chat_stream(
         $errBody = '';
         $aborted = false;
 
-        curl_setopt_array($ch, [
+        $curlOpts = [
             CURLOPT_POST => true,
             CURLOPT_RETURNTRANSFER => false,
-            CURLOPT_TIMEOUT => 200,
+            CURLOPT_TIMEOUT => 300,
             CURLOPT_CONNECTTIMEOUT => 5,
             CURLOPT_HTTPHEADER => [
                 'Authorization: Bearer ' . (string)$runtime['api_key'],
@@ -490,7 +493,17 @@ function send_hermes_chat_stream(
                 });
                 return strlen($chunk);
             },
-        ]);
+        ];
+        if (defined('CURLOPT_TCP_KEEPALIVE')) {
+            $curlOpts[CURLOPT_TCP_KEEPALIVE] = 1;
+        }
+        if (defined('CURLOPT_TCP_KEEPIDLE')) {
+            $curlOpts[CURLOPT_TCP_KEEPIDLE] = 15;
+        }
+        if (defined('CURLOPT_TCP_KEEPINTVL')) {
+            $curlOpts[CURLOPT_TCP_KEEPINTVL] = 5;
+        }
+        curl_setopt_array($ch, $curlOpts);
         $ok = curl_exec($ch);
         $errno = curl_errno($ch);
         $httpCode = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
@@ -505,18 +518,28 @@ function send_hermes_chat_stream(
             });
         }
         if ($aborted || $errno === 42) { // CURLE_ABORTED_BY_CALLBACK
-            return [0, '', $state, true];
+            return [0, '', $state, true, 0];
         }
-        if ($ok === false && $statusCode === 0) {
-            throw new StepError('Agent Father runtime is unreachable', 502);
+        if ($ok === false && ($statusCode === 0 || ($errno !== 0 && $state['final'] === ''))) {
+            return [$statusCode, $errBody, $state, false, $errno];
         }
-        if ($ok === false && $errno !== 0 && $state['final'] === '') {
-            throw new StepError('Agent Father stream was interrupted', 502);
-        }
-        return [$statusCode, $errBody, $state, false];
+        return [$statusCode, $errBody, $state, false, 0];
     };
 
-    [$code, $errBody, $state, $aborted] = $attempt($payload);
+    $runStream = function (array $reqPayload) use ($attempt, $shouldAbort): array {
+        $res = $attempt($reqPayload);
+        $errno = $res[4] ?? 0;
+        $state = $res[2];
+        // Self-heal once automatically if Hermes dropped cleanly before streaming any token.
+        if ($errno !== 0 && !$res[3] && $state['streamed'] === '' && $state['final'] === ''
+            && ($shouldAbort === null || !$shouldAbort())) {
+            usleep(400_000);
+            $res = $attempt($reqPayload);
+        }
+        return $res;
+    };
+
+    [$code, $errBody, $state, $aborted, $errno] = $runStream($payload);
     if ($aborted || $state['cancelled']) {
         return ['content' => '', 'cancelled' => true];
     }
@@ -524,7 +547,7 @@ function send_hermes_chat_stream(
     if ($images !== [] && in_array($code, [400, 422], true)) {
         $note = implode(', ', array_map(fn(array $img): string => $img['name'], $images));
         $payload = ['message' => $message . "\n\n[User attached image(s): {$note}]"];
-        [$code, $errBody, $state, $aborted] = $attempt($payload);
+        [$code, $errBody, $state, $aborted, $errno] = $runStream($payload);
         if ($aborted || $state['cancelled']) {
             return ['content' => '', 'cancelled' => true];
         }
@@ -532,19 +555,24 @@ function send_hermes_chat_stream(
 
     if ($code === 404) {
         ensure_hermes_session($runtime, $hermesSessionId);
-        [$code, $errBody, $state, $aborted] = $attempt($payload);
+        [$code, $errBody, $state, $aborted, $errno] = $runStream($payload);
         if ($aborted || $state['cancelled']) {
             return ['content' => '', 'cancelled' => true];
         }
     }
 
-    // Older Hermes images without /chat/stream fall back cleanly to the synchronous endpoint.
-    if (in_array($code, [404, 405, 501], true)) {
+    // Older Hermes images without /chat/stream OR pre-token stream disconnects fall back cleanly to synchronous turn.
+    if (in_array($code, [404, 405, 501], true)
+        || ($errno !== 0 && $state['streamed'] === '' && $state['final'] === '' && $custom === null)) {
         $fallback = send_hermes_chat_turn($runtime, $hermesSessionId, $message, $images, true);
         if ($fallback !== '') {
             $onEvent(['event' => 'delta', 'delta' => $fallback]);
         }
         return ['content' => $fallback, 'cancelled' => false];
+    }
+
+    if ($errno !== 0 && $state['final'] === '') {
+        throw new StepError('Agent Father stream was interrupted', 502);
     }
 
     if ($code >= 400) {
@@ -1002,7 +1030,7 @@ function af_chat_send_message(string $chatId, array $u, string $rawText, array $
     $turnStopped = false;
     try {
         q(
-            "UPDATE agentfather_chats SET active_turn_id=?, active_turn_expires_at = now() + interval '180 seconds', updated_at=now() WHERE id=? AND tenant_id=? AND user_id=?",
+            "UPDATE agentfather_chats SET active_turn_id=?, active_turn_expires_at = now() + interval '330 seconds', updated_at=now() WHERE id=? AND tenant_id=? AND user_id=?",
             $turnId,
             $chat['id'],
             $u['tenant_id'],
@@ -1059,6 +1087,10 @@ function af_chat_stream_message(string $chatId, array $u, string $rawText, array
             $emitFn($event, $data);
             return;
         }
+        // If the browser's SSE socket dropped, skip writing to the closed pipe while letting Hermes finish.
+        if (function_exists('connection_aborted') && connection_aborted() === 1) {
+            return;
+        }
         $json = json_encode($data, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
         echo "event: {$event}\n";
         echo "data: {$json}\n\n";
@@ -1070,16 +1102,6 @@ function af_chat_stream_message(string $chatId, array $u, string $rawText, array
     $emit('meta', ['chat_id' => $chat['id'], 'title' => $prep['title']]);
     $emit('status', ['label' => 'Starting runtime']);
 
-    try {
-        $runtime = af_chat_ensure_runtime($u);
-    } catch (Throwable $e) {
-        $detail = ($e instanceof HttpError || $e instanceof StepError) ? $e->getMessage() : 'Could not start Agent Father runtime.';
-        $emit('error', ['detail' => $detail]);
-        return;
-    }
-
-    $emit('status', ['label' => 'Working']);
-
     q('SELECT pg_advisory_lock(' . AF_TURN_LOCK_CLASS . ', hashtext(?))', $u['tenant_id']);
     $turnId = uuid4();
     $turnStopped = false;
@@ -1089,16 +1111,16 @@ function af_chat_stream_message(string $chatId, array $u, string $rawText, array
     $reply = '';
     $streamErr = null;
 
+    // Never abort Hermes on HTTP/SSE connection_aborted(): honor ignore_user_abort(true) so a transient
+    // client blip finishes cleanly on the server and the UI recovers the saved reply silently. Only explicit
+    // /stop (clearing active_turn_id) cancels the upstream LLM run.
     $shouldAbort = function () use ($chat, $turnId, &$lastStopCheckAt, &$lastKeepaliveAt, &$abortedLocally, $emitFn): bool {
         if ($abortedLocally) {
             return true;
         }
-        if ($emitFn === null && function_exists('connection_aborted') && connection_aborted() === 1) {
-            $abortedLocally = true;
-            return true;
-        }
         $now = microtime(true);
-        if ($emitFn === null && ($now - $lastKeepaliveAt) >= 15.0) {
+        if ($emitFn === null && (!function_exists('connection_aborted') || connection_aborted() === 0)
+            && ($now - $lastKeepaliveAt) >= 5.0) {
             $lastKeepaliveAt = $now;
             echo ": keepalive\n\n";
             if (function_exists('flush')) {
@@ -1118,48 +1140,62 @@ function af_chat_stream_message(string $chatId, array $u, string $rawText, array
 
     try {
         q(
-            "UPDATE agentfather_chats SET active_turn_id=?, active_turn_expires_at = now() + interval '180 seconds', updated_at=now() WHERE id=? AND tenant_id=? AND user_id=?",
+            "UPDATE agentfather_chats SET active_turn_id=?, active_turn_expires_at = now() + interval '330 seconds', updated_at=now() WHERE id=? AND tenant_id=? AND user_id=?",
             $turnId,
             $chat['id'],
             $u['tenant_id'],
             $u['id']
         );
-        $res = send_hermes_chat_stream(
-            $runtime,
-            $chat['hermes_session_id'],
-            $prep['text'],
-            $prep['images'],
-            $prep['assumeSessionExists'],
-            function (array $ev) use ($emit, $shouldAbort): void {
-                if ($shouldAbort()) {
-                    return;
-                }
-                if (($ev['event'] ?? '') === 'delta') {
-                    $delta = is_string($ev['delta'] ?? null) ? redact($ev['delta']) : '';
-                    if ($delta !== '') {
-                        $emit('delta', ['delta' => $delta]);
+        try {
+            $runtime = af_chat_ensure_runtime($u);
+        } catch (Throwable $e) {
+            $streamErr = $e instanceof HttpError || $e instanceof StepError
+                ? $e
+                : new StepError('Could not start Agent Father runtime.', 502);
+            $runtime = null;
+        }
+
+        if ($runtime !== null && !$shouldAbort()) {
+            $emit('status', ['label' => 'Working']);
+            $res = send_hermes_chat_stream(
+                $runtime,
+                $chat['hermes_session_id'],
+                $prep['text'],
+                $prep['images'],
+                $prep['assumeSessionExists'],
+                function (array $ev) use ($emit, $shouldAbort): void {
+                    if ($shouldAbort()) {
+                        return;
                     }
-                } elseif (($ev['event'] ?? '') === 'status') {
-                    $label = is_string($ev['label'] ?? null) ? $ev['label'] : 'Working';
-                    $payload = ['label' => $label];
-                    if (is_string($ev['tool'] ?? null) && $ev['tool'] !== '') {
-                        $payload['tool'] = $ev['tool'];
+                    if (($ev['event'] ?? '') === 'delta') {
+                        $delta = is_string($ev['delta'] ?? null) ? redact($ev['delta']) : '';
+                        if ($delta !== '') {
+                            $emit('delta', ['delta' => $delta]);
+                        }
+                    } elseif (($ev['event'] ?? '') === 'status') {
+                        $label = is_string($ev['label'] ?? null) ? $ev['label'] : 'Working';
+                        $payload = ['label' => $label];
+                        if (is_string($ev['tool'] ?? null) && $ev['tool'] !== '') {
+                            $payload['tool'] = $ev['tool'];
+                        }
+                        if (!empty($ev['done'])) {
+                            $payload['done'] = true;
+                        }
+                        if (!empty($ev['failed'])) {
+                            $payload['failed'] = true;
+                        }
+                        $emit('status', $payload);
                     }
-                    if (!empty($ev['done'])) {
-                        $payload['done'] = true;
-                    }
-                    if (!empty($ev['failed'])) {
-                        $payload['failed'] = true;
-                    }
-                    $emit('status', $payload);
-                }
-            },
-            $shouldAbort
-        );
-        if ($res['cancelled'] || $abortedLocally) {
+                },
+                $shouldAbort
+            );
+            if ($res['cancelled'] || $abortedLocally) {
+                $turnStopped = true;
+            } else {
+                $reply = redact(af_keep_reply_images($res['content'], $chat));
+            }
+        } elseif ($abortedLocally) {
             $turnStopped = true;
-        } else {
-            $reply = redact(af_keep_reply_images($res['content'], $chat));
         }
     } catch (Throwable $e) {
         $streamErr = $e;

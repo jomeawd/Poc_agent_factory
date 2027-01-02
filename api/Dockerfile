@@ -12,5 +12,5 @@ WORKDIR /app
 COPY src ./src
 COPY public ./public
 USER app
-ENV PHP_CLI_SERVER_WORKERS=8
+ENV PHP_CLI_SERVER_WORKERS=16
 CMD ["php", "-S", "0.0.0.0:8000", "-t", "public", "public/index.php"]
