@@ -2733,7 +2733,7 @@ function detectAfTextLang(text: string): AfUiLang | null {
   if (!s) return null;
   if (/[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]/.test(s)) return 'ar';
   const low = s.toLowerCase();
-  if (/(?:\b(?:bonjour|salut|bonsoir|coucou|merci|créer|créez|modifie|modifier|fais|faire|montre|montrer|donne|donner|liste|lister|ajoute|ajouter|supprime|supprimer|affiche|afficher|explique|expliquer|traduis|traduire|nouvel\s+agent|nouveau|nouvelle|cette|cet|ces|dans|sans|mes|tes|ses|notre|votre|leur|leurs|une|des|aux|avec|pourquoi|quand|quel|quelle|quels|quelles|combien|qui|quoi|je\s+veux|j['’]aimerais|j['’]ai|c['’]est|qu['’]est|n['’]est|d['’]un|d['’]une|d['’]accord|l['’]agent|m['’]aider|peux-tu|pouvez-vous|tu\s+peux|vous\s+pouvez|s['’]il\s+(?:vous|te)\s+pla[îi]t|au\s+revoir|pour\s+notre|comment|nous|vous|est-ce|oui|non|présenter|compétences?|mémoire|entreprise|équipe|réservations?|outils|qui\s+me)\b|\banalyse\s+(?:cette|ce|cet|mon|ma|mes|le|la|les|un|une)\b|[àâçéèêëîïôùûüœ«»])/i.test(low)) {
+  if (/(?:\b(?:bonjour|salut|bonsoir|coucou|merci|créer|créez|modifie|modifier|fais|faire|montre|montrer|donne|donner|liste|lister|ajoute|ajouter|supprime|supprimer|affiche|afficher|explique|expliquer|traduis|traduire|nouvel\s+agent|nouveau|nouvelle|cette|cet|ces|dans|sans|mes|tes|ses|notre|votre|leur|leurs|une|des|aux|avec|pourquoi|quand|quel|quelle|quels|quelles|combien|qui|quoi|je|suis|appelle|veux|peux|pouvez|m['’]appelle|je\s+veux|j['’]aimerais|j['’]ai|c['’]est|qu['’]est|n['’]est|d['’]un|d['’]une|d['’]accord|l['’]agent|m['’]aider|peux-tu|pouvez-vous|tu\s+peux|vous\s+pouvez|s['’]il\s+(?:vous|te)\s+pla[îi]t|au\s+revoir|pour\s+notre|comment|nous|vous|est-ce|oui|non|présenter|compétences?|mémoire|entreprise|équipe|réservations?|outils|qui\s+me|[çc]a\s+va)\b|\banalyse\s+(?:cette|ce|cet|mon|ma|mes|le|la|les|un|une)\b|[àâçéèêëîïôùûüœ«»])/i.test(low)) {
     return 'fr';
   }
   if (/(?:\b(?:hola|buenas|buenos\s+d[íi]as|gracias|por\s+favor|quiero|puedes|podr[íi]as|crear\s+un|para\s+nuestr[oa]|como|cómo|qué|sobre|ayuda|necesito)\b|[¿¡ñáíóú])/i.test(low)) {
@@ -3784,6 +3784,33 @@ const AF_SEND_ARROW_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentC
 const AF_STOP_SQUARE_SVG = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6.5" y="6.5" width="11" height="11" rx="2.4"/></svg>';
 const AF_VOICE_WAVE_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 12.2 C4.6 12.2, 5.2 8.2, 6.7 8.2 C8.2 8.2, 8.7 15.8, 10.3 15.8 C11.9 15.8, 12.1 5.6, 13.7 5.6 C15.3 5.6, 15.6 16.6, 17.1 16.6 C18.5 16.6, 18.8 11.6, 20.5 11.6"/></svg>';
 
+let afComposerMultiline = false;
+let afSingleRowInnerWidth = 0;
+let afMeasureCtx: CanvasRenderingContext2D | null = null;
+
+function measureComposerTextWidth(inp: HTMLTextAreaElement): number {
+  const val = inp.value;
+  if (!val) return 0;
+  try {
+    if (!afMeasureCtx) {
+      afMeasureCtx = document.createElement('canvas').getContext('2d');
+    }
+    if (afMeasureCtx) {
+      const cs = getComputedStyle(inp);
+      afMeasureCtx.font = `${cs.fontStyle} ${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
+      let maxW = 0;
+      for (const line of val.split('\n')) {
+        const w = afMeasureCtx.measureText(line).width;
+        if (w > maxW) maxW = w;
+      }
+      return maxW;
+    }
+  } catch {
+    // Fallback heuristic if Canvas 2D is unavailable.
+  }
+  return val.length * 7.8;
+}
+
 function afStartVoiceLabel(): string {
   const l = activeAfLang();
   if (l === 'ar') return 'بدء المحادثة الصوتية';
@@ -3840,14 +3867,55 @@ function syncComposerState(): void {
     : afChat?.pending_question
       ? c.phQuestion
       : c.phIdle;
-  inp.style.height = 'auto';
-  const nextH = Math.min(Math.max(inp.scrollHeight, 34), 180);
-  inp.style.height = `${nextH}px`;
+
   if (shell) {
-    const isMulti = afAttachments.length > 0 || inp.value.includes('\n') || inp.scrollHeight > 44;
-    shell.classList.toggle('is-multiline', isMulti);
+    const cs = getComputedStyle(inp);
+    const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+    const textW = measureComposerTextWidth(inp);
+
+    if (!afComposerMultiline) {
+      // Cache exact available single-line width while in single-row mode.
+      const inner = Math.max(0, inp.clientWidth - padX);
+      if (inner > 40) afSingleRowInnerWidth = inner;
+    }
+
+    const rowEl = shell.querySelector<HTMLElement>('.af-comp-row');
+    const rightEl = shell.querySelector<HTMLElement>('.af-comp-right');
+    const plusW = plus ? plus.getBoundingClientRect().width : 34;
+    const rightW = rightEl ? rightEl.getBoundingClientRect().width : 120;
+    const rowW = rowEl ? rowEl.clientWidth : 0;
+    // Compute conservative single-row width directly from current row & controls (stable even during dictation!).
+    const computedSingleW = rowW > 0
+      ? Math.max(80, rowW - plusW - rightW - 44 - padX)
+      : (afSingleRowInnerWidth || 260);
+    const singleW = afComposerMultiline
+      ? Math.min(computedSingleW, afSingleRowInnerWidth || computedSingleW)
+      : (afSingleRowInnerWidth || computedSingleW);
+
+    const forceMulti = afAttachments.length > 0 || inp.value.includes('\n');
+    let nextMulti: boolean;
+    if (forceMulti) {
+      nextMulti = true;
+    } else if (!inp.value.trim()) {
+      nextMulti = false;
+    } else if (afComposerMultiline) {
+      // Wide hysteresis deadband prevents open/close oscillation as text crosses the single-row wrap width.
+      nextMulti = textW >= Math.max(60, singleW - 56);
+    } else {
+      inp.style.height = 'auto';
+      nextMulti = inp.scrollHeight > 44 || textW > Math.max(60, computedSingleW - 4);
+    }
+
+    afComposerMultiline = nextMulti;
+    shell.classList.toggle('is-multiline', afComposerMultiline);
     shell.classList.toggle('has-question', Boolean(afChat?.pending_question && !afBusy));
   }
+
+  inp.style.height = 'auto';
+  const nextScrollH = inp.scrollHeight;
+  const nextH = Math.min(Math.max(nextScrollH, 34), 180);
+  inp.style.height = `${nextH}px`;
+  inp.classList.toggle('is-scrollable', nextScrollH > 180);
 }
 
 function stopActiveAfTurn(): void {
@@ -5162,13 +5230,6 @@ function renderConnectorDialog(): void {
     </div>`;
 }
 
-const VOICE_LANG_CHOICES: Array<{code: string; label: string}> = [
-  {code: 'auto', label: 'Auto'},
-  {code: 'ar-EG', label: 'AR-EG'},
-  {code: 'ar-msa', label: 'AR'},
-  {code: 'en', label: 'EN'},
-  {code: 'fr', label: 'FR'},
-];
 const VOICE_LANG_KEY = 'af_voice_lang';
 const VOICE_TARGET_SR = 16000;
 
@@ -5184,42 +5245,8 @@ let voiceDraftPrefix = '';
 let voiceDraftGen = 0;
 let voiceActive = false;
 let voiceBusy = false;
-let voiceLangCode = loadVoiceLang();
-
-function loadVoiceLang(): string {
-  try {
-    const saved = localStorage.getItem(VOICE_LANG_KEY) || 'auto';
-    return VOICE_LANG_CHOICES.some((c) => c.code === saved) ? saved : 'auto';
-  } catch {
-    return 'auto';
-  }
-}
-
-function voiceLangLabel(code: string): string {
-  return VOICE_LANG_CHOICES.find((c) => c.code === code)?.label || 'Auto';
-}
-
-function cycleVoiceLang(): void {
-  const idx = VOICE_LANG_CHOICES.findIndex((c) => c.code === voiceLangCode);
-  const next = VOICE_LANG_CHOICES[(idx + 1) % VOICE_LANG_CHOICES.length];
-  voiceLangCode = next.code;
-  try {
-    localStorage.setItem(VOICE_LANG_KEY, voiceLangCode);
-  } catch {
-    // Ignore storage errors.
-  }
-  const pill = document.querySelector<HTMLButtonElement>('#af-voice-lang');
-  if (pill) pill.textContent = next.label;
-  // If actively dictating, restart the session smoothly on the newly chosen language while keeping typed text.
-  if (voiceActive && !voiceBusy) {
-    const keepText = $<HTMLTextAreaElement>('#af-input').value;
-    void cancelVoiceRecording(false).then(() => {
-      $<HTMLTextAreaElement>('#af-input').value = keepText;
-      syncComposerState();
-      void startVoiceRecording();
-    });
-  }
-}
+// Voice language is strictly Auto (Arabic / English / French) with no manual selector UI.
+try { localStorage.removeItem(VOICE_LANG_KEY); } catch { /* ignore */ }
 
 function downsampleToS16(input: Float32Array, inRate: number): Int16Array {
   if (inRate === VOICE_TARGET_SR) {
@@ -5323,6 +5350,7 @@ function resetVoiceInlineUi(): void {
   document.querySelectorAll<HTMLElement>('#af-voice-bars span').forEach((bar) => {
     bar.style.height = '4px';
   });
+  syncComposerState();
 }
 
 function voiceHeaders(contentType?: string): Record<string, string> {
@@ -5352,10 +5380,6 @@ function flushVoicePcmChunk(): void {
       const data = (await r.json()) as {text?: string; language?: string};
       if (voiceActive && voiceStreamSessionId === sid && gen === voiceDraftGen && typeof data.text === 'string' && data.text.trim() !== '') {
         applyLiveTranscript(data.text, gen);
-        const pill = document.querySelector<HTMLButtonElement>('#af-voice-lang');
-        if (pill && voiceLangCode === 'auto' && data.language && data.language !== 'detecting') {
-          pill.textContent = data.language === 'ar-EG' ? 'AR-EG' : data.language.toUpperCase();
-        }
       }
     } catch {
       // Transient chunk errors are skipped; finish() finalizes the stream.
@@ -5396,7 +5420,7 @@ async function startVoiceRecording(): Promise<void> {
     const startRes = await fetch('/api/voice/stream/start', {
       method: 'POST',
       headers: voiceHeaders('application/json'),
-      body: JSON.stringify({language: voiceLangCode}),
+      body: JSON.stringify({language: 'auto'}),
     });
     if (startRes.status === 401) {
       location.href = '/login';
@@ -5438,7 +5462,7 @@ async function startVoiceRecording(): Promise<void> {
     inline.hidden = false;
     inline.classList.remove('is-finalizing');
     $('#af-form').classList.add('is-dictating');
-    $('#af-voice-lang').textContent = voiceLangLabel(voiceLangCode);
+    syncComposerState();
     $<HTMLTextAreaElement>('#af-input').focus();
 
     voiceFlushTimer = window.setInterval(flushVoicePcmChunk, 380);
@@ -7373,9 +7397,9 @@ $('#af-voice-stop').addEventListener('click', () => {
   void stopAndTranscribeVoice();
 });
 $('#af-voice-cancel').addEventListener('click', () => {
-  void cancelVoiceRecording(true);
+  // Closing the mic always preserves what the user spoke; only sending clears #af-input.
+  void cancelVoiceRecording(false);
 });
-$('#af-voice-lang').addEventListener('click', cycleVoiceLang);
 
 $('#af-slash-menu').addEventListener('click', (e) => {
   const cmd = (e.target as HTMLElement).closest<HTMLElement>('[data-slash-cmd]')?.dataset.slashCmd;
@@ -7736,7 +7760,7 @@ $('#afc-expand').addEventListener('click', () => {
   try { localStorage.setItem(AF_COMPUTER_WIDE_KEY, afComputerWide ? '1' : '0'); } catch { /* ignore */ }
   document.getElementById('af-computer')?.classList.toggle('is-wide', afComputerWide);
   document.getElementById('afc-expand')?.setAttribute('aria-pressed', afComputerWide ? 'true' : 'false');
-  window.setTimeout(() => afMosaicInstance?.resize(), 220);
+  window.setTimeout(() => { afMosaicInstance?.resize(); syncComposerState(); }, 220);
 });
 document.querySelectorAll<HTMLButtonElement>('[data-afc-tab]').forEach((tab) => {
   tab.addEventListener('click', () => {
