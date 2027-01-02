@@ -37,17 +37,17 @@ services:
     cpus: 1
 
   # Local TinyASR speech-to-text (internal only; Arabic Egyptian + MSA, English, French + tinylid).
-  # Lazy-loads models from disk and unloads after ASR_IDLE_UNLOAD_SECONDS (default 900s).
+  # Keeps all 3 language packs hot in RAM during active use; unloads after ASR_IDLE_UNLOAD_SECONDS.
   asr:
     build: ./asr
     environment:
       ASR_ARABIC_DIALECT: ${ASR_ARABIC_DIALECT:-ar-EG}
-      ASR_MAX_LOADED_PACKS: ${ASR_MAX_LOADED_PACKS:-2}
+      ASR_MAX_LOADED_PACKS: ${ASR_MAX_LOADED_PACKS:-3}
       ASR_IDLE_UNLOAD_SECONDS: ${ASR_IDLE_UNLOAD_SECONDS:-900}
     networks: [platform]
     restart: unless-stopped
-    mem_limit: 512m
-    cpus: 1
+    mem_limit: 768m
+    cpus: 2
 
   # Document-to-Markdown converter for RAG (PDF/OCR EN+AR+FR, Word, PPT, Excel, ODF, HTML, EPUB, EML, etc.).
   doc2md:

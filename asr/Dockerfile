@@ -27,7 +27,7 @@ RUN apk upgrade --no-cache \
  && BASE="https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models" \
  && fetch_gz() { curl -fsSL --retry 3 --retry-delay 2 "$BASE/$1" -o "/tmp/$1" && gzip -dc "/tmp/$1" > "/models/$2" && rm -f "/tmp/$1" && test -s "/models/$2"; } \
  && fetch_gz ar.tzf.gz ar.tzf \
- && fetch_gz en-es-it-pt.tzf.gz en.tzf \
+ && fetch_gz en.tzf.gz en.tzf \
  && fetch_gz fr-de.tzf.gz fr.tzf \
  && fetch_gz silero_vad.onnx.gz silero_vad.onnx \
  && fetch_gz tinylid.bin.gz tinylid.bin \
@@ -41,7 +41,7 @@ ENV ASR_HOST=0.0.0.0 \
     ASR_PORT=8102 \
     ASR_MODELS_DIR=/models \
     ASR_ARABIC_DIALECT=ar-EG \
-    ASR_MAX_LOADED_PACKS=2 \
+    ASR_MAX_LOADED_PACKS=3 \
     ASR_IDLE_UNLOAD_SECONDS=900
 
 USER asr
