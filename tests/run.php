@@ -4768,5 +4768,324 @@ test('Hermes v1.1.2 upgrade, Agent Father fixes, multimodal images, RAG MCP tool
     }
 });
 
+test('Agent Father chat rename, effort directives, retry, 409 guard, and SSE-before-ensure', function () {
+    $tid = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    $uid = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    $cid = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+    $user = ['id' => $uid, 'tenant_id' => $tid];
+    $state = [
+        'id' => $cid, 'tenant_id' => $tid, 'user_id' => $uid,
+        'title' => 'Agent Father', 'channel' => 'web', 'hermes_session_id' => 'af_effort',
+        'messages' => '[]', 'pending_question' => null, 'active_turn_id' => null, 'active_turn_expires_at' => null,
+        'created_at' => '2026-01-01T00:00:00+00:00', 'updated_at' => '2026-01-01T00:00:00+00:00',
+    ];
+    $seenPrompt = '';
+    $timeline = [];
+    set_pdo(new MockPdo(function (string $sql, array $params) use (&$state, $cid): array {
+        if (str_starts_with($sql, 'SELECT * FROM agentfather_chats WHERE id=?')) {
+            return ['rows' => $params[0] === $cid ? [$state] : []];
+        }
+        if (str_starts_with($sql, 'SELECT count(*) AS n FROM agentfather_proposals')) {
+            return ['rows' => [['n' => 0]]];
+        }
+        if (str_starts_with($sql, 'UPDATE agentfather_chats SET title=?, messages=?')) {
+            $state['title'] = $params[0];
+            $state['messages'] = $params[1];
+            return ['rows' => []];
+        }
+        if (str_starts_with($sql, 'UPDATE agentfather_chats SET title=?, updated_at=now() WHERE id=?')) {
+            $state['title'] = $params[0];
+            return ['rows' => []];
+        }
+        if (str_starts_with($sql, 'UPDATE agentfather_chats SET active_turn_id=?, active_turn_expires_at = now()')) {
+            $state['active_turn_id'] = $params[0];
+            $state['active_turn_expires_at'] = gmdate('c', time() + 180);
+            return ['rows' => []];
+        }
+        if (str_starts_with($sql, 'UPDATE agentfather_chats SET active_turn_id=NULL, active_turn_expires_at=NULL WHERE id=? AND active_turn_id=?')) {
+            if ($state['active_turn_id'] === $params[1]) {
+                $state['active_turn_id'] = null;
+                $state['active_turn_expires_at'] = null;
+                return ['rows' => [['id' => $cid]]];
+            }
+            return ['rows' => []];
+        }
+        if (str_contains($sql, 'FROM agentfather_chats') && str_contains($sql, 'message_count')) {
+            return ['rows' => [['id' => $cid, 'title' => $state['title'], 'channel' => 'web', 'message_count' => count(json_decode($state['messages'], true)), 'created_at' => $state['created_at'], 'updated_at' => $state['updated_at']]]];
+        }
+        return ['rows' => []];
+    }));
+    set_broker_handler(function () use (&$timeline): array {
+        $timeline[] = 'broker_ensure';
+        return ['url' => 'http://af:8642', 'api_key' => 'k'];
+    });
+    set_hermes_handler(function (array $rt, string $method, string $path, ?array $json) use (&$seenPrompt): array {
+        if ($method === 'GET') {
+            return [200, ['id' => 'af_effort']];
+        }
+        $seenPrompt = (string)($json['message'] ?? '');
+        return [200, ['status' => 'completed', 'message' => ['content' => 'Ready to architect!']]];
+    });
+    set_hermes_stream_handler(function (array $rt, string $path, array $payload, callable $onFrame): array {
+        $onFrame('assistant.delta', ['delta' => 'Streamed ok']);
+        $onFrame('assistant.completed', ['content' => 'Streamed ok']);
+        return [200, ''];
+    });
+    try {
+        assert_throws(HttpError::class, fn() => af_chat_rename($cid, $user, '   ""  '), 422);
+        $renamed = af_chat_rename($cid, $user, '  "Support Bot — Q1"  ');
+        assert_eq('Support Bot — Q1', $renamed['title']);
+
+        // Low / Medium / High effort directives stay upstream only
+        $after = af_chat_send_message($cid, $user, 'Design a sales agent', [], 'high');
+        assert_true(str_starts_with($seenPrompt, '[Effort: High]'), 'high effort prepends deep reasoning directive upstream');
+        assert_true(str_contains($seenPrompt, 'Design a sales agent'));
+        assert_eq('Design a sales agent', $after['messages'][0]['content'], 'stored user message remains clean without effort prefix');
+
+        af_chat_send_message($cid, $user, 'Quick check', [], 'low');
+        assert_true(str_starts_with($seenPrompt, '[Effort: Low]'), 'low effort prepends concise directive upstream');
+
+        // retry: true pops trailing assistant reply and re-runs without duplicating the user message
+        $beforeCount = count(json_decode($state['messages'], true));
+        $retried = af_chat_send_message($cid, $user, 'Quick check', [], 'medium', true);
+        assert_eq($beforeCount, count($retried['messages']), 'retry keeps message count unchanged (no duplicate user bubble)');
+        assert_true(str_starts_with($seenPrompt, '[Effort: Medium]'), 'medium effort directive sent on retry');
+
+        // Concurrent active turn returns 409
+        $state['active_turn_id'] = '99999999-9999-4999-8999-999999999999';
+        $state['active_turn_expires_at'] = gmdate('c', time() + 120);
+        assert_throws(HttpError::class, fn() => af_chat_send_message($cid, $user, 'Parallel msg'), 409);
+        $state['active_turn_id'] = null;
+        $state['active_turn_expires_at'] = null;
+
+        // SSE stream emits meta + status BEFORE calling broker runtime/ensure
+        $timeline = [];
+        af_chat_stream_message($cid, $user, 'Stream test', [], function (string $ev, array $data) use (&$timeline): void {
+            $timeline[] = $ev . ':' . ($data['label'] ?? '');
+        }, 'medium');
+        $metaPos = array_search('meta:', $timeline, true);
+        $startPos = array_search('status:Starting runtime', $timeline, true);
+        $ensurePos = array_search('broker_ensure', $timeline, true);
+        assert_true($metaPos !== false && $startPos !== false && $ensurePos !== false && $metaPos < $ensurePos && $startPos < $ensurePos,
+            'SSE emits meta and Starting runtime before broker runtime/ensure');
+    } finally {
+        set_broker_handler(null);
+        set_hermes_handler(null);
+        set_hermes_stream_handler(null);
+    }
+});
+
+test('Agent Father full-capability MCP tools, atomic edits, RBAC, after_msg_index, and proposal edit bounds', function () {
+    $tid = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    $mgrId = '11111111-1111-4111-8111-111111111111';
+    $empId = '22222222-2222-4222-8222-222222222222';
+    $cid = '33333333-3333-4333-8333-333333333333';
+    $aid = '44444444-4444-4444-8444-444444444444';
+    $circleId = '55555555-5555-4555-8555-555555555555';
+    $docId = '66666666-6666-4666-8666-666666666666';
+    $memId = '77777777-7777-4777-8777-777777777777';
+    $runId = '88888888-8888-4888-8888-888888888888';
+
+    $mgrCtx = ['chat_id' => $cid, 'tenant_id' => $tid, 'user_id' => $mgrId, 'role' => 'owner'];
+    $empCtx = ['chat_id' => $cid, 'tenant_id' => $tid, 'user_id' => $empId, 'role' => 'employee'];
+    $mgrUser = ['id' => $mgrId, 'tenant_id' => $tid, 'role' => 'owner'];
+    $GLOBALS['af_enabled_providers'] = ['anthropic'];
+
+    // Confirm all expected tools exist in af_mcp_tools() with complete typed schemas
+    $toolMap = [];
+    foreach (af_mcp_tools() as $t) {
+        $toolMap[$t['name']] = $t;
+    }
+    foreach ([
+        'list_knowledge', 'propose_clone_agent', 'propose_edit_agent', 'propose_update_company',
+        'propose_assign_agent_members', 'propose_save_custom_skill', 'propose_delete_custom_skill',
+        'propose_toggle_library_item', 'propose_save_knowledge_circle', 'propose_delete_knowledge_circle',
+        'propose_add_knowledge_note', 'propose_delete_knowledge_doc', 'propose_add_shared_memory',
+        'propose_forget_shared_memory', 'propose_sync_knowledge', 'propose_add_rag_note',
+        'propose_train_and_apply_rag', 'propose_add_rag_check', 'propose_unpublish_rag',
+    ] as $requiredTool) {
+        assert_true(isset($toolMap[$requiredTool]), "Missing MCP tool: $requiredTool");
+    }
+    assert_true(isset($toolMap['propose_edit_agent']['inputSchema']['properties']['skills']), 'atomic edit supports skills');
+    assert_true(isset($toolMap['propose_edit_agent']['inputSchema']['properties']['features']), 'atomic edit supports features');
+    assert_true(isset($toolMap['propose_edit_agent']['inputSchema']['properties']['for_members']), 'atomic edit supports for_members');
+    assert_true(str_contains($toolMap['propose_manage_features']['description'], 'scheduled_tasks'), 'features tool documents all runtime tools');
+
+    $proposals = [];
+    $company = ['company_name' => 'Acme Corp', 'company_domain' => 'SaaS', 'company_description' => 'B2B software'];
+    $agent = [
+        'id' => $aid, 'tenant_id' => $tid, 'name' => 'Atlas', 'job' => 'Support assistant',
+        'instructions' => 'Help customers politely and clearly.', 'prohibited_tasks' => '["No refunds"]',
+        'channel_type' => 'whatsapp', 'channel_account' => 'WhatsApp #44444444', 'secret_ref' => null,
+        'runtime' => 'hermes', 'model' => 'claude-sonnet-4-6', 'allowed_users' => '[]',
+        'skills' => '[]', 'features' => '{"memory":true}', 'enabled' => true, 'state' => 'inactive',
+        'state_reason' => null, 'container_id' => null, 'owner_user_id' => $mgrId,
+        'knowledge_hash' => '', 'fine_tune_hash' => '', 'last_message_at' => null, 'created_at' => '2026-01-01T00:00:00Z',
+    ];
+    $members = [
+        ['id' => $mgrId, 'tenant_id' => $tid, 'email' => 'owner@acme.test', 'display_name' => 'Owner', 'role' => 'owner', 'must_change_password' => false, 'created_at' => '2026-01-01T00:00:00Z'],
+        ['id' => $empId, 'tenant_id' => $tid, 'email' => 'emp@acme.test', 'display_name' => 'Emp', 'role' => 'employee', 'must_change_password' => false, 'created_at' => '2026-01-01T00:00:00Z'],
+    ];
+
+    set_pdo(new MockPdo(function (string $sql, array $params) use (&$proposals, &$company, &$agent, $members, $tid, $cid, $aid, $circleId, $docId, $memId, $runId): array {
+        if (str_contains($sql, 'jsonb_array_length') && str_contains($sql, 'agentfather_chats')) {
+            return ['rows' => [['n' => 3]]];
+        }
+        if (str_starts_with($sql, 'INSERT INTO agentfather_proposals')) {
+            $proposals[$params[0]] = [
+                'id' => $params[0], 'chat_id' => $params[1], 'tenant_id' => $params[2], 'user_id' => $params[3],
+                'agent_id' => $params[4], 'action_type' => $params[5], 'title' => $params[6], 'summary' => $params[7],
+                'payload' => $params[8], 'status' => 'pending', 'result_note' => null,
+                'after_msg_index' => $params[9] ?? null,
+                'created_at' => '2026-01-01T00:00:00Z', 'applied_at' => null,
+            ];
+            return ['rows' => []];
+        }
+        if (str_starts_with($sql, 'SELECT * FROM agentfather_proposals WHERE id=?')) {
+            return ['rows' => isset($proposals[$params[0]]) ? [$proposals[$params[0]]] : []];
+        }
+        if (str_starts_with($sql, 'UPDATE agentfather_proposals SET title=?, summary=?, payload=')) {
+            $pid = $params[3];
+            $proposals[$pid]['title'] = $params[0];
+            $proposals[$pid]['summary'] = $params[1];
+            $proposals[$pid]['payload'] = $params[2];
+            return ['rows' => [$proposals[$pid]]];
+        }
+        if (str_starts_with($sql, "UPDATE agentfather_proposals SET status='applied'")) {
+            $pid = $params[2];
+            $proposals[$pid]['status'] = 'applied';
+            $proposals[$pid]['result_note'] = $params[1];
+            $proposals[$pid]['applied_at'] = '2026-01-01T00:01:00Z';
+            return ['rows' => [$proposals[$pid]]];
+        }
+        if (str_starts_with($sql, 'SELECT company_name, company_domain, company_description FROM tenants')) {
+            return ['rows' => [$company]];
+        }
+        if (str_starts_with($sql, 'INSERT INTO tenants')) {
+            $company = ['company_name' => $params[1], 'company_domain' => $params[2], 'company_description' => $params[3]];
+            return ['rows' => []];
+        }
+        if (str_starts_with($sql, 'SELECT * FROM agents WHERE id=?')) {
+            return ['rows' => $params[0] === $aid ? [$agent] : []];
+        }
+        if (str_starts_with($sql, 'SELECT * FROM agents WHERE tenant_id=?') && str_contains($sql, 'LOWER(name)=LOWER(?)')) {
+            return ['rows' => strtolower($params[1]) === strtolower($agent['name']) ? [$agent] : []];
+        }
+        if (str_starts_with($sql, 'UPDATE agents SET name=?')) {
+            $agent['name'] = $params[0];
+            $agent['job'] = $params[1];
+            $agent['instructions'] = $params[2];
+            $agent['prohibited_tasks'] = $params[3];
+            $agent['runtime'] = $params[4];
+            $agent['model'] = $params[5];
+            $agent['allowed_users'] = $params[6];
+            $agent['skills'] = $params[7];
+            $agent['features'] = $params[8];
+            return ['rows' => []];
+        }
+        if (str_starts_with($sql, 'SELECT id, tenant_id, email') || str_contains($sql, 'FROM users WHERE tenant_id=?')) {
+            $needle = strtolower((string)($params[1] ?? ''));
+            if ($needle === '') {
+                return ['rows' => $members];
+            }
+            return ['rows' => array_values(array_filter($members, fn($m) => strtolower($m['email']) === $needle || $m['id'] === $params[1]))];
+        }
+        if (str_starts_with($sql, 'SELECT * FROM knowledge_circles WHERE id=?')) {
+            return ['rows' => $params[0] === $circleId ? [['id' => $circleId, 'tenant_id' => $tid, 'name' => 'Ops', 'color' => 'violet', 'pool' => true, 'memory' => true, 'memory_personal' => false, 'live' => true]] : []];
+        }
+        if (str_starts_with($sql, 'SELECT * FROM knowledge_docs WHERE id=?')) {
+            return ['rows' => $params[0] === $docId ? [['id' => $docId, 'tenant_id' => $tid, 'agent_id' => $aid, 'circle_id' => null, 'title' => 'Handbook']] : []];
+        }
+        if (str_starts_with($sql, 'SELECT * FROM knowledge_memories WHERE id=?')) {
+            return ['rows' => $params[0] === $memId ? [['id' => $memId, 'tenant_id' => $tid, 'circle_id' => $circleId, 'fact' => 'Office hours 9-5']] : []];
+        }
+        if (str_starts_with($sql, 'SELECT * FROM fine_tune_runs WHERE id=?')) {
+            return ['rows' => $params[0] === $runId ? [['id' => $runId, 'tenant_id' => $tid, 'agent_id' => $aid, 'status' => 'draft', 'note' => '', 'manifest' => null, 'manifest_hash' => '']] : []];
+        }
+        if (str_starts_with($sql, 'SELECT skill_id, enabled FROM account_skills')) {
+            return ['rows' => [['skill_id' => 'tool:code', 'enabled' => false]]];
+        }
+        if (str_contains($sql, 'FROM account_custom_skills')) {
+            return ['rows' => []];
+        }
+        return ['rows' => []];
+    }));
+
+    // 1. propose_create_agent summary accurately names WhatsApp + optional Telegram token
+    $created = mcp_call_tool('propose_create_agent', [
+        'name' => 'Nova',
+        'job' => 'Customer support agent',
+        'instructions' => 'Assist customers politely using verified docs.',
+        'runtime' => 'hermes',
+        'model' => 'claude-sonnet-4-6',
+    ], $mgrCtx);
+    assert_eq(3, $created['after_msg_index'], 'proposal records originating after_msg_index');
+    assert_true(str_contains($created['summary'], 'WhatsApp'), 'create summary reflects WhatsApp-ready deploy');
+    assert_true(!str_contains($created['summary'], 'on Telegram.'), 'create summary no longer falsely says on Telegram');
+
+    // 2. list_skill_catalog include_inactive surfaces turned-off tool:code
+    $activeOnly = mcp_call_tool('list_skill_catalog', [], $mgrCtx);
+    $withInactive = mcp_call_tool('list_skill_catalog', ['include_inactive' => true], $mgrCtx);
+    assert_true(count($withInactive['tools']) > count($activeOnly['tools']) || count(array_filter($withInactive['tools'], fn($t) => !$t['active'])) >= 1,
+        'include_inactive returns turned-off tools');
+
+    // 3. Employee RBAC blocks manager-only tools
+    assert_throws(HttpError::class, fn() => mcp_call_tool('propose_update_company', ['name' => 'Hack Co'], $empCtx), 403);
+    assert_throws(HttpError::class, fn() => mcp_call_tool('propose_assign_agent_members', ['agent' => 'Atlas', 'members' => ['emp@acme.test']], $empCtx), 403);
+    assert_throws(HttpError::class, fn() => mcp_call_tool('propose_toggle_library_item', ['id' => 'tool:code', 'enabled' => true], $empCtx), 403);
+    assert_throws(HttpError::class, fn() => mcp_call_tool('propose_save_knowledge_circle', ['name' => 'Private'], $empCtx), 403);
+    assert_throws(HttpError::class, fn() => mcp_call_tool('propose_add_shared_memory', ['circle_id' => $circleId, 'fact' => 'Secret fact'], $empCtx), 403);
+
+    // 4. Atomic propose_edit_agent accepts config + skills + features + for_members in one proposal & checks assert_tools_allowed
+    assert_throws(HttpError::class, fn() => mcp_call_tool('propose_edit_agent', [
+        'agent' => 'Atlas',
+        'features' => ['code' => true],
+    ], $mgrCtx), 422);
+    $atomic = mcp_call_tool('propose_edit_agent', [
+        'agent' => 'Atlas',
+        'job' => 'Senior support specialist',
+        'features' => ['memory' => true, 'response_style' => 'concise'],
+        'for_members' => ['emp@acme.test'],
+    ], $mgrCtx);
+    assert_eq('edit', $atomic['action_type']);
+    assert_true(str_contains($atomic['summary'], 'members'), 'atomic edit includes members');
+
+    // 5. af_update_proposal edits pending edit proposal + model + allowed_users + enforces 4000-char limit
+    $editedProp = af_update_proposal($atomic['proposal_id'], $mgrUser, [
+        'job' => 'Lead support architect',
+        'model' => 'claude-sonnet-4-6',
+        'allowed_users' => '123456789, 987654321',
+    ]);
+    assert_eq('Lead support architect', $editedProp['proposal']['payload']['patch']['job']);
+    assert_eq(['123456789', '987654321'], $editedProp['proposal']['payload']['patch']['allowed_users']);
+    assert_throws(HttpError::class, fn() => af_update_proposal($atomic['proposal_id'], $mgrUser, ['instructions' => str_repeat('a', 4001)]), 422);
+
+    // 6. Company proposal stages and applies cleanly
+    $compProp = mcp_call_tool('propose_update_company', ['name' => 'Acme Global', 'domain' => 'Enterprise AI'], $mgrCtx);
+    $compApplied = af_apply_proposal($compProp['proposal_id'], $mgrUser);
+    assert_eq('applied', $compApplied['proposal']['status']);
+    assert_eq('Acme Global', $company['company_name']);
+
+    // 7. Clone, custom skill, knowledge note, shared memory, sync, and RAG proposals stage cleanly
+    $cloneProp = mcp_call_tool('propose_clone_agent', ['agent' => 'Atlas', 'name' => 'Atlas Two'], $mgrCtx);
+    assert_eq('create', $cloneProp['action_type']);
+    $skProp = mcp_call_tool('propose_save_custom_skill', ['name' => 'Triage Flow', 'instructions' => 'Ask order ID first.'], $mgrCtx);
+    assert_eq('skill_library', $skProp['action_type']);
+    $knProp = mcp_call_tool('propose_add_knowledge_note', ['agent' => 'Atlas', 'title' => 'Pricing FAQ', 'content' => '# Pricing\nStarts at $49/mo.'], $mgrCtx);
+    assert_eq('knowledge', $knProp['action_type']);
+    $memProp = mcp_call_tool('propose_add_shared_memory', ['circle_id' => $circleId, 'fact' => 'Support escalations go to Tier 2.'], $mgrCtx);
+    assert_eq('memory', $memProp['action_type']);
+    $syncProp = mcp_call_tool('propose_sync_knowledge', [], $mgrCtx);
+    assert_eq('knowledge', $syncProp['action_type']);
+    $ragNoteProp = mcp_call_tool('propose_add_rag_note', ['agent' => 'Atlas', 'run_id' => $runId, 'title' => 'Refund Policy', 'content' => 'Full refund within 14 days.'], $mgrCtx);
+    assert_eq('rag', $ragNoteProp['action_type']);
+    $ragCheckProp = mcp_call_tool('propose_add_rag_check', ['run_id' => $runId, 'question' => 'Refund window?', 'expected' => '14 days'], $mgrCtx);
+    assert_eq('rag', $ragCheckProp['action_type']);
+    $ragTrainProp = mcp_call_tool('propose_train_and_apply_rag', ['run_id' => $runId], $mgrCtx);
+    assert_eq('rag', $ragTrainProp['action_type']);
+    $ragUnpubProp = mcp_call_tool('propose_unpublish_rag', ['agent' => 'Atlas'], $mgrCtx);
+    assert_eq('rag', $ragUnpubProp['action_type']);
+});
+
 echo "\nSummary: $passed passed, $failed failed\n";
 exit($failed > 0 ? 1 : 0);

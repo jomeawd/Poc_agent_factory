@@ -768,6 +768,12 @@ if ($route('GET', '/api/agent-father/chats/([0-9a-f-]+)')) {
     json_out(af_chat_out(af_chat_row($m[1], $u)));
 }
 
+if ($route('PATCH', '/api/agent-father/chats/([0-9a-f-]+)')) {
+    $b = body();
+    $title = is_string($b['title'] ?? null) ? $b['title'] : '';
+    json_out(af_chat_rename($m[1], $u, $title));
+}
+
 if ($route('DELETE', '/api/agent-father/chats/([0-9a-f-]+)')) {
     json_out(af_chat_delete($m[1], $u));
 }
@@ -807,7 +813,9 @@ if ($route('POST', '/api/agent-father/chats/([0-9a-f-]+)/messages/stream')) {
     $b = body(12 * 1024 * 1024);
     $msg = is_string($b['message'] ?? null) ? $b['message'] : '';
     $images = is_array($b['images'] ?? null) ? $b['images'] : [];
-    af_chat_stream_message($m[1], $u, $msg, $images);
+    $effort = is_string($b['effort'] ?? null) ? $b['effort'] : 'medium';
+    $retry = ($b['retry'] ?? false) === true;
+    af_chat_stream_message($m[1], $u, $msg, $images, null, $effort, $retry);
     exit;
 }
 
@@ -815,7 +823,9 @@ if ($route('POST', '/api/agent-father/chats/([0-9a-f-]+)/messages')) {
     $b = body(12 * 1024 * 1024);
     $msg = is_string($b['message'] ?? null) ? $b['message'] : '';
     $images = is_array($b['images'] ?? null) ? $b['images'] : [];
-    json_out(af_chat_send_message($m[1], $u, $msg, $images));
+    $effort = is_string($b['effort'] ?? null) ? $b['effort'] : 'medium';
+    $retry = ($b['retry'] ?? false) === true;
+    json_out(af_chat_send_message($m[1], $u, $msg, $images, $effort, $retry));
 }
 
 function asr_base_url(): string
@@ -972,6 +982,7 @@ if ($route('POST', '/api/voice/transcribe')) {
 }
 
 if ($route('PATCH', '/api/agent-father/proposals/([0-9a-f-]+)')) {
+    $GLOBALS['af_enabled_providers'] = enabled_providers();
     json_out(af_update_proposal($m[1], $u, body()));
 }
 if ($route('POST', '/api/agent-father/proposals/([0-9a-f-]+)/apply')) {

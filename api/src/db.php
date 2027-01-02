@@ -82,15 +82,17 @@ CREATE TABLE IF NOT EXISTS agentfather_proposals (
   tenant_id uuid NOT NULL,
   user_id uuid NOT NULL,
   agent_id uuid,
-  action_type text NOT NULL CHECK (action_type IN ('create','edit','skills','features','switch','redeploy','delete','email_send')),
+  action_type text NOT NULL CHECK (action_type IN ('create','edit','skills','features','switch','redeploy','delete','email_send','company','members','skill_library','circle','knowledge','memory','rag')),
   title text NOT NULL,
   summary text NOT NULL,
   payload jsonb NOT NULL,
   status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','applied','rejected')),
   result_note text,
+  after_msg_index integer,
   created_at timestamptz NOT NULL DEFAULT now(),
   applied_at timestamptz
 );
+ALTER TABLE agentfather_proposals ADD COLUMN IF NOT EXISTS after_msg_index integer;
 -- Added after the brief's 5-table model: runtime choice, model choice, Telegram allowlist, skills, features.
 ALTER TABLE agents ADD COLUMN IF NOT EXISTS runtime text NOT NULL DEFAULT 'openclaw' CHECK (runtime IN ('openclaw','hermes'));
 ALTER TABLE agents ADD COLUMN IF NOT EXISTS model text NOT NULL DEFAULT 'claude-sonnet-4-6';
@@ -136,10 +138,11 @@ DO $$ BEGIN
 END $$;
 DO $$ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'agentfather_proposals_action_type_check'
-                 AND pg_get_constraintdef(oid) LIKE '%email_send%') THEN
+                 AND pg_get_constraintdef(oid) LIKE '%skill_library%'
+                 AND pg_get_constraintdef(oid) LIKE '%rag%') THEN
     ALTER TABLE agentfather_proposals DROP CONSTRAINT IF EXISTS agentfather_proposals_action_type_check;
     ALTER TABLE agentfather_proposals ADD CONSTRAINT agentfather_proposals_action_type_check
-      CHECK (action_type IN ('create','edit','skills','features','switch','redeploy','delete','email_send'));
+      CHECK (action_type IN ('create','edit','skills','features','switch','redeploy','delete','email_send','company','members','skill_library','circle','knowledge','memory','rag'));
   END IF;
 END $$;
 -- Company profile per account (tenant): every agent of the company is told who it works for.
