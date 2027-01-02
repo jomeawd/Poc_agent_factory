@@ -416,6 +416,70 @@ let connectNotice: string | null = null;
 let activeConnectorModal: LiveConnectorId | null = null;
 let connectorModalBusy = false;
 let connectorModalError: string | null = null;
+type AfMosaicCtor = new (canvas: HTMLCanvasElement, badgeEl: HTMLElement | null) => {
+  resize(): void;
+  setActive(next: boolean): void;
+};
+
+interface OfficeAfEvent {
+  id: number;
+  ts: string;
+  kind: string;
+  text: string;
+  tool: string | null;
+  error: boolean;
+}
+interface OfficeAgentRow {
+  id: string;
+  name: string;
+  job: string;
+  state: string;
+  status: string;
+  status_detail: string;
+  current_task?: {text: string; ts: string} | null;
+  completed_count?: number;
+}
+interface OfficeSnapLite {
+  agents: OfficeAgentRow[];
+  agent_father?: {
+    status: string;
+    status_detail: string;
+    live: boolean;
+    live_reason: string | null;
+    current_task: string | null;
+    pending: Array<{id: string; action: string; title: string}>;
+  };
+}
+interface AfcTraceEntry {
+  ts: string;
+  tool: string | null;
+  label: string;
+  status: 'running' | 'done' | 'error';
+}
+
+const AF_COMPUTER_AUTO_KEY = 'af_computer_auto_open';
+const AF_COMPUTER_WIDE_KEY = 'af_computer_wide';
+let afComputerOpen = false;
+let afComputerWide = false;
+let afComputerAutoOpen = true;
+let afComputerTab: 'live' | 'fleet' | 'queue' = 'live';
+let afComputerDismissedThisTurn = false;
+let afComputerFocusAgentId: string | null = null;
+let afComputerTrace: AfcTraceEntry[] = [];
+let afComputerPollTimer: number | null = null;
+let afComputerOfficeSnap: OfficeSnapLite | null = null;
+let afComputerHistory: OfficeAfEvent[] = [];
+let afComputerLoading = false;
+let afMosaicInstance: {resize(): void; setActive(next: boolean): void} | null = null;
+let afMosaicPinned = false;
+let afMosaicHover = false;
+
+type AfTrayKind = 'create' | 'skills' | 'tune' | 'fleet' | 'more';
+let afActiveTray: AfTrayKind | null = null;
+let afTrayTone = 'Balanced';
+let afTraySkillsLoading = false;
+let afTraySkillsLoaded = false;
+
 const AF_MARK_SVG = '<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="3.5" y="3.5" width="17" height="17" rx="3.5" stroke="currentColor" stroke-width="1.9"/><path d="M8.5 12h7M12 8.5v7" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>';
 const AF_EFFORT_KEY = 'af_reasoning_effort';
 type AfEffort = 'low' | 'medium' | 'high';
@@ -525,6 +589,7 @@ function setSidebarCollapsed(collapsed: boolean): void {
   toggleBtn.setAttribute('aria-label', label);
   toggleBtn.dataset.tooltip = label;
   accLbl.textContent = label;
+  window.setTimeout(() => afMosaicInstance?.resize(), 240);
   try {
     localStorage.setItem(SIDEBAR_COLLAPSED_KEY, collapsed ? '1' : '0');
   } catch {
@@ -1790,6 +1855,10 @@ function featureTags(f?: AgentFeatures): string[] {
 
 function renderAgents(): void {
   renderSidebarBadges();
+  renderQuickBarCounts();
+  renderAfComputerBadges();
+  if (afActiveTray === 'fleet' || afActiveTray === 'tune') renderActionTray();
+  if (afComputerOpen && afComputerTab === 'fleet') renderAfComputerBody();
   const q = agentsSearchQuery.trim().toLowerCase();
   const byOwner = agentsOwnerFilter ? agents.filter((a) => (a.member_ids ?? []).includes(agentsOwnerFilter)) : agents;
   const filtered = q
@@ -1866,6 +1935,7 @@ async function refresh(): Promise<void> {
 
 // ---------------------------------------------------------------- side panel (log / qr)
 function openSide(title: string): void {
+  if (afComputerOpen) setAfComputerOpen(false, false);
   $('#side').hidden = false;
   $('#side-title').textContent = title;
 }
@@ -3240,6 +3310,8 @@ function syncTopAfControls(): void {
     hint.setAttribute('dir', activeAfLang() === 'ar' ? 'rtl' : 'ltr');
     hint.textContent = afCopy().disclaimer;
   }
+  renderAfComputerBadges();
+  if (afComputerOpen && afComputerTab === 'queue') renderAfComputerBody();
 }
 
 function openRenameChatDialog(chatId: string): void {
@@ -3594,7 +3666,7 @@ function syncComposerState(): void {
       ? c.phQuestion
       : c.phIdle;
   inp.style.height = 'auto';
-  inp.style.height = `${Math.min(Math.max(inp.scrollHeight, 50), 190)}px`;
+  inp.style.height = `${Math.min(Math.max(inp.scrollHeight, 38), 180)}px`;
 }
 
 function stopActiveAfTurn(): void {
@@ -3977,6 +4049,7 @@ function renderAfChat(): void {
   syncTopAfControls();
   syncComposerState();
   updateJumpBottomVisibility();
+  syncAfMosaicState();
 }
 
 const AF_BLUEPRINTS: Array<{title: string; desc: string; prompt: string}> = [
@@ -4012,14 +4085,451 @@ const AF_SLASH_COMMANDS: Array<{cmd: string; desc: string; fill: string}> = [
   {cmd: '/switch', desc: 'Turn an agent On or Off', fill: 'Switch agent state (on/off) for '},
 ];
 
-function renderBlueprintsTray(): void {
-  const tray = $('#af-blueprints-tray');
-  tray.innerHTML = AF_BLUEPRINTS.map((bp, i) => `
-    <button type="button" class="bp-chip" data-bp-idx="${i}">
-      <b>${esc(bp.title)}</b>
-      <span>${esc(bp.desc)}</span>
-    </button>
-  `).join('');
+function renderQuickBarCounts(): void {
+  const fleetEl = document.getElementById('af-pill-fleet-count');
+  if (fleetEl) {
+    const activeCount = agents.filter((a) => a.state === 'active').length;
+    fleetEl.textContent = String(activeCount);
+    fleetEl.hidden = agents.length === 0;
+  }
+  const skillsEl = document.getElementById('af-pill-skills-count');
+  if (skillsEl && afTraySkillsLoaded) {
+    const onCount = library.skills.filter((s) => s.active).length + library.tools.filter((t) => t.active).length;
+    skillsEl.textContent = String(onCount);
+    skillsEl.hidden = onCount === 0;
+  }
+}
+
+function closeActionTray(): void {
+  afActiveTray = null;
+  const tray = document.getElementById('af-action-tray');
+  if (tray) {
+    tray.hidden = true;
+    tray.innerHTML = '';
+  }
+  document.querySelectorAll<HTMLElement>('[data-starter]').forEach((b) => {
+    b.setAttribute('aria-expanded', 'false');
+    b.classList.remove('is-open');
+  });
+}
+
+function renderActionTray(): void {
+  const tray = document.getElementById('af-action-tray');
+  if (!tray) return;
+  if (!afActiveTray) {
+    tray.hidden = true;
+    tray.innerHTML = '';
+    return;
+  }
+  tray.hidden = false;
+  document.querySelectorAll<HTMLElement>('[data-starter]').forEach((b) => {
+    const on = b.dataset.starter === afActiveTray;
+    b.setAttribute('aria-expanded', on ? 'true' : 'false');
+    b.classList.toggle('is-open', on);
+  });
+
+  const head = (title: string, sub: string) => `
+    <div class="af-tray-head">
+      <div><div class="af-tray-title">${esc(title)}</div><div class="af-tray-sub">${esc(sub)}</div></div>
+      <button type="button" class="af-tray-close" data-tray-close aria-label="Close">✕</button>
+    </div>`;
+
+  if (afActiveTray === 'create') {
+    const tones = ['Concise', 'Balanced', 'Detailed', 'Friendly'];
+    tray.innerHTML = `
+      ${head('Quick Agent Builder', `Fill the basics and Agent Father will architect ${company?.name ? `for ${company.name}` : 'your agent'}.`)}
+      <form class="af-mini-form" id="af-mini-create-form">
+        <div class="af-tray-grid-2">
+          <label>Agent name<input name="name" maxlength="40" placeholder="e.g. Sales Concierge" autocomplete="off"></label>
+          <label>Primary job<input name="job" maxlength="160" required placeholder="e.g. Qualify leads & answer pricing" autocomplete="off"></label>
+        </div>
+        <div class="af-tone-row" role="group" aria-label="Response style">
+          <span class="af-tray-sub">Style:</span>
+          ${tones.map((t) => `<button type="button" class="af-tone-chip${afTrayTone === t ? ' is-active' : ''}" data-tray-tone="${esc(t)}">${esc(t)}</button>`).join('')}
+        </div>
+        <div class="af-tray-foot">
+          <span class="af-tray-sub">Deploys on WhatsApp (+ optional Telegram token)</span>
+          <button type="submit" class="btn small primary">Draft with Agent Father</button>
+        </div>
+      </form>`;
+    return;
+  }
+
+  if (afActiveTray === 'skills') {
+    if (afTraySkillsLoading && !afTraySkillsLoaded) {
+      tray.innerHTML = `${head('Skills & Tools', 'Loading account library…')}<div class="afc-empty">Loading…</div>`;
+      return;
+    }
+    const canToggle = isManager();
+    const toolRows = library.tools.slice(0, 6).map((t) => `
+      <div class="af-tray-row">
+        <div class="af-tray-row-main">
+          <span class="af-tray-row-name">${esc(t.name)}</span>
+          <span class="af-tray-row-meta">${esc(t.description)}</span>
+        </div>
+        <div class="af-tray-row-actions">
+          ${canToggle
+            ? `<button type="button" class="switch" role="switch" aria-checked="${t.active}" aria-label="${esc(t.name)}" data-tray-toggle-tool="${esc(t.id)}"></button>`
+            : `<span class="badge ${t.active ? 'active' : 'inactive'}">${t.active ? 'On' : 'Off'}</span>`}
+        </div>
+      </div>`).join('');
+    const skillRows = library.skills.slice(0, 6).map((s) => `
+      <div class="af-tray-row">
+        <div class="af-tray-row-main">
+          <span class="af-tray-row-name">${esc(s.name)}</span>
+          <span class="af-tray-row-meta">${esc(s.source)} · ${usedBy(s.used_by)}</span>
+        </div>
+        <div class="af-tray-row-actions">
+          ${canToggle
+            ? `<button type="button" class="switch" role="switch" aria-checked="${s.active}" aria-label="${esc(s.name)}" data-tray-toggle-skill="${esc(s.id)}"></button>`
+            : `<span class="badge ${s.active ? 'active' : 'inactive'}">${s.active ? 'On' : 'Off'}</span>`}
+        </div>
+      </div>`).join('');
+    tray.innerHTML = `
+      ${head('Skills & Tools', canToggle ? 'Toggle what Agent Father can attach to agents.' : 'Active capabilities enabled by your manager.')}
+      <div class="af-tray-list">
+        ${toolRows ? `<div class="af-tray-section-lbl">Runtime Tools</div>${toolRows}` : ''}
+        ${skillRows ? `<div class="af-tray-section-lbl">Skills Library</div>${skillRows}` : ''}
+      </div>
+      <div class="af-tray-foot">
+        <button type="button" class="af-tray-link" data-tray-ask-skills>Recommend skills for my agents</button>
+        <button type="button" class="btn small" data-tray-goto="skills">Manage all →</button>
+      </div>`;
+    return;
+  }
+
+  if (afActiveTray === 'tune') {
+    const rows = agents.map((a) => `
+      <div class="af-tray-row">
+        <div class="af-tray-row-main">
+          <span class="af-tray-row-name">${esc(a.name)}</span>
+          <span class="af-tray-row-meta">${esc(a.job)} · ${esc(MODEL_LABEL[a.model] ?? a.model)}</span>
+        </div>
+        <div class="af-tray-row-actions">
+          <button type="button" class="btn small" data-tray-inspect="${esc(a.id)}">Inspect</button>
+          <button type="button" class="btn small" data-tray-edit="${esc(a.id)}">Edit</button>
+          <button type="button" class="btn small primary" data-tray-refine="${esc(a.name)}">Refine</button>
+        </div>
+      </div>`).join('');
+    tray.innerHTML = `
+      ${head('Instructions & Tuning', 'Select an agent to inspect live, edit directly, or refine with Agent Father.')}
+      <div class="af-tray-list">${rows || '<div class="afc-empty">No agents yet. Create your first agent to tune its instructions.</div>'}</div>`;
+    return;
+  }
+
+  if (afActiveTray === 'fleet') {
+    const activeCount = agents.filter((a) => a.state === 'active').length;
+    const rows = agents.map((a) => `
+      <div class="af-tray-row">
+        <div class="af-tray-row-main">
+          <span class="af-tray-row-name">${esc(a.name)}</span>
+          <span class="af-tray-row-meta">${esc(a.channel_account || a.channel_type)} · ${a.last_message_at ? timeAgo(a.last_message_at) : 'No messages yet'}</span>
+        </div>
+        <div class="af-tray-row-actions">
+          <span class="badge ${esc(a.state)}">${esc(STATE_LABEL[a.state] ?? a.state)}</span>
+          <button type="button" class="switch" role="switch" aria-checked="${a.enabled}" aria-label="Switch ${esc(a.name)}" data-tray-switch="${esc(a.id)}" ${a.busy ? 'disabled' : ''}></button>
+          <button type="button" class="btn small" data-tray-inspect="${esc(a.id)}">Monitor</button>
+        </div>
+      </div>`).join('');
+    tray.innerHTML = `
+      ${head('Fleet Status', `${activeCount} of ${agents.length} agent${agents.length === 1 ? '' : 's'} active right now`)}
+      <div class="af-tray-list">${rows || '<div class="afc-empty">No agents deployed yet.</div>'}</div>
+      <div class="af-tray-foot">
+        <button type="button" class="af-tray-link" data-tray-ask-fleet>Ask Agent Father for full audit</button>
+        <button type="button" class="btn small" data-tray-goto="agents">View all →</button>
+      </div>`;
+    return;
+  }
+
+  // 'more' -> tailored blueprints
+  const companyTag = company?.name?.trim() ? ` for ${company.name.trim()}` : '';
+  tray.innerHTML = `
+    ${head('Agent Blueprints', `One-click starter specs${companyTag}.`)}
+    <div class="af-tray-grid-2">
+      ${AF_BLUEPRINTS.map((bp, i) => `
+        <button type="button" class="bp-chip" data-bp-idx="${i}">
+          <b>${esc(bp.title)}</b>
+          <span>${esc(bp.desc)}</span>
+        </button>`).join('')}
+    </div>`;
+}
+
+// ---------------------------------------------------------------- Agent Father Computer (Independent Live Monitor Panel)
+function afComputerNowStamp(): string {
+  const d = new Date();
+  return d.toTimeString().slice(0, 8);
+}
+
+function syncAfMosaicState(): void {
+  const ws = document.getElementById('view-agentfather');
+  const badge = document.getElementById('af-hero-badge');
+  const isHero = Boolean(ws?.classList.contains('is-hero')) && currentView === 'agentfather';
+  const active = isHero && (afMosaicPinned || afMosaicHover);
+  ws?.classList.toggle('mosaic-active', active);
+  badge?.classList.toggle('is-pinned', afMosaicPinned && isHero);
+  badge?.setAttribute('aria-pressed', afMosaicPinned ? 'true' : 'false');
+  afMosaicInstance?.setActive(active);
+}
+
+function renderAfComputerBadges(): void {
+  const toggleBtn = document.getElementById('af-computer-toggle');
+  const dot = document.getElementById('af-computer-dot');
+  const fleetBadge = document.getElementById('afc-fleet-badge');
+  const queueBadge = document.getElementById('afc-queue-badge');
+  const pendingCount = afChat ? afChat.proposals.filter((p) => p.status === 'pending').length : 0;
+  const activeCount = agents.filter((a) => a.state === 'active').length;
+  if (toggleBtn) toggleBtn.setAttribute('aria-expanded', afComputerOpen ? 'true' : 'false');
+  if (dot) dot.hidden = !(afBusy || pendingCount > 0);
+  if (fleetBadge) {
+    fleetBadge.textContent = String(activeCount);
+    fleetBadge.hidden = agents.length === 0;
+  }
+  if (queueBadge) {
+    queueBadge.textContent = String(pendingCount);
+    queueBadge.hidden = pendingCount === 0;
+  }
+}
+
+function setAfComputerOpen(open: boolean, byUser = true): void {
+  if (open && side) closeSide();
+  afComputerOpen = open;
+  if (!open && byUser && afBusy) afComputerDismissedThisTurn = true;
+  const panel = document.getElementById('af-computer');
+  const scrim = document.getElementById('afc-scrim');
+  if (panel) {
+    panel.hidden = !open;
+    panel.classList.toggle('is-wide', afComputerWide);
+  }
+  if (scrim) scrim.hidden = !(open && window.innerWidth <= 900);
+  const autoBtn = document.getElementById('afc-auto-toggle');
+  if (autoBtn) {
+    autoBtn.classList.toggle('is-on', afComputerAutoOpen);
+    autoBtn.setAttribute('aria-pressed', afComputerAutoOpen ? 'true' : 'false');
+  }
+  const expBtn = document.getElementById('afc-expand');
+  if (expBtn) expBtn.setAttribute('aria-pressed', afComputerWide ? 'true' : 'false');
+  renderAfComputerBadges();
+  if (open) {
+    renderAfComputerBody();
+    void pollAfComputerData();
+    startAfComputerPoll();
+  } else {
+    stopAfComputerPoll();
+  }
+  window.setTimeout(() => afMosaicInstance?.resize(), 220);
+}
+
+function startAfComputerPoll(): void {
+  stopAfComputerPoll();
+  afComputerPollTimer = window.setInterval(() => {
+    if (!afComputerOpen) {
+      stopAfComputerPoll();
+      return;
+    }
+    void pollAfComputerData();
+  }, 4000);
+}
+
+function stopAfComputerPoll(): void {
+  if (afComputerPollTimer !== null) {
+    window.clearInterval(afComputerPollTimer);
+    afComputerPollTimer = null;
+  }
+}
+
+async function pollAfComputerData(): Promise<void> {
+  if (afComputerLoading) return;
+  afComputerLoading = true;
+  try {
+    const [snap, hist] = await Promise.all([
+      api<OfficeSnapLite>('/office?after=0&after_af=0'),
+      api<OfficeAfEvent[]>('/office/agent-father/activity').catch(() => [] as OfficeAfEvent[]),
+    ]);
+    afComputerOfficeSnap = snap;
+    if (Array.isArray(hist)) afComputerHistory = hist.slice(-40);
+  } catch {
+    // Keep last known snapshot silently.
+  } finally {
+    afComputerLoading = false;
+    if (afComputerOpen) renderAfComputerBody();
+  }
+}
+
+function recordAfComputerEvent(label: string, tool: string | null, done = false, failed = false): void {
+  const ts = afComputerNowStamp();
+  if (done && tool) {
+    const prev = [...afComputerTrace].reverse().find((x) => x.tool === tool && x.status === 'running');
+    if (prev) {
+      prev.status = failed ? 'error' : 'done';
+      prev.label = failed ? `${prev.label} (failed)` : prev.label;
+    } else {
+      afComputerTrace.push({ts, tool, label: label || tool, status: failed ? 'error' : 'done'});
+    }
+  } else if (tool) {
+    afComputerTrace.push({ts, tool, label: label || tool, status: 'running'});
+    if (afComputerAutoOpen && !afComputerDismissedThisTurn && window.innerWidth > 900 && !afComputerOpen) {
+      afComputerTab = 'live';
+      setAfComputerOpen(true, false);
+    }
+  } else if (label && label !== 'Thinking' && label !== 'Working') {
+    const last = afComputerTrace[afComputerTrace.length - 1];
+    if (!last || last.label !== label) {
+      afComputerTrace.push({ts, tool: null, label, status: 'running'});
+    }
+  }
+  if (afComputerTrace.length > 60) {
+    afComputerTrace = afComputerTrace.slice(-60);
+  }
+  renderAfComputerBadges();
+  if (afComputerOpen && afComputerTab === 'live') renderAfComputerBody();
+}
+
+function renderAfComputerBody(): void {
+  const body = document.getElementById('afc-body');
+  const statusLine = document.getElementById('afc-status-line');
+  const screenState = document.getElementById('afc-screen-state');
+  const screenLabel = document.getElementById('afc-screen-label');
+  const footMeta = document.getElementById('afc-foot-meta');
+  if (!body) return;
+
+  document.querySelectorAll<HTMLButtonElement>('[data-afc-tab]').forEach((b) => {
+    const on = b.dataset.afcTab === afComputerTab;
+    b.classList.toggle('is-active', on);
+    b.setAttribute('aria-selected', on ? 'true' : 'false');
+  });
+
+  const liveActive = afBusy || afComputerTrace.some((t) => t.status === 'running');
+  const afStatus = afComputerOfficeSnap?.agent_father?.status_detail || (afBusy ? afThinkingText : 'Standby');
+  if (statusLine) statusLine.textContent = liveActive ? afThinkingText : afStatus;
+  if (screenState) screenState.classList.toggle('is-live', liveActive);
+  if (screenLabel) {
+    screenLabel.textContent = liveActive ? `Executing · ${afThinkingText}` : `Hermes Monitor · ${afStatus}`;
+  }
+  if (footMeta) {
+    const eff = AF_EFFORT_LABELS[afEffort];
+    footMeta.textContent = `Hermes · Effort: ${eff} · Redacted`;
+  }
+
+  if (afComputerTab === 'live') {
+    const parts: string[] = [];
+    const pendingProps = afChat ? afChat.proposals.filter((p) => p.status === 'pending') : [];
+    const focused = afComputerFocusAgentId ? agents.find((a) => a.id === afComputerFocusAgentId) : null;
+    if (focused) {
+      const snapAgent = afComputerOfficeSnap?.agents.find((x) => x.id === focused.id);
+      parts.push(`
+        <div class="afc-section-lbl">Inspected Agent</div>
+        <div class="afc-card">
+          <div class="afc-card-head">
+            <span class="afc-card-title">${esc(focused.name)}</span>
+            <span class="badge ${esc(focused.state)}">${esc(STATE_LABEL[focused.state] ?? focused.state)}</span>
+          </div>
+          <p class="afc-card-text">${esc(focused.job)}</p>
+          <dl class="afc-kv">
+            <dt>Model</dt><dd>${esc(MODEL_LABEL[focused.model] ?? focused.model)}</dd>
+            <dt>Channel</dt><dd>${esc(focused.channel_account || focused.channel_type)}</dd>
+            <dt>Live</dt><dd>${esc(snapAgent?.status_detail || 'Idle')}</dd>
+          </dl>
+          <div class="af-tray-row-actions">
+            <button type="button" class="btn small" data-afc-edit-agent="${esc(focused.id)}">Edit</button>
+            <button type="button" class="btn small" data-afc-clear-focus>Clear</button>
+          </div>
+        </div>`);
+    }
+
+    if (pendingProps.length) {
+      const top = pendingProps[0];
+      parts.push(`
+        <div class="afc-section-lbl">Staged Action Preview</div>
+        <div class="afc-card">
+          <div class="afc-card-head">
+            <span class="afc-card-title">${esc(top.title)}</span>
+            <span class="badge unhealthy">Pending</span>
+          </div>
+          <p class="afc-card-text">${esc(top.summary)}</p>
+          <div class="af-tray-row-actions">
+            <button type="button" class="btn small primary" data-afc-open-queue>Open Queue (${pendingProps.length})</button>
+          </div>
+        </div>`);
+    }
+
+    const traceRows = afComputerTrace.slice(-16).reverse().map((t) => `
+      <div class="afc-trace-row${t.status === 'running' ? ' is-running' : ''}">
+        <span class="afc-trace-time">${esc(t.ts)}</span>
+        <span class="afc-trace-msg" title="${esc(t.tool ? `${t.tool}: ${t.label}` : t.label)}">${esc(t.label)}</span>
+        <span class="afc-trace-state">${esc(t.status)}</span>
+      </div>`).join('');
+
+    const histRows = !traceRows && afComputerHistory.length
+      ? afComputerHistory.slice(-12).reverse().map((ev) => `
+        <div class="afc-trace-row">
+          <span class="afc-trace-time">${esc(new Date(ev.ts).toTimeString().slice(0, 8))}</span>
+          <span class="afc-trace-msg" title="${esc(ev.tool || ev.text)}">${esc(ev.tool ? `Tool: ${ev.tool}` : (ev.text || ev.kind))}</span>
+          <span class="afc-trace-state">${ev.error ? 'err' : 'ok'}</span>
+        </div>`).join('')
+      : '';
+
+    parts.push(`<div class="afc-section-lbl">Live Tool Execution Trace</div>`);
+    if (traceRows || histRows) {
+      parts.push(`<div class="afc-trace">${traceRows || histRows}</div>`);
+    } else {
+      parts.push(`<div class="afc-empty">Idle. Whenever Agent Father inspects your fleet, checks RAG, or drafts a change, live execution telemetry appears here automatically.</div>`);
+    }
+    body.innerHTML = parts.join('');
+    return;
+  }
+
+  if (afComputerTab === 'fleet') {
+    const snapMap = new Map((afComputerOfficeSnap?.agents ?? []).map((a) => [a.id, a]));
+    if (!agents.length) {
+      body.innerHTML = `<div class="afc-empty">No agents deployed yet.</div>`;
+      return;
+    }
+    body.innerHTML = agents.map((a) => {
+      const snap = snapMap.get(a.id);
+      return `<div class="afc-card">
+        <div class="afc-card-head">
+          <span class="afc-card-title">${esc(a.name)}</span>
+          <span class="badge ${esc(a.state)}">${esc(STATE_LABEL[a.state] ?? a.state)}</span>
+        </div>
+        <p class="afc-card-text">${esc(snap?.status_detail || a.job)}</p>
+        <dl class="afc-kv">
+          <dt>Model</dt><dd>${esc(MODEL_LABEL[a.model] ?? a.model)}</dd>
+          <dt>Channel</dt><dd>${esc(a.channel_account || a.channel_type)}</dd>
+          ${snap?.completed_count != null ? `<dt>Completed</dt><dd>${snap.completed_count}</dd>` : ''}
+        </dl>
+        <div class="af-tray-row-actions">
+          <button type="button" class="switch" role="switch" aria-checked="${a.enabled}" aria-label="Switch ${esc(a.name)}" data-afc-switch="${esc(a.id)}" ${a.busy ? 'disabled' : ''}></button>
+          <button type="button" class="btn small" data-afc-edit-agent="${esc(a.id)}">Edit</button>
+          <button type="button" class="btn small" data-afc-inspect-agent="${esc(a.id)}">Focus</button>
+        </div>
+      </div>`;
+    }).join('');
+    return;
+  }
+
+  // 'queue' tab -> staged proposals from active chat
+  const proposals = afChat?.proposals ?? [];
+  if (!proposals.length) {
+    body.innerHTML = `<div class="afc-empty">No staged proposals in this conversation yet. Ask Agent Father to create or update an agent, skill, knowledge circle, or RAG corpus.</div>`;
+    return;
+  }
+  const ordered = [...proposals].sort((a, b) => (a.status === 'pending' ? -1 : 1) - (b.status === 'pending' ? -1 : 1));
+  body.innerHTML = ordered.map((p) => {
+    const applying = afApplyingProposal.has(p.id);
+    const err = afProposalErrors.get(p.id);
+    return `<div class="afc-card">
+      <div class="afc-card-head">
+        <span class="afc-card-title">${esc(p.title)}</span>
+        <span class="badge ${p.status === 'applied' ? 'active' : p.status === 'pending' ? 'unhealthy' : 'inactive'}">${esc(p.status)}</span>
+      </div>
+      <p class="afc-card-text">${esc(p.summary)}</p>
+      ${err ? `<p class="af-prop-error">${esc(err)}</p>` : ''}
+      ${p.status === 'pending' ? `<div class="af-tray-row-actions">
+        <button type="button" class="btn small" data-afc-reject="${esc(p.id)}" ${applying ? 'disabled' : ''}>Dismiss</button>
+        <button type="button" class="btn small primary" data-afc-apply="${esc(p.id)}" ${applying ? 'disabled' : ''}>${applying ? 'Applying…' : 'Approve & Apply'}</button>
+      </div>` : (p.result_note ? `<p class="muted small" style="margin:0">${esc(p.result_note)}</p>` : '')}
+    </div>`;
+  }).join('');
 }
 
 function setComposerText(text: string, autoFocus = true): void {
@@ -4798,7 +5308,7 @@ function smartNewChat(): void {
     showView('agentfather');
   }
   if (afChat && !afChatHasActivity(afChat)) {
-    $('#af-blueprints-tray').hidden = true;
+    closeActionTray();
     syncComposerState();
     $<HTMLTextAreaElement>('#af-input').focus();
     return;
@@ -4854,6 +5364,7 @@ async function sendAfMessage(text: string, images: Array<{name: string; mime_typ
     ? `${clean}${clean ? '\n\n' : ''}[Attached image${images.length === 1 ? '' : 's'}: ${images.map((i) => i.name).join(', ')}]`
     : clean;
   afBusy = true;
+  afComputerDismissedThisTurn = false;
   afTurnCancelled = false;
   afTurnStartedAt = Date.now();
   afTurnAbort = new AbortController();
@@ -4998,6 +5509,8 @@ async function sendAfMessage(text: string, images: Array<{name: string; mime_typ
           if (typeof data.label === 'string') {
             sawSseStatus = true;
             setLiveStatusLabel(data.label);
+            const toolId = typeof data.tool === 'string' && data.tool ? data.tool : null;
+            recordAfComputerEvent(data.label, toolId, data.done === true, data.failed === true);
           }
           return;
         }
@@ -5054,6 +5567,12 @@ async function sendAfMessage(text: string, images: Array<{name: string; mime_typ
         throw new Error('Failed to fetch');
       }
       const doneChat: AfChat = finalChat;
+      const newPending = doneChat.proposals.filter((p) => p.status === 'pending').length;
+      if (newPending > (afChat?.proposals.filter((p) => p.status === 'pending').length ?? 0)
+          && afComputerAutoOpen && !afComputerDismissedThisTurn && window.innerWidth > 900) {
+        afComputerTab = 'queue';
+        setAfComputerOpen(true, false);
+      }
       const vis = visibleAfMessages(doneChat);
       const lastAssistantIdx = vis.map((m, i) => (m.role === 'assistant' ? i : -1)).filter((i) => i >= 0).pop() ?? -1;
       const finalText = lastAssistantIdx >= 0 ? vis[lastAssistantIdx].content : '';
@@ -6183,36 +6702,129 @@ document.addEventListener('keydown', (e) => {
 });
 $('#af-starter-grid').addEventListener('click', (e) => {
   const btn = (e.target as HTMLElement).closest<HTMLElement>('[data-starter]');
-  const kind = btn?.dataset.starter;
+  const kind = btn?.dataset.starter as AfTrayKind | undefined;
   if (!kind || afBusy) return;
-  const tray = $('#af-blueprints-tray');
-  if (kind === 'more') {
-    const open = tray.hidden;
-    if (open) renderBlueprintsTray();
-    tray.hidden = !open;
-    btn?.classList.toggle('is-open', open);
+  if (afActiveTray === kind) {
+    closeActionTray();
     return;
   }
-  tray.hidden = true;
-  document.querySelectorAll('.af-starter-pill.is-open').forEach((c) => c.classList.remove('is-open'));
+  afActiveTray = kind;
+  renderActionTray();
+  if (kind === 'skills' && !afTraySkillsLoaded && !afTraySkillsLoading) {
+    afTraySkillsLoading = true;
+    renderActionTray();
+    void api<Library>('/skills')
+      .then((res) => {
+        library = res;
+        afTraySkillsLoaded = true;
+        renderQuickBarCounts();
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        afTraySkillsLoading = false;
+        if (afActiveTray === 'skills') renderActionTray();
+      });
+  }
   if (kind === 'create') {
-    setComposerText('Design a new AI agent for our company: ', true);
-  } else if (kind === 'skills') {
-    setComposerText('Inspect my agents and recommend which skills and built-in tools to attach.', true);
-  } else if (kind === 'tune') {
-    setComposerText('Review and refine the instructions, tone, and red lines of ', true);
-  } else if (kind === 'fleet') {
-    void sendAfMessage('Show all my current agents, their states, and WhatsApp / Telegram links.');
+    document.querySelector<HTMLInputElement>('#af-mini-create-form input[name="name"]')?.focus();
   }
 });
 
-$('#af-blueprints-tray').addEventListener('click', (e) => {
-  const idx = (e.target as HTMLElement).closest<HTMLElement>('[data-bp-idx]')?.dataset.bpIdx;
-  if (idx === undefined) return;
-  const bp = AF_BLUEPRINTS[Number(idx)];
-  if (!bp) return;
-  $('#af-blueprints-tray').hidden = true;
-  setComposerText(bp.prompt, true);
+$('#af-action-tray').addEventListener('click', (e) => {
+  const el = e.target as HTMLElement;
+  if (el.closest('[data-tray-close]')) {
+    closeActionTray();
+    return;
+  }
+  const toneBtn = el.closest<HTMLElement>('[data-tray-tone]');
+  if (toneBtn?.dataset.trayTone) {
+    afTrayTone = toneBtn.dataset.trayTone;
+    renderActionTray();
+    return;
+  }
+  const bpIdx = el.closest<HTMLElement>('[data-bp-idx]')?.dataset.bpIdx;
+  if (bpIdx !== undefined) {
+    const bp = AF_BLUEPRINTS[Number(bpIdx)];
+    if (!bp) return;
+    closeActionTray();
+    setComposerText(bp.prompt, true);
+    return;
+  }
+  const gotoView = el.closest<HTMLElement>('[data-tray-goto]')?.dataset.trayGoto;
+  if (gotoView === 'skills') { closeActionTray(); void openSkills(); return; }
+  if (gotoView === 'agents') { closeActionTray(); showView('agents'); return; }
+  if (el.closest('[data-tray-ask-skills]')) {
+    closeActionTray();
+    void sendAfMessage('Inspect my agents and recommend which skills and built-in tools to attach.');
+    return;
+  }
+  if (el.closest('[data-tray-ask-fleet]')) {
+    closeActionTray();
+    void sendAfMessage('Show all my current agents, their states, and WhatsApp / Telegram links.');
+    return;
+  }
+  const inspectId = el.closest<HTMLElement>('[data-tray-inspect]')?.dataset.trayInspect;
+  if (inspectId) {
+    afComputerFocusAgentId = inspectId;
+    afComputerTab = 'live';
+    setAfComputerOpen(true, true);
+    return;
+  }
+  const editId = el.closest<HTMLElement>('[data-tray-edit]')?.dataset.trayEdit;
+  if (editId) {
+    closeActionTray();
+    void openEditModal(editId);
+    return;
+  }
+  const refineName = el.closest<HTMLElement>('[data-tray-refine]')?.dataset.trayRefine;
+  if (refineName) {
+    closeActionTray();
+    setComposerText(`Review and refine the instructions, tone, and red lines of ${refineName}.`, true);
+    return;
+  }
+  const switchId = el.closest<HTMLButtonElement>('[data-tray-switch]')?.dataset.traySwitch;
+  if (switchId) {
+    const a = agents.find((x) => x.id === switchId);
+    if (!a || a.busy) return;
+    void api(`/agents/${encodeURIComponent(switchId)}/switch`, {method: 'POST', body: {enabled: !a.enabled}})
+      .then(() => refresh())
+      .catch((err) => alert((err as Error).message));
+    return;
+  }
+  const toggleToolId = el.closest<HTMLButtonElement>('[data-tray-toggle-tool]')?.dataset.trayToggleTool;
+  if (toggleToolId) {
+    const item = library.tools.find((t) => t.id === toggleToolId);
+    if (!item) return;
+    void api<Library>(`/skills/tools/${encodeURIComponent(toggleToolId)}`, {method: 'PUT', body: {active: !item.active}})
+      .then((res) => { library = res; renderQuickBarCounts(); renderActionTray(); })
+      .catch((err) => alert((err as Error).message));
+    return;
+  }
+  const toggleSkillId = el.closest<HTMLButtonElement>('[data-tray-toggle-skill]')?.dataset.trayToggleSkill;
+  if (toggleSkillId) {
+    const item = library.skills.find((s) => s.id === toggleSkillId);
+    if (!item) return;
+    void api<Library>(`/skills/${encodeURIComponent(toggleSkillId)}`, {method: 'PUT', body: {active: !item.active}})
+      .then((res) => { library = res; renderQuickBarCounts(); renderActionTray(); })
+      .catch((err) => alert((err as Error).message));
+  }
+});
+
+$('#af-action-tray').addEventListener('submit', (e) => {
+  const form = (e.target as HTMLElement).closest<HTMLFormElement>('#af-mini-create-form');
+  if (!form) return;
+  e.preventDefault();
+  const data = new FormData(form);
+  const name = String(data.get('name') ?? '').trim();
+  const job = String(data.get('job') ?? '').trim();
+  if (!job) return;
+  const parts = [`Create a new AI agent${name ? ` named "${name}"` : ''}`];
+  if (company?.name?.trim()) parts.push(`for ${company.name.trim()}`);
+  parts.push(`whose primary role is: ${job}.`);
+  parts.push(`Preferred response style: ${afTrayTone.toLowerCase()}.`);
+  parts.push('Draft a complete proposal (instructions, narrow safety red lines, skills, and features).');
+  closeActionTray();
+  void sendAfMessage(parts.join(' '));
 });
 
 $('#af-plus-btn').addEventListener('click', (e) => {
@@ -6240,13 +6852,11 @@ $('#af-plus-popover').addEventListener('click', (e) => {
   }
   if (target.closest('[data-af-open-blueprints]')) {
     $('#af-plus-popover').hidden = true;
-    const tray = $('#af-blueprints-tray');
     if (afChat && afChatHasActivity(afChat)) {
       setComposerText('Show me 4 practical agent blueprints tailored to our company and let me pick one.', true);
     } else {
-      renderBlueprintsTray();
-      tray.hidden = false;
-      document.querySelector('[data-starter="more"]')?.classList.add('is-open');
+      afActiveTray = 'more';
+      renderActionTray();
     }
   }
 });
@@ -6782,6 +7392,83 @@ $('#edit-dlg-body').addEventListener('change', (e) => {
 });
 
 $('#close').addEventListener('click', closeSide);
+
+// Agent Father Computer panel controls
+$('#af-computer-toggle').addEventListener('click', () => setAfComputerOpen(!afComputerOpen, true));
+$('#afc-close').addEventListener('click', () => setAfComputerOpen(false, true));
+$('#afc-scrim').addEventListener('click', () => setAfComputerOpen(false, true));
+$('#afc-refresh').addEventListener('click', () => {
+  void refresh();
+  void pollAfComputerData();
+});
+$('#afc-auto-toggle').addEventListener('click', () => {
+  afComputerAutoOpen = !afComputerAutoOpen;
+  try { localStorage.setItem(AF_COMPUTER_AUTO_KEY, afComputerAutoOpen ? '1' : '0'); } catch { /* ignore */ }
+  const btn = document.getElementById('afc-auto-toggle');
+  if (btn) {
+    btn.classList.toggle('is-on', afComputerAutoOpen);
+    btn.setAttribute('aria-pressed', afComputerAutoOpen ? 'true' : 'false');
+  }
+});
+$('#afc-expand').addEventListener('click', () => {
+  afComputerWide = !afComputerWide;
+  try { localStorage.setItem(AF_COMPUTER_WIDE_KEY, afComputerWide ? '1' : '0'); } catch { /* ignore */ }
+  document.getElementById('af-computer')?.classList.toggle('is-wide', afComputerWide);
+  document.getElementById('afc-expand')?.setAttribute('aria-pressed', afComputerWide ? 'true' : 'false');
+  window.setTimeout(() => afMosaicInstance?.resize(), 220);
+});
+document.querySelectorAll<HTMLButtonElement>('[data-afc-tab]').forEach((tab) => {
+  tab.addEventListener('click', () => {
+    const k = tab.dataset.afcTab;
+    if (k === 'live' || k === 'fleet' || k === 'queue') {
+      afComputerTab = k;
+      renderAfComputerBody();
+    }
+  });
+});
+$('#afc-body').addEventListener('click', (e) => {
+  const el = e.target as HTMLElement;
+  if (el.closest('[data-afc-open-queue]')) {
+    afComputerTab = 'queue';
+    renderAfComputerBody();
+    return;
+  }
+  if (el.closest('[data-afc-clear-focus]')) {
+    afComputerFocusAgentId = null;
+    renderAfComputerBody();
+    return;
+  }
+  const inspectId = el.closest<HTMLElement>('[data-afc-inspect-agent]')?.dataset.afcInspectAgent;
+  if (inspectId) {
+    afComputerFocusAgentId = inspectId;
+    afComputerTab = 'live';
+    renderAfComputerBody();
+    return;
+  }
+  const editId = el.closest<HTMLElement>('[data-afc-edit-agent]')?.dataset.afcEditAgent;
+  if (editId) {
+    void openEditModal(editId);
+    return;
+  }
+  const swId = el.closest<HTMLButtonElement>('[data-afc-switch]')?.dataset.afcSwitch;
+  if (swId) {
+    const a = agents.find((x) => x.id === swId);
+    if (!a || a.busy) return;
+    void api(`/agents/${encodeURIComponent(swId)}/switch`, {method: 'POST', body: {enabled: !a.enabled}})
+      .then(() => Promise.all([refresh(), pollAfComputerData()]))
+      .catch((err) => alert((err as Error).message));
+    return;
+  }
+  const applyId = el.closest<HTMLElement>('[data-afc-apply]')?.dataset.afcApply;
+  if (applyId) {
+    void applyAfProposal(applyId).then(() => renderAfComputerBody());
+    return;
+  }
+  const rejectId = el.closest<HTMLElement>('[data-afc-reject]')?.dataset.afcReject;
+  if (rejectId) {
+    void rejectAfProposal(rejectId).then(() => renderAfComputerBody());
+  }
+});
 $('#confirm-logout-cancel').addEventListener('click', () => $<HTMLDialogElement>('#confirm-logout').close());
 $('#confirm-logout-ok').addEventListener('click', async () => {
   const okBtn = $<HTMLButtonElement>('#confirm-logout-ok');
@@ -6845,8 +7532,15 @@ document.addEventListener('keydown', (e) => {
     setSidebarCollapsed(!$('#shell').classList.contains('is-collapsed'));
     return;
   }
+  if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'c') {
+    e.preventDefault();
+    setAfComputerOpen(!afComputerOpen, true);
+    return;
+  }
   if (e.key === 'Escape') {
     closeTopAndComposerPopovers();
+    if (afActiveTray) closeActionTray();
+    if (afComputerOpen && window.innerWidth <= 900) setAfComputerOpen(false, true);
     if ($('#shell').classList.contains('mobile-open')) {
       setMobileSidebarOpen(false);
     }
@@ -6859,6 +7553,9 @@ document.addEventListener('keydown', (e) => {
 window.addEventListener('resize', () => {
   if (shareMenu) closeShareMenu();
   closeSidebarPopovers();
+  afMosaicInstance?.resize();
+  const scrim = document.getElementById('afc-scrim');
+  if (scrim) scrim.hidden = !(afComputerOpen && window.innerWidth <= 900);
 });
 window.addEventListener('scroll', () => {
   if (shareMenu) closeShareMenu();
@@ -9330,10 +10027,42 @@ void (async () => {
     if (savedEffort === 'low' || savedEffort === 'medium' || savedEffort === 'high') {
       afEffort = savedEffort;
     }
+    const savedAuto = localStorage.getItem(AF_COMPUTER_AUTO_KEY);
+    if (savedAuto === '0') afComputerAutoOpen = false;
+    if (localStorage.getItem(AF_COMPUTER_WIDE_KEY) === '1') afComputerWide = true;
   } catch {
     // Ignore storage restrictions.
   }
   syncAfEffortUi();
+  const autoBtnInit = document.getElementById('afc-auto-toggle');
+  if (autoBtnInit) {
+    autoBtnInit.classList.toggle('is-on', afComputerAutoOpen);
+    autoBtnInit.setAttribute('aria-pressed', afComputerAutoOpen ? 'true' : 'false');
+  }
+
+  // Initialize Mergachra-inspired monochrome mosaic canvas on Agent Father hero badge
+  const mosaicCanvas = document.getElementById('af-mosaic-canvas') as HTMLCanvasElement | null;
+  const heroBadge = document.getElementById('af-hero-badge');
+  const afStage = document.getElementById('view-agentfather');
+  const MosaicCtor = (window as unknown as {AfMosaicEngine?: AfMosaicCtor}).AfMosaicEngine;
+  if (mosaicCanvas && heroBadge && afStage && typeof MosaicCtor === 'function') {
+    try {
+      const engine = new MosaicCtor(mosaicCanvas, heroBadge);
+      afMosaicInstance = engine;
+      engine.resize();
+      heroBadge.addEventListener('mouseenter', () => { afMosaicHover = true; syncAfMosaicState(); });
+      heroBadge.addEventListener('mouseleave', () => { afMosaicHover = false; syncAfMosaicState(); });
+      heroBadge.addEventListener('focus', () => { afMosaicHover = true; syncAfMosaicState(); });
+      heroBadge.addEventListener('blur', () => { afMosaicHover = false; syncAfMosaicState(); });
+      heroBadge.addEventListener('click', () => { afMosaicPinned = !afMosaicPinned; syncAfMosaicState(); });
+      if (typeof ResizeObserver !== 'undefined') {
+        const ro = new ResizeObserver(() => afMosaicInstance?.resize());
+        ro.observe(afStage);
+      }
+    } catch {
+      afMosaicInstance = null;
+    }
+  }
 
   const initialHash = location.hash;
   if (initialHash === '#agents' || initialHash === '#company' || initialHash === '#skills' || initialHash === '#providers' || initialHash === '#team' || initialHash === '#knowledge' || initialHash === '#fine-tuning') {

@@ -311,6 +311,14 @@ function af_tool_status_label(string $toolName): string
     };
 }
 
+function af_sanitize_tool_id(string $toolName): string
+{
+    $clean = strtolower(trim($toolName));
+    $clean = (string)preg_replace('/^mcp__.+?__/', '', $clean);
+    $clean = (string)preg_replace('/[^a-z0-9_-]/', '', $clean);
+    return substr($clean, 0, 64);
+}
+
 /**
  * Feeds one decoded Hermes SSE event into the streaming turn accumulator and forwards
  * live deltas / human tool statuses to $onEvent.
@@ -328,12 +336,21 @@ function af_handle_hermes_sse_event(string $event, array $data, array &$state, c
     if ($event === 'tool.started' || $event === 'tool.progress') {
         $tool = is_string($data['tool_name'] ?? null) ? $data['tool_name'] : '';
         if ($tool !== '') {
-            $onEvent(['event' => 'status', 'label' => af_tool_status_label($tool)]);
+            $toolId = af_sanitize_tool_id($tool);
+            $onEvent(['event' => 'status', 'label' => af_tool_status_label($tool), 'tool' => $toolId !== '' ? $toolId : null]);
         }
         return;
     }
     if ($event === 'tool.completed' || $event === 'tool.failed') {
-        $onEvent(['event' => 'status', 'label' => 'Thinking']);
+        $tool = is_string($data['tool_name'] ?? null) ? $data['tool_name'] : '';
+        $toolId = $tool !== '' ? af_sanitize_tool_id($tool) : '';
+        $onEvent([
+            'event' => 'status',
+            'label' => 'Thinking',
+            'tool' => $toolId !== '' ? $toolId : null,
+            'done' => true,
+            'failed' => $event === 'tool.failed',
+        ]);
         return;
     }
     if ($event === 'assistant.completed') {
@@ -1122,7 +1139,17 @@ function af_chat_stream_message(string $chatId, array $u, string $rawText, array
                     }
                 } elseif (($ev['event'] ?? '') === 'status') {
                     $label = is_string($ev['label'] ?? null) ? $ev['label'] : 'Working';
-                    $emit('status', ['label' => $label]);
+                    $payload = ['label' => $label];
+                    if (is_string($ev['tool'] ?? null) && $ev['tool'] !== '') {
+                        $payload['tool'] = $ev['tool'];
+                    }
+                    if (!empty($ev['done'])) {
+                        $payload['done'] = true;
+                    }
+                    if (!empty($ev['failed'])) {
+                        $payload['failed'] = true;
+                    }
+                    $emit('status', $payload);
                 }
             },
             $shouldAbort

@@ -4246,6 +4246,11 @@ test('Agent Father SSE streaming: Arabic packet splits, tool status labels, fall
         assert_true(in_array('done', $events, true), 'emits done');
         $statusLabels = array_map(fn($e) => $e[1]['label'] ?? '', array_filter($emitted, fn($e) => $e[0] === 'status'));
         assert_true(in_array('Checking your agents', $statusLabels, true), 'maps tool status label');
+        $statusTools = array_values(array_filter(array_map(fn($e) => $e[1]['tool'] ?? null, array_filter($emitted, fn($e) => $e[0] === 'status'))));
+        assert_true(in_array('list_agents', $statusTools, true), 'SSE status includes sanitized tool id for Agent Father Computer');
+        foreach (array_filter($emitted, fn($e) => $e[0] === 'status') as $stEv) {
+            assert_true(!array_key_exists('args', $stEv[1]), 'SSE status never exposes raw tool arguments');
+        }
         $msgs = json_decode($state['messages'], true);
         assert_eq(2, count($msgs));
         assert_eq('أهلاً بك!', $msgs[1]['content']);
