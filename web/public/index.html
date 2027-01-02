@@ -428,14 +428,11 @@
               <form class="af-composer" id="af-form">
                 <div class="af-attach-tray" id="af-attach-tray" hidden></div>
                 <input type="file" id="af-file-input" multiple hidden accept=".png,.jpg,.jpeg,.webp,.gif,.bmp,.tif,.tiff,.pdf,.doc,.docx,.docm,.ppt,.pptx,.pptm,.xls,.xlsx,.xlsm,.odt,.odp,.ods,.rtf,.txt,.md,.markdown,.csv,.tsv,.json,.jsonl,.ndjson,.xml,.svg,.yaml,.yml,.log,.ini,.html,.htm,.xhtml,.sql,.toml,.conf,.cfg,.properties,.env,.rst,.adoc,.asciidoc,.org,.tex,.wiki,.epub,.eml,.mbox,.ipynb,.srt,.vtt,.zip,.py,.js,.mjs,.cjs,.ts,.tsx,.jsx,.php,.css,.scss,.go,.rs,.sh,.bash,.zsh,.java,.kt,.c,.cpp,.hpp,.h,.cs,.rb,.graphql,.proto,.r,.swift,.dart">
-                <textarea id="af-input" rows="1" dir="auto" placeholder="How can I help you build today?"></textarea>
-
-                <div class="af-comp-bar">
-                  <div class="af-comp-left">
-                    <button type="button" class="comp-plus-btn" id="af-plus-btn" title="Attach files or apps" aria-label="Attach files or apps">
-                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
-                    </button>
-                  </div>
+                <div class="af-comp-row">
+                  <button type="button" class="comp-plus-btn" id="af-plus-btn" title="Attach files or apps" aria-label="Attach files or apps">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+                  </button>
+                  <textarea id="af-input" rows="1" dir="auto" placeholder="How can I help you build today?"></textarea>
                   <div class="af-comp-right">
                     <button type="button" class="comp-effort-btn" id="af-effort-btn" title="Response depth &amp; reasoning effort" aria-haspopup="menu" aria-expanded="false" aria-controls="af-effort-popover">
                       <span id="af-effort-label">Medium</span>
@@ -454,8 +451,8 @@
                     <button type="button" class="comp-tool-btn comp-voice-btn" id="af-voice-btn" title="Voice dictation (TinyASR · Auto / AR / EN / FR)" aria-label="Start voice dictation">
                       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2.5" width="6" height="11" rx="3"/><path d="M5 10.5a7 7 0 0 0 14 0"/><path d="M12 17.5V21M8.5 21h7"/></svg>
                     </button>
-                    <button class="comp-send-btn" id="af-send" type="submit" title="Send message" aria-label="Send message">
-                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>
+                    <button class="comp-send-btn is-voice-mode" id="af-send" type="button" data-mode="voice" title="Start voice" aria-label="Start voice">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 12.2 C4.6 12.2, 5.2 8.2, 6.7 8.2 C8.2 8.2, 8.7 15.8, 10.3 15.8 C11.9 15.8, 12.1 5.6, 13.7 5.6 C15.3 5.6, 15.6 16.6, 17.1 16.6 C18.5 16.6, 18.8 11.6, 20.5 11.6"/></svg>
                     </button>
                   </div>
                 </div>

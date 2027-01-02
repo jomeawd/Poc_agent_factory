@@ -3782,11 +3782,20 @@ function buildAfOutgoingMessage(typed: string, attachments: AfAttachment[]): {te
 
 const AF_SEND_ARROW_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>';
 const AF_STOP_SQUARE_SVG = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6.5" y="6.5" width="11" height="11" rx="2.4"/></svg>';
+const AF_VOICE_WAVE_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 12.2 C4.6 12.2, 5.2 8.2, 6.7 8.2 C8.2 8.2, 8.7 15.8, 10.3 15.8 C11.9 15.8, 12.1 5.6, 13.7 5.6 C15.3 5.6, 15.6 16.6, 17.1 16.6 C18.5 16.6, 18.8 11.6, 20.5 11.6"/></svg>';
+
+function afStartVoiceLabel(): string {
+  const l = activeAfLang();
+  if (l === 'ar') return 'بدء المحادثة الصوتية';
+  if (l === 'fr') return 'Démarrer la dictée vocale';
+  return 'Start voice';
+}
 
 function syncComposerState(): void {
   const inp = $<HTMLTextAreaElement>('#af-input');
   const send = $<HTMLButtonElement>('#af-send');
   const plus = document.getElementById('af-plus-btn') as HTMLButtonElement | null;
+  const shell = document.getElementById('af-composer-shell');
   const c = afCopy();
   const hasContent = Boolean(inp.value.trim()) || afAttachments.length > 0;
   inp.disabled = afBusy;
@@ -3794,16 +3803,30 @@ function syncComposerState(): void {
     send.type = 'button';
     send.disabled = false;
     send.classList.add('is-stop');
+    send.classList.remove('is-voice-mode');
     send.title = c.stopResponse;
     send.setAttribute('aria-label', c.stopResponse);
     if (send.dataset.mode !== 'stop') {
       send.innerHTML = AF_STOP_SQUARE_SVG;
       send.dataset.mode = 'stop';
     }
+  } else if (!hasContent && afAttachingCount === 0) {
+    send.type = 'button';
+    send.disabled = false;
+    send.classList.remove('is-stop');
+    send.classList.add('is-voice-mode');
+    const vLabel = afStartVoiceLabel();
+    send.title = vLabel;
+    send.setAttribute('aria-label', vLabel);
+    if (send.dataset.mode !== 'voice') {
+      send.innerHTML = AF_VOICE_WAVE_SVG;
+      send.dataset.mode = 'voice';
+    }
   } else {
     send.type = 'submit';
     send.disabled = afAttachingCount > 0 || !hasContent;
     send.classList.remove('is-stop');
+    send.classList.remove('is-voice-mode');
     send.title = c.sendMessage;
     send.setAttribute('aria-label', c.sendMessage);
     if (send.dataset.mode !== 'send') {
@@ -3818,7 +3841,13 @@ function syncComposerState(): void {
       ? c.phQuestion
       : c.phIdle;
   inp.style.height = 'auto';
-  inp.style.height = `${Math.min(Math.max(inp.scrollHeight, 38), 180)}px`;
+  const nextH = Math.min(Math.max(inp.scrollHeight, 34), 180);
+  inp.style.height = `${nextH}px`;
+  if (shell) {
+    const isMulti = afAttachments.length > 0 || inp.value.includes('\n') || inp.scrollHeight > 44;
+    shell.classList.toggle('is-multiline', isMulti);
+    shell.classList.toggle('has-question', Boolean(afChat?.pending_question && !afBusy));
+  }
 }
 
 function stopActiveAfTurn(): void {
@@ -7354,10 +7383,17 @@ $('#af-slash-menu').addEventListener('click', (e) => {
 });
 
 document.getElementById('af-send')?.addEventListener('click', (e) => {
+  const btn = e.currentTarget as HTMLButtonElement | null;
   if (afBusy) {
     e.preventDefault();
     e.stopPropagation();
     stopActiveAfTurn();
+    return;
+  }
+  if (btn?.dataset.mode === 'voice') {
+    e.preventDefault();
+    e.stopPropagation();
+    void startVoiceRecording();
   }
 });
 
