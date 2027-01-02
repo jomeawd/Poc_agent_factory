@@ -238,6 +238,26 @@ function send_hermes_chat_turn(array $runtime, string $hermesSessionId, string $
     return $content !== '' ? $content : 'Done.';
 }
 
+function af_normalize_effort(string $effort): string
+{
+    $norm = strtolower(trim($effort));
+    return match ($norm) {
+        'low', 'fast' => 'low',
+        'high', 'deep' => 'high',
+        default => 'medium',
+    };
+}
+
+/** Per-turn reasoning effort directive prepended upstream only (never stored in chat history or requiring container restarts). */
+function af_effort_directive(string $effort): string
+{
+    return match (af_normalize_effort($effort)) {
+        'low' => '[Effort: Low] Keep replies brief and direct. For agent tasks, minimize tool calls and skip optional clarifying questions when intent is reasonably clear.',
+        'high' => '[Effort: High] Use deep architectural reasoning. Keep greetings instant with zero tools; for agent or platform tasks, inspect company profile, fleet, skills library, knowledge circles, and RAG status first, then produce comprehensive instructions, tight red lines, edge-case coverage, and concise verification notes.',
+        default => '[Effort: Medium] Use balanced depth and clarity. Keep greetings instant with zero tools; for agent tasks, check relevant state and ask only essential clarifying questions.',
+    };
+}
+
 function af_tool_status_label(string $toolName): string
 {
     $clean = strtolower(trim($toolName));
@@ -250,6 +270,7 @@ function af_tool_status_label(string $toolName): string
         'list_team' => 'Checking team members',
         'list_providers', 'list_connected_providers' => 'Checking providers',
         'list_skills', 'get_skills_catalog', 'list_skill_catalog' => 'Checking skills',
+        'list_knowledge' => 'Checking knowledge circles',
         'get_company_profile' => 'Reading company profile',
         'list_connected_apps' => 'Checking connected apps',
         'get_rag_status' => 'Checking RAG status',
@@ -260,12 +281,29 @@ function af_tool_status_label(string $toolName): string
         'github_read_file' => 'Reading GitHub file',
         'email_list_recent' => 'Checking recent emails',
         'propose_create_agent' => 'Drafting new agent',
+        'propose_clone_agent' => 'Cloning agent draft',
         'propose_edit_agent' => 'Drafting agent updates',
-        'propose_update_skills', 'propose_manage_skills' => 'Preparing skills update',
-        'propose_update_features', 'propose_manage_features' => 'Preparing feature changes',
+        'propose_manage_skills', 'propose_update_skills' => 'Preparing skills update',
+        'propose_manage_features', 'propose_update_features' => 'Preparing feature changes',
         'propose_switch_agent' => 'Preparing status change',
         'propose_redeploy_agent' => 'Preparing redeploy',
         'propose_delete_agent' => 'Preparing removal',
+        'propose_update_company' => 'Drafting company update',
+        'propose_assign_agent_members' => 'Preparing team assignment',
+        'propose_save_custom_skill' => 'Drafting custom skill',
+        'propose_delete_custom_skill' => 'Preparing skill deletion',
+        'propose_toggle_library_item' => 'Preparing library toggle',
+        'propose_save_knowledge_circle' => 'Drafting knowledge circle',
+        'propose_delete_knowledge_circle' => 'Preparing circle removal',
+        'propose_add_knowledge_note' => 'Drafting knowledge note',
+        'propose_delete_knowledge_doc' => 'Preparing doc removal',
+        'propose_add_shared_memory' => 'Drafting shared memory',
+        'propose_forget_shared_memory' => 'Preparing memory removal',
+        'propose_sync_knowledge' => 'Preparing knowledge sync',
+        'propose_add_rag_note' => 'Drafting RAG note',
+        'propose_train_and_apply_rag' => 'Preparing RAG training',
+        'propose_add_rag_check' => 'Drafting RAG check',
+        'propose_unpublish_rag' => 'Preparing RAG unpublish',
         'propose_send_email' => 'Drafting email',
         'ask_user_question' => 'Preparing questions',
         'set_chat_title' => 'Naming conversation',
@@ -718,6 +756,7 @@ function af_proposal_out(array $p): array
         'payload' => is_string($p['payload']) ? json_decode($p['payload'], true) : $p['payload'],
         'status' => $p['status'],
         'result_note' => $p['result_note'],
+        'after_msg_index' => array_key_exists('after_msg_index', $p) && $p['after_msg_index'] !== null ? (int)$p['after_msg_index'] : null,
         'created_at' => (new DateTimeImmutable($p['created_at']))->format(DATE_ATOM),
         'applied_at' => $p['applied_at'] ? (new DateTimeImmutable($p['applied_at']))->format(DATE_ATOM) : null,
     ];
@@ -769,33 +808,96 @@ function af_chat_stop(string $chatId, array $u): array
     return ['stopped' => true];
 }
 
-/** @return array{chat: array, text: string, images: array, msgs: array, title: string, titleBeforeTurn: string, proposalsBefore: int, assumeSessionExists: bool, runtime: array} */
-function af_chat_prepare_turn(string $chatId, array $u, string $rawText, array $rawImages = []): array
+/** Renames a saved Agent Father chat (single-line sanitized title, 1–60 chars). */
+function af_chat_rename(string $chatId, array $u, string $rawTitle): array
+{
+    $chat = af_chat_row($chatId, $u);
+    $clean = af_sanitize_chat_title($rawTitle);
+    if ($clean === '') {
+        api_fail(422, 'Provide a chat title (1–60 characters).');
+    }
+    q(
+        'UPDATE agentfather_chats SET title=?, updated_at=now() WHERE id=? AND tenant_id=? AND user_id=?',
+        $clean,
+        $chat['id'],
+        $u['tenant_id'],
+        $u['id']
+    );
+    return af_chat_out(af_chat_row($chat['id'], $u));
+}
+
+function af_chat_ensure_runtime(array $u): array
+{
+    try {
+        return broker('POST', '/agentfather/runtime/ensure', [
+            'mcp_url' => 'http://api:8000/internal/mcp',
+            'mcp_token' => af_mcp_token($u['tenant_id']),
+        ], ['scope' => key_scope_for($u['tenant_id'])], 90);
+    } catch (StepError $e) {
+        $code = $e->getCode();
+        api_fail($code >= 400 && $code < 500 ? $code : 502, $e->getMessage());
+    }
+}
+
+/** @return array{chat: array, text: string, images: array, msgs: array, title: string, titleBeforeTurn: string, proposalsBefore: int, assumeSessionExists: bool, runtime: ?array} */
+function af_chat_prepare_turn(string $chatId, array $u, string $rawText, array $rawImages = [], string $effort = 'medium', bool $ensureRuntime = true, bool $retry = false): array
 {
     $images = af_sanitize_chat_images($rawImages);
-    $text = trim(redact($rawText));
-    if ($text === '' && $images === []) {
-        api_fail(422, 'Type a message for Agent Father.');
-    }
-    if ($text === '' && $images !== []) {
-        $text = 'Please review the attached image' . (count($images) === 1 ? '' : 's') . '.';
-    }
-    if (mb_strlen($text) > 24000) {
-        api_fail(422, 'Message (including attached files) must be under 24,000 characters.');
-    }
     $chat = af_chat_row($chatId, $u);
+    $turnActive = !empty($chat['active_turn_id'])
+        && (!isset($chat['active_turn_expires_at']) || strtotime((string)$chat['active_turn_expires_at']) > time());
+    if ($turnActive) {
+        api_fail(409, 'A reply is already in progress for this chat. Wait for it to finish or click Stop.');
+    }
 
     // Persist the user's message & chat title right away so switching views never loses it.
     $msgs = is_string($chat['messages']) ? json_decode($chat['messages'], true) : $chat['messages'];
     if (!is_array($msgs)) {
         $msgs = [];
     }
-    $storedText = $text;
-    if ($images !== []) {
-        $imgList = implode(', ', array_map(fn(array $img): string => $img['name'], $images));
-        $storedText .= "\n\n[Attached image" . (count($images) === 1 ? '' : 's') . ": {$imgList}]";
+    if (($msgs[0]['role'] ?? '') === 'assistant' && ($msgs[0]['content'] ?? '') === AF_HERMES_LEGACY_GREETING) {
+        array_shift($msgs);
     }
-    $msgs[] = ['role' => 'user', 'content' => $storedText];
+
+    $text = trim(redact($rawText));
+    if ($retry) {
+        // Drop the trailing assistant reply (if any) and reuse the trailing user message without duplicating it.
+        if ($msgs !== [] && ($msgs[count($msgs) - 1]['role'] ?? '') === 'assistant') {
+            array_pop($msgs);
+        }
+        if ($msgs !== [] && ($msgs[count($msgs) - 1]['role'] ?? '') === 'user') {
+            if ($text === '') {
+                $text = trim((string)($msgs[count($msgs) - 1]['content'] ?? ''));
+            }
+        } elseif ($text === '') {
+            api_fail(422, 'There is no message to retry.');
+        } else {
+            $msgs[] = ['role' => 'user', 'content' => $text];
+        }
+    } else {
+        if ($text === '' && $images === []) {
+            api_fail(422, 'Type a message for Agent Father.');
+        }
+        if ($text === '' && $images !== []) {
+            $text = 'Please review the attached image' . (count($images) === 1 ? '' : 's') . '.';
+        }
+        if (mb_strlen($text) > 24000) {
+            api_fail(422, 'Message (including attached files) must be under 24,000 characters.');
+        }
+        $storedText = $text;
+        if ($images !== []) {
+            $imgList = implode(', ', array_map(fn(array $img): string => $img['name'], $images));
+            $storedText .= "\n\n[Attached image" . (count($images) === 1 ? '' : 's') . ": {$imgList}]";
+        }
+        $msgs[] = ['role' => 'user', 'content' => $storedText];
+    }
+    if (mb_strlen($text) > 24000) {
+        api_fail(422, 'Message (including attached files) must be under 24,000 characters.');
+    }
+
+    $normalizedEffort = af_normalize_effort($effort);
+    $promptText = af_effort_directive($normalizedEffort) . "\n\n" . $text;
+
     $nextTitle = af_is_placeholder_chat_title((string)$chat['title']) ? af_chat_title_from_text($text) : (string)$chat['title'];
     $titleBeforeTurn = $nextTitle;
     $proposalsBefore = (int)(q1('SELECT count(*) AS n FROM agentfather_proposals WHERE chat_id=? AND tenant_id=?', $chat['id'], $u['tenant_id'])['n'] ?? 0);
@@ -810,20 +912,11 @@ function af_chat_prepare_turn(string $chatId, array $u, string $rawText, array $
         $u['id']
     );
 
-    try {
-        // This account's own Agent Father (its own container, model key and token).
-        $runtime = broker('POST', '/agentfather/runtime/ensure', [
-            'mcp_url' => 'http://api:8000/internal/mcp',
-            'mcp_token' => af_mcp_token($u['tenant_id']),
-        ], ['scope' => key_scope_for($u['tenant_id'])], 90);
-    } catch (StepError $e) {
-        $code = $e->getCode();
-        api_fail($code >= 400 && $code < 500 ? $code : 502, $e->getMessage());
-    }
+    $runtime = $ensureRuntime ? af_chat_ensure_runtime($u) : null;
 
     return [
         'chat' => $chat,
-        'text' => $text,
+        'text' => $promptText,
         'images' => $images,
         'msgs' => $msgs,
         'title' => $nextTitle,
@@ -874,13 +967,13 @@ function af_chat_finalize_turn(array $chat, array $u, array $msgs, string $title
     return af_chat_out(af_chat_row($chat['id'], $u));
 }
 
-function af_chat_send_message(string $chatId, array $u, string $rawText, array $rawImages = []): array
+function af_chat_send_message(string $chatId, array $u, string $rawText, array $rawImages = [], string $effort = 'medium', bool $retry = false): array
 {
     // If the browser connection drops mid-turn, still finish saving Agent Father's reply so the UI recovers it cleanly.
     if (function_exists('ignore_user_abort')) {
         ignore_user_abort(true);
     }
-    $prep = af_chat_prepare_turn($chatId, $u, $rawText, $rawImages);
+    $prep = af_chat_prepare_turn($chatId, $u, $rawText, $rawImages, $effort, true, $retry);
     $chat = $prep['chat'];
 
     // One turn at a time per account (the tool calls of a turn find it by account), accounts in parallel.
@@ -917,9 +1010,10 @@ function af_chat_send_message(string $chatId, array $u, string $rawText, array $
  * Streams an Agent Father turn over Server-Sent Events with real token streaming and instant
  * upstream cancellation when the user clicks Stop or disconnects.
  */
-function af_chat_stream_message(string $chatId, array $u, string $rawText, array $rawImages = [], ?callable $emitFn = null): void
+function af_chat_stream_message(string $chatId, array $u, string $rawText, array $rawImages = [], ?callable $emitFn = null, string $effort = 'medium', bool $retry = false): void
 {
-    $prep = af_chat_prepare_turn($chatId, $u, $rawText, $rawImages);
+    // Defer runtime/ensure until AFTER SSE headers + initial status frame are flushed so cold boots never appear frozen.
+    $prep = af_chat_prepare_turn($chatId, $u, $rawText, $rawImages, $effort, false, $retry);
     $chat = $prep['chat'];
 
     if ($emitFn === null) {
@@ -955,6 +1049,16 @@ function af_chat_stream_message(string $chatId, array $u, string $rawText, array
     };
 
     $emit('meta', ['chat_id' => $chat['id'], 'title' => $prep['title']]);
+    $emit('status', ['label' => 'Starting runtime']);
+
+    try {
+        $runtime = af_chat_ensure_runtime($u);
+    } catch (Throwable $e) {
+        $detail = ($e instanceof HttpError || $e instanceof StepError) ? $e->getMessage() : 'Could not start Agent Father runtime.';
+        $emit('error', ['detail' => $detail]);
+        return;
+    }
+
     $emit('status', ['label' => 'Working']);
 
     q('SELECT pg_advisory_lock(' . AF_TURN_LOCK_CLASS . ', hashtext(?))', $u['tenant_id']);
@@ -1002,7 +1106,7 @@ function af_chat_stream_message(string $chatId, array $u, string $rawText, array
             $u['id']
         );
         $res = send_hermes_chat_stream(
-            $prep['runtime'],
+            $runtime,
             $chat['hermes_session_id'],
             $prep['text'],
             $prep['images'],
@@ -1107,8 +1211,18 @@ function af_apply_proposal(string $proposalId, array $u, array $body = []): arra
                     : "Created agent {$agent['name']} ({$agent['channel_account']}). Deployment started.";
                 break;
             case 'edit':
-                $agent = edit_agent((string)$p['agent_id'], $u, $payload['patch']);
-                $note = "Updated {$agent['name']}.";
+                $patch = is_array($payload['patch'] ?? null) ? $payload['patch'] : [];
+                $notes = [];
+                if ($patch !== []) {
+                    $agent = edit_agent((string)$p['agent_id'], $u, $patch);
+                    $notes[] = "Updated {$agent['name']}";
+                }
+                if (array_key_exists('member_ids', $payload) && is_array($payload['member_ids'])) {
+                    $memRes = set_agent_members($u, (string)$p['agent_id'], $payload['member_ids']);
+                    $memEmails = implode(', ', array_column($memRes['members'], 'email')) ?: 'nobody';
+                    $notes[] = "Assigned to {$memEmails}";
+                }
+                $note = ($notes ? implode('; ', $notes) : 'Updated agent') . '.';
                 break;
             case 'skills':
                 $agent = edit_agent((string)$p['agent_id'], $u, ['skills' => $payload['skills']]);
@@ -1134,6 +1248,139 @@ function af_apply_proposal(string $proposalId, array $u, array $body = []): arra
                 $sent = connectors_email_send($u, $payload);
                 $note = "Email sent to {$sent['to']} from {$sent['from']}.";
                 break;
+            case 'company':
+                require_manager($u, 'update the company profile');
+                $comp = is_array($payload['company'] ?? null) ? $payload['company'] : [];
+                [$validComp, $compErr] = validate_company($comp);
+                if ($validComp === null) {
+                    api_fail(422, $compErr ?? 'Invalid company profile.');
+                }
+                save_company($u['tenant_id'], $validComp);
+                $queued = 0;
+                if (!empty($payload['apply_to_agents'])) {
+                    $queued = apply_company_to_agents($u['tenant_id']);
+                }
+                $note = "Updated company profile ({$validComp['name']})."
+                    . ($queued > 0 ? " Queued redeploy for $queued running agent(s)." : '');
+                break;
+            case 'members':
+                $memRes = set_agent_members($u, (string)$p['agent_id'], is_array($payload['member_ids'] ?? null) ? $payload['member_ids'] : []);
+                $emails = implode(', ', array_column($memRes['members'], 'email')) ?: 'nobody';
+                $note = "Updated team assignment for " . ($payload['agent_name'] ?? 'agent') . ": {$emails}.";
+                break;
+            case 'skill_library':
+                require_manager($u, 'manage the skills library');
+                $op = (string)($payload['op'] ?? '');
+                if ($op === 'save_custom') {
+                    $saved = save_custom_skill($u['tenant_id'], (array)($payload['skill'] ?? []), $payload['skill_id'] ?? null);
+                    $note = "Saved custom skill \"{$saved['name']}\" ({$saved['id']}).";
+                } elseif ($op === 'delete_custom') {
+                    delete_custom_skill($u['tenant_id'], (string)($payload['skill_id'] ?? ''));
+                    $note = "Deleted custom skill ({$payload['skill_id']}).";
+                } elseif ($op === 'toggle_item') {
+                    $enabled = (bool)($payload['enabled'] ?? false);
+                    set_account_skill($u['tenant_id'], (string)($payload['item_id'] ?? ''), $enabled);
+                    $note = ($enabled ? 'Enabled ' : 'Disabled ') . ($payload['item_name'] ?? $payload['item_id']) . ' in the skills library.';
+                } else {
+                    api_fail(422, 'Unsupported skill library operation.');
+                }
+                break;
+            case 'circle':
+                require_manager($u, 'manage knowledge circles');
+                $op = (string)($payload['op'] ?? '');
+                if ($op === 'create') {
+                    $res = knowledge_circle_create($u, (array)($payload['circle'] ?? []));
+                    $note = "Created knowledge circle \"{$res['circle']['name']}\".";
+                } elseif ($op === 'update') {
+                    $res = knowledge_circle_update($u, (string)($payload['circle_id'] ?? ''), (array)($payload['circle'] ?? []));
+                    $note = "Updated knowledge circle \"{$res['circle']['name']}\".";
+                } elseif ($op === 'delete') {
+                    knowledge_circle_delete($u, (string)($payload['circle_id'] ?? ''));
+                    $note = 'Deleted knowledge circle ' . ($payload['circle_name'] ?? '') . '.';
+                } else {
+                    api_fail(422, 'Unsupported circle operation.');
+                }
+                break;
+            case 'knowledge':
+                $op = (string)($payload['op'] ?? '');
+                if ($op === 'add_note') {
+                    $docRes = knowledge_add_doc(
+                        $u,
+                        $payload['agent_id'] ?? null,
+                        $payload['circle_id'] ?? null,
+                        [
+                            'title' => (string)($payload['title'] ?? ''),
+                            'text' => (string)($payload['content'] ?? ''),
+                        ]
+                    );
+                    $note = "Added knowledge note \"{$docRes['doc']['title']}\".";
+                } elseif ($op === 'delete_doc') {
+                    knowledge_delete_doc($u, (string)($payload['doc_id'] ?? ''));
+                    $note = 'Removed knowledge document ' . ($payload['doc_title'] ?? '') . '.';
+                } elseif ($op === 'sync') {
+                    $syncRes = knowledge_sync($u);
+                    $synced = is_array($syncRes['synced'] ?? null) ? $syncRes['synced'] : [];
+                    $skipped = is_array($syncRes['skipped'] ?? null) ? $syncRes['skipped'] : [];
+                    $note = $synced
+                        ? 'Synced knowledge on ' . implode(', ', $synced) . '.'
+                        : 'Knowledge is already up to date.';
+                    if ($skipped) {
+                        $note .= ' Skipped ' . count($skipped) . ' agent(s).';
+                    }
+                } else {
+                    api_fail(422, 'Unsupported knowledge operation.');
+                }
+                break;
+            case 'memory':
+                $op = (string)($payload['op'] ?? '');
+                if ($op === 'add') {
+                    $memRes = knowledge_memory_add_manual($u, (string)($payload['circle_id'] ?? ''), ['fact' => (string)($payload['fact'] ?? '')]);
+                    $note = 'Added shared memory fact (' . (int)($memRes['added'] ?? 0) . ' saved).';
+                } elseif ($op === 'forget') {
+                    knowledge_memory_forget($u, (string)($payload['memory_id'] ?? ''));
+                    $note = 'Forgot shared memory fact.';
+                } else {
+                    api_fail(422, 'Unsupported shared memory operation.');
+                }
+                break;
+            case 'rag':
+                $op = (string)($payload['op'] ?? '');
+                if ($op === 'add_note') {
+                    $docInput = [
+                        'title' => (string)($payload['title'] ?? ''),
+                        'text' => (string)($payload['content'] ?? ''),
+                    ];
+                    if (!empty($payload['run_id'])) {
+                        $res = fine_tune_add_doc($u, (string)$payload['run_id'], $docInput);
+                        $note = "Added RAG note \"{$res['doc']['title']}\" to run {$res['run']['id']}.";
+                    } else {
+                        $res = fine_tune_create_run($u, (string)$p['agent_id'], $docInput + ['note' => (string)($payload['note'] ?? '')]);
+                        $note = "Created draft RAG run {$res['run']['id']} with \"{$payload['title']}\".";
+                    }
+                } elseif ($op === 'train_or_apply') {
+                    $run = fine_tune_run_row($u, (string)($payload['run_id'] ?? ''));
+                    if ($run['status'] === 'completed') {
+                        $res = fine_tune_apply($u, (string)$run['id']);
+                        $note = !empty($res['live'])
+                            ? "Published RAG run {$run['id']} live."
+                            : "Scheduled RAG run {$run['id']} for next deploy.";
+                    } else {
+                        $res = fine_tune_train_start($u, (string)$run['id']);
+                        $note = "Queued RAG training for run {$res['run']['id']}. Apply it once completed.";
+                    }
+                } elseif ($op === 'add_check') {
+                    $res = fine_tune_add_check($u, (string)($payload['run_id'] ?? ''), [
+                        'question' => (string)($payload['question'] ?? ''),
+                        'expected' => (string)($payload['expected'] ?? ''),
+                    ]);
+                    $note = 'Added RAG verification check (' . (!empty($res['check']['passed']) ? 'passed' : 'needs review') . ').';
+                } elseif ($op === 'unpublish') {
+                    fine_tune_unpublish($u, (string)$p['agent_id']);
+                    $note = 'Unpublished active RAG corpus from ' . ($payload['agent_name'] ?? 'agent') . '.';
+                } else {
+                    api_fail(422, 'Unsupported RAG operation.');
+                }
+                break;
             default:
                 api_fail(422, 'Unsupported proposal action');
         }
@@ -1156,7 +1403,7 @@ function af_apply_proposal(string $proposalId, array $u, array $body = []): arra
     }
 }
 
-/** Allows manually editing a pending create proposal directly from the Action Card. */
+/** Allows manually editing a pending create or edit proposal directly from the Action Card. */
 function af_update_proposal(string $proposalId, array $u, array $body): array
 {
     if (!is_uuid($proposalId)) {
@@ -1171,11 +1418,13 @@ function af_update_proposal(string $proposalId, array $u, array $body): array
     if (!$p) {
         api_fail(404, 'Proposal not found');
     }
-    if ($p['status'] !== 'pending' || $p['action_type'] !== 'create') {
-        api_fail(409, 'Only pending create proposals can be edited here.');
+    if ($p['status'] !== 'pending' || !in_array($p['action_type'], ['create', 'edit'], true)) {
+        api_fail(409, 'Only pending create or edit proposals can be edited here.');
     }
     $payload = is_string($p['payload']) ? json_decode($p['payload'], true) : $p['payload'];
-    $cfg = is_array($payload['config'] ?? null) ? $payload['config'] : [];
+    $targetKey = $p['action_type'] === 'create' ? 'config' : 'patch';
+    $cfg = is_array($payload[$targetKey] ?? null) ? $payload[$targetKey] : [];
+
     if (array_key_exists('name', $body)) {
         $name = trim((string)$body['name']);
         if (!preg_match("/^[A-Za-z0-9][A-Za-z0-9 _'\-]{1,39}$/", $name)) {
@@ -1218,11 +1467,55 @@ function af_update_proposal(string $proposalId, array $u, array $body): array
         }
         $cfg['prohibited_tasks'] = $tasks;
     }
-    $payload['config'] = $cfg;
-    $title = 'Create ' . ($cfg['name'] ?? 'agent');
+    if (array_key_exists('model', $body) && $body['model'] !== null && $body['model'] !== '') {
+        $model = trim((string)$body['model']);
+        if (!in_array($model, array_values(AF_MODELS), true)) {
+            api_fail(422, "Unknown model '$model'.");
+        }
+        $enabledProviders = $GLOBALS['af_enabled_providers'] ?? null;
+        if (is_array($enabledProviders) && !in_array(AF_MODEL_PROVIDER[$model], $enabledProviders, true)) {
+            api_fail(422, "Model '$model' requires a connected provider (" . AF_MODEL_PROVIDER[$model] . ').');
+        }
+        $cfg['model'] = $model;
+    }
+    if (array_key_exists('allowed_users', $body)) {
+        $rawUsers = $body['allowed_users'];
+        if (is_string($rawUsers)) {
+            $rawUsers = array_values(array_filter(array_map('trim', preg_split('/[\r\n,\s]+/', $rawUsers) ?: [])));
+        }
+        if (!is_array($rawUsers)) {
+            api_fail(422, 'Allowed users must be numeric Telegram IDs.');
+        }
+        $cleanUsers = [];
+        foreach (array_slice($rawUsers, 0, 50) as $uid) {
+            $s = trim((string)$uid);
+            if ($s === '') {
+                continue;
+            }
+            if (!preg_match('/^\d{5,15}$/', $s)) {
+                api_fail(422, "Invalid Telegram user ID: '$s' (expected 5–15 digits).");
+            }
+            $cleanUsers[$s] = $s;
+        }
+        $cfg['allowed_users'] = array_values($cleanUsers);
+    }
+
+    $payload[$targetKey] = $cfg;
+    $title = $p['action_type'] === 'create'
+        ? 'Create agent: ' . ($cfg['name'] ?? 'agent')
+        : (string)$p['title'];
+    $summary = (string)$p['summary'];
+    if ($p['action_type'] === 'edit') {
+        $fields = array_keys($cfg);
+        if (!empty($payload['member_ids'])) {
+            $fields[] = 'members';
+        }
+        $summary = 'Update ' . ($fields ? implode(', ', $fields) : 'agent') . ' on ' . ($payload['agent_name'] ?? 'agent') . '.';
+    }
     $updated = q1(
-        'UPDATE agentfather_proposals SET title=?, payload=?::jsonb WHERE id=? AND tenant_id=? AND user_id=? RETURNING *',
+        'UPDATE agentfather_proposals SET title=?, summary=?, payload=?::jsonb WHERE id=? AND tenant_id=? AND user_id=? RETURNING *',
         $title,
+        $summary,
         json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE),
         $p['id'],
         $u['tenant_id'],
@@ -1301,43 +1594,133 @@ function af_mcp_tools(): array
         ],
         [
             'name' => 'list_skill_catalog',
-            'description' => "List what this account's Skills library offers: the skills turned on (catalog and the user's custom skills: the only ones you may attach, by catalog_id) and the built-in tools turned on (web search, memory: set them with features), with whether each runtime has the key it needs.",
+            'description' => "List what this account's Skills library offers: catalog and custom skills (by catalog_id) and built-in tools (set with features), with whether each runtime has the key it needs. Pass include_inactive=true to also inspect turned-off library items.",
+            'inputSchema' => [
+                'type' => 'object',
+                'properties' => [
+                    'include_inactive' => ['type' => 'boolean', 'description' => 'Include skills and tools currently turned off in the Skills library'],
+                ],
+            ],
+        ],
+        [
+            'name' => 'list_knowledge',
+            'description' => 'Inspect Knowledge Circles, shared documents, agent documents, shared memory counts, and sync status for this account.',
             'inputSchema' => ['type' => 'object', 'properties' => new stdClass()],
         ],
         [
             'name' => 'propose_create_agent',
-            'description' => 'Stage a validated proposal to create a new Telegram/WhatsApp AI agent. Write job, instructions, and prohibited_tasks in the user\'s exact language and dialect/register unless the user asks for another language. Explicitly authorize sharing uploaded RAG / Fine Tuning / Knowledge files while keeping specific safety/business red lines narrow. Never ask for or pass a Telegram bot token here; the confirmation Action Card asks the owner securely.',
+            'description' => 'Stage a validated proposal to create a new WhatsApp/Telegram AI agent. Write job, instructions, and prohibited_tasks in the user\'s exact language and dialect/register unless the user asks for another language. Explicitly authorize sharing uploaded RAG / Fine Tuning / Knowledge files while keeping specific safety/business red lines narrow. Never ask for or pass a Telegram bot token here; the confirmation Action Card provides an optional secure Telegram token field.',
             'inputSchema' => [
                 'type' => 'object',
                 'properties' => [
-                    'name' => ['type' => 'string', 'description' => '2-40 characters'],
+                    'name' => ['type' => 'string', 'description' => '2-40 characters (letters, digits, spaces, - _ \')'],
                     'job' => ['type' => 'string', 'description' => 'Short 3-160 char role summary in the user\'s language/dialect'],
                     'instructions' => ['type' => 'string', 'description' => 'System instructions (5-4000 chars) in the user\'s language/dialect'],
                     'prohibited_tasks' => ['type' => 'array', 'items' => ['type' => 'string']],
                     'runtime' => ['type' => 'string', 'enum' => ['hermes'], 'description' => 'Only hermes is allowed (openclaw is disabled to keep server memory low).'],
                     'model' => ['type' => 'string', 'description' => 'Model ID from list_connected_providers'],
                     'allowed_users' => ['type' => 'array', 'items' => ['type' => 'string'], 'description' => 'Optional numeric Telegram user IDs (empty = anyone)'],
-                    'skills' => ['type' => 'array', 'items' => ['type' => 'object']],
-                    'features' => ['type' => 'object'],
+                    'skills' => [
+                        'type' => 'array',
+                        'items' => [
+                            'type' => 'object',
+                            'properties' => [
+                                'catalog_id' => ['type' => 'string', 'description' => 'Active skill id from list_skill_catalog'],
+                                'id' => ['type' => 'string'],
+                                'name' => ['type' => 'string'],
+                                'description' => ['type' => 'string'],
+                                'instructions' => ['type' => 'string'],
+                                'enabled' => ['type' => 'boolean'],
+                            ],
+                        ],
+                    ],
+                    'features' => [
+                        'type' => 'object',
+                        'properties' => [
+                            'memory' => ['type' => 'boolean'],
+                            'web_search' => ['type' => 'boolean'],
+                            'web_pages' => ['type' => 'boolean'],
+                            'browser' => ['type' => 'boolean'],
+                            'code' => ['type' => 'boolean'],
+                            'files' => ['type' => 'boolean'],
+                            'media' => ['type' => 'boolean'],
+                            'voice' => ['type' => 'boolean'],
+                            'scheduled_tasks' => ['type' => 'boolean'],
+                            'reasoning' => ['type' => 'string', 'enum' => ['off', 'low', 'medium', 'high']],
+                            'auto_escalate' => ['type' => 'boolean'],
+                            'response_style' => ['type' => 'string', 'enum' => ['concise', 'balanced', 'detailed']],
+                            'welcome_message' => ['type' => 'string'],
+                        ],
+                    ],
                     'for_members' => ['type' => 'array', 'items' => ['type' => 'string'], 'description' => 'Managers only: emails of the team members this agent is for (one or more, from list_team). Omit to create it for the current user.'],
                 ],
                 'required' => ['name', 'job', 'instructions', 'runtime', 'model'],
             ],
         ],
         [
+            'name' => 'propose_clone_agent',
+            'description' => 'Clone an existing agent (instructions, red lines, skills, features, model) into a new staged create proposal with a new name.',
+            'inputSchema' => [
+                'type' => 'object',
+                'properties' => [
+                    'agent' => ['type' => 'string', 'description' => 'Source agent UUID or exact name'],
+                    'name' => ['type' => 'string', 'description' => 'New agent name (2-40 chars)'],
+                    'job' => ['type' => 'string', 'description' => 'Optional updated job description'],
+                    'model' => ['type' => 'string', 'description' => 'Optional model override from list_connected_providers'],
+                    'for_members' => ['type' => 'array', 'items' => ['type' => 'string'], 'description' => 'Managers only: optional emails/IDs to assign the cloned agent to'],
+                ],
+                'required' => ['agent', 'name'],
+            ],
+        ],
+        [
             'name' => 'propose_edit_agent',
-            'description' => 'Stage a proposal to edit an existing agent (name, job, instructions, prohibited_tasks, runtime, model, allowed_users).',
+            'description' => 'Atomically stage one proposal to edit an existing agent: config fields, skills, features, and/or team member assignments (single confirmation and single container redeploy).',
             'inputSchema' => [
                 'type' => 'object',
                 'properties' => [
                     'agent' => ['type' => 'string', 'description' => 'Agent UUID or name'],
                     'name' => ['type' => 'string'],
                     'job' => ['type' => 'string'],
-                    'instructions' => ['type' => 'string'],
+                    'instructions' => ['type' => 'string', 'description' => '5-4000 characters'],
                     'prohibited_tasks' => ['type' => 'array', 'items' => ['type' => 'string']],
                     'runtime' => ['type' => 'string', 'enum' => ['hermes'], 'description' => 'Only hermes is allowed (openclaw is disabled to keep server memory low).'],
                     'model' => ['type' => 'string'],
                     'allowed_users' => ['type' => 'array', 'items' => ['type' => 'string']],
+                    'skills' => [
+                        'type' => 'array',
+                        'description' => 'Optional complete replacement list of skills (supports catalog_id or full {id, name, description, instructions, enabled})',
+                        'items' => [
+                            'type' => 'object',
+                            'properties' => [
+                                'catalog_id' => ['type' => 'string'],
+                                'id' => ['type' => 'string'],
+                                'name' => ['type' => 'string'],
+                                'description' => ['type' => 'string'],
+                                'instructions' => ['type' => 'string'],
+                                'enabled' => ['type' => 'boolean'],
+                            ],
+                        ],
+                    ],
+                    'features' => [
+                        'type' => 'object',
+                        'description' => 'Optional feature/tool updates merged into current agent features',
+                        'properties' => [
+                            'memory' => ['type' => 'boolean'],
+                            'web_search' => ['type' => 'boolean'],
+                            'web_pages' => ['type' => 'boolean'],
+                            'browser' => ['type' => 'boolean'],
+                            'code' => ['type' => 'boolean'],
+                            'files' => ['type' => 'boolean'],
+                            'media' => ['type' => 'boolean'],
+                            'voice' => ['type' => 'boolean'],
+                            'scheduled_tasks' => ['type' => 'boolean'],
+                            'reasoning' => ['type' => 'string', 'enum' => ['off', 'low', 'medium', 'high']],
+                            'auto_escalate' => ['type' => 'boolean'],
+                            'response_style' => ['type' => 'string', 'enum' => ['concise', 'balanced', 'detailed']],
+                            'welcome_message' => ['type' => 'string'],
+                        ],
+                    ],
+                    'for_members' => ['type' => 'array', 'items' => ['type' => 'string'], 'description' => 'Managers only: emails or UUIDs of team members assigned to this agent'],
                 ],
                 'required' => ['agent'],
             ],
@@ -1353,22 +1736,243 @@ function af_mcp_tools(): array
                     'catalog_id' => ['type' => 'string', 'description' => 'Optional ID from list_skill_catalog when adding'],
                     'skill_id' => ['type' => 'string', 'description' => 'Skill slug id for remove/toggle'],
                     'enabled' => ['type' => 'boolean'],
-                    'skill' => ['type' => 'object', 'description' => 'Custom skill {id, name, description, instructions, enabled}'],
-                    'skills' => ['type' => 'array', 'items' => ['type' => 'object']],
+                    'skill' => [
+                        'type' => 'object',
+                        'description' => 'Custom skill definition',
+                        'properties' => [
+                            'id' => ['type' => 'string'],
+                            'name' => ['type' => 'string'],
+                            'description' => ['type' => 'string'],
+                            'instructions' => ['type' => 'string'],
+                            'enabled' => ['type' => 'boolean'],
+                        ],
+                    ],
+                    'skills' => [
+                        'type' => 'array',
+                        'items' => [
+                            'type' => 'object',
+                            'properties' => [
+                                'id' => ['type' => 'string'],
+                                'name' => ['type' => 'string'],
+                                'description' => ['type' => 'string'],
+                                'instructions' => ['type' => 'string'],
+                                'enabled' => ['type' => 'boolean'],
+                            ],
+                        ],
+                    ],
                 ],
                 'required' => ['agent', 'operation'],
             ],
         ],
         [
             'name' => 'propose_manage_features',
-            'description' => 'Stage a proposal to toggle or configure platform features (memory, web_search, reasoning, auto_escalate, response_style, welcome_message).',
+            'description' => 'Stage a proposal to toggle or configure built-in runtime tools (memory, web_search, web_pages, browser, code, files, media, voice, scheduled_tasks) and behavior options (reasoning, auto_escalate, response_style, welcome_message).',
             'inputSchema' => [
                 'type' => 'object',
                 'properties' => [
                     'agent' => ['type' => 'string', 'description' => 'Agent UUID or name'],
-                    'features' => ['type' => 'object'],
+                    'features' => [
+                        'type' => 'object',
+                        'properties' => [
+                            'memory' => ['type' => 'boolean'],
+                            'web_search' => ['type' => 'boolean'],
+                            'web_pages' => ['type' => 'boolean'],
+                            'browser' => ['type' => 'boolean'],
+                            'code' => ['type' => 'boolean'],
+                            'files' => ['type' => 'boolean'],
+                            'media' => ['type' => 'boolean'],
+                            'voice' => ['type' => 'boolean'],
+                            'scheduled_tasks' => ['type' => 'boolean'],
+                            'reasoning' => ['type' => 'string', 'enum' => ['off', 'low', 'medium', 'high']],
+                            'auto_escalate' => ['type' => 'boolean'],
+                            'response_style' => ['type' => 'string', 'enum' => ['concise', 'balanced', 'detailed']],
+                            'welcome_message' => ['type' => 'string'],
+                        ],
+                    ],
                 ],
                 'required' => ['agent', 'features'],
+            ],
+        ],
+        [
+            'name' => 'propose_update_company',
+            'description' => 'Managers only: stage a proposal to update the company profile (name, domain, description) and optionally redeploy running agents with it.',
+            'inputSchema' => [
+                'type' => 'object',
+                'properties' => [
+                    'name' => ['type' => 'string'],
+                    'domain' => ['type' => 'string'],
+                    'description' => ['type' => 'string'],
+                    'apply_to_agents' => ['type' => 'boolean', 'description' => 'True to queue redeploy for running agents after saving'],
+                ],
+            ],
+        ],
+        [
+            'name' => 'propose_assign_agent_members',
+            'description' => 'Managers only: stage a proposal to assign an existing agent to one or more team members (emails or user IDs from list_team).',
+            'inputSchema' => [
+                'type' => 'object',
+                'properties' => [
+                    'agent' => ['type' => 'string', 'description' => 'Agent UUID or exact name'],
+                    'members' => ['type' => 'array', 'items' => ['type' => 'string'], 'description' => 'Team member emails or UUIDs'],
+                ],
+                'required' => ['agent', 'members'],
+            ],
+        ],
+        [
+            'name' => 'propose_save_custom_skill',
+            'description' => 'Managers only: create or update a reusable custom skill in the account Skills library.',
+            'inputSchema' => [
+                'type' => 'object',
+                'properties' => [
+                    'id' => ['type' => 'string', 'description' => 'Existing custom skill ID when updating'],
+                    'name' => ['type' => 'string'],
+                    'description' => ['type' => 'string'],
+                    'instructions' => ['type' => 'string', 'description' => 'Markdown skill instructions'],
+                ],
+                'required' => ['name', 'instructions'],
+            ],
+        ],
+        [
+            'name' => 'propose_delete_custom_skill',
+            'description' => 'Managers only: remove a custom skill from the account Skills library.',
+            'inputSchema' => [
+                'type' => 'object',
+                'properties' => ['id' => ['type' => 'string', 'description' => 'Custom skill ID']],
+                'required' => ['id'],
+            ],
+        ],
+        [
+            'name' => 'propose_toggle_library_item',
+            'description' => 'Managers only: turn a catalog/custom skill or built-in tool (e.g. tool:browser, tool:code, tool:web-pages) on or off in the account Skills library.',
+            'inputSchema' => [
+                'type' => 'object',
+                'properties' => [
+                    'id' => ['type' => 'string', 'description' => 'Skill ID or tool:<id>'],
+                    'enabled' => ['type' => 'boolean'],
+                ],
+                'required' => ['id', 'enabled'],
+            ],
+        ],
+        [
+            'name' => 'propose_save_knowledge_circle',
+            'description' => 'Managers only: create or update a knowledge circle grouping agents to share docs and optional live shared memory.',
+            'inputSchema' => [
+                'type' => 'object',
+                'properties' => [
+                    'circle_id' => ['type' => 'string', 'description' => 'Existing circle UUID to update (omit to create)'],
+                    'name' => ['type' => 'string', 'description' => 'Circle name (2-40 chars)'],
+                    'color' => ['type' => 'string', 'description' => 'Optional visual tag'],
+                    'agents' => ['type' => 'array', 'items' => ['type' => 'string'], 'description' => 'Agent UUIDs or exact names'],
+                    'pool' => ['type' => 'boolean'],
+                    'memory' => ['type' => 'boolean'],
+                    'memory_personal' => ['type' => 'boolean'],
+                    'live' => ['type' => 'boolean'],
+                ],
+                'required' => ['name'],
+            ],
+        ],
+        [
+            'name' => 'propose_delete_knowledge_circle',
+            'description' => 'Managers only: delete a knowledge circle and its shared facts/docs.',
+            'inputSchema' => [
+                'type' => 'object',
+                'properties' => ['circle_id' => ['type' => 'string']],
+                'required' => ['circle_id'],
+            ],
+        ],
+        [
+            'name' => 'propose_add_knowledge_note',
+            'description' => 'Attach a Markdown knowledge note to either a specific agent OR a knowledge circle (managers only for circles).',
+            'inputSchema' => [
+                'type' => 'object',
+                'properties' => [
+                    'agent' => ['type' => 'string', 'description' => 'Target agent UUID or exact name (omit if circle_id is set)'],
+                    'circle_id' => ['type' => 'string', 'description' => 'Target circle UUID (omit if agent is set)'],
+                    'title' => ['type' => 'string', 'description' => 'Document title'],
+                    'content' => ['type' => 'string', 'description' => 'Markdown knowledge note body'],
+                ],
+                'required' => ['title', 'content'],
+            ],
+        ],
+        [
+            'name' => 'propose_delete_knowledge_doc',
+            'description' => 'Remove a knowledge document by doc_id (managers only for circle docs).',
+            'inputSchema' => [
+                'type' => 'object',
+                'properties' => ['doc_id' => ['type' => 'string']],
+                'required' => ['doc_id'],
+            ],
+        ],
+        [
+            'name' => 'propose_add_shared_memory',
+            'description' => 'Managers only: add a persistent shared memory fact to a knowledge circle.',
+            'inputSchema' => [
+                'type' => 'object',
+                'properties' => [
+                    'circle_id' => ['type' => 'string'],
+                    'fact' => ['type' => 'string'],
+                ],
+                'required' => ['circle_id', 'fact'],
+            ],
+        ],
+        [
+            'name' => 'propose_forget_shared_memory',
+            'description' => 'Managers only: forget/remove a shared memory fact by memory_id.',
+            'inputSchema' => [
+                'type' => 'object',
+                'properties' => ['memory_id' => ['type' => 'string']],
+                'required' => ['memory_id'],
+            ],
+        ],
+        [
+            'name' => 'propose_sync_knowledge',
+            'description' => 'Trigger an immediate knowledge sync across agents so updated circle docs/facts take effect.',
+            'inputSchema' => ['type' => 'object', 'properties' => new stdClass()],
+        ],
+        [
+            'name' => 'propose_add_rag_note',
+            'description' => 'Create a draft Fine Tuning / RAG run (or append to an existing draft run_id) with a Markdown knowledge note for an agent.',
+            'inputSchema' => [
+                'type' => 'object',
+                'properties' => [
+                    'agent' => ['type' => 'string', 'description' => 'Agent UUID or exact name'],
+                    'run_id' => ['type' => 'string', 'description' => 'Optional existing draft run UUID'],
+                    'title' => ['type' => 'string'],
+                    'content' => ['type' => 'string'],
+                    'note' => ['type' => 'string', 'description' => 'Optional short description for a new run'],
+                ],
+                'required' => ['agent', 'title', 'content'],
+            ],
+        ],
+        [
+            'name' => 'propose_train_and_apply_rag',
+            'description' => 'Start training on a draft/failed RAG run, or apply/publish a completed RAG run live to its agent.',
+            'inputSchema' => [
+                'type' => 'object',
+                'properties' => ['run_id' => ['type' => 'string']],
+                'required' => ['run_id'],
+            ],
+        ],
+        [
+            'name' => 'propose_add_rag_check',
+            'description' => 'Add a custom Q&A verification check to a Fine Tuning / RAG run.',
+            'inputSchema' => [
+                'type' => 'object',
+                'properties' => [
+                    'run_id' => ['type' => 'string'],
+                    'question' => ['type' => 'string'],
+                    'expected' => ['type' => 'string'],
+                ],
+                'required' => ['run_id', 'question', 'expected'],
+            ],
+        ],
+        [
+            'name' => 'propose_unpublish_rag',
+            'description' => 'Unpublish active Fine Tuning / RAG corpus from an agent (preserving past runs).',
+            'inputSchema' => [
+                'type' => 'object',
+                'properties' => ['agent' => ['type' => 'string', 'description' => 'Agent UUID or exact name']],
+                'required' => ['agent'],
             ],
         ],
         [
@@ -1575,8 +2179,21 @@ function mcp_resolve_agent(string $ref, array $u): array
 function mcp_create_proposal(array $ctx, ?string $agentId, string $actionType, string $title, string $summary, array $payload): array
 {
     $pid = uuid4();
+    $afterMsgIndex = null;
+    try {
+        $lenRow = q1(
+            "SELECT jsonb_array_length(COALESCE(messages, '[]'::jsonb)) AS n FROM agentfather_chats WHERE id=? AND tenant_id=?",
+            $ctx['chat_id'],
+            $ctx['tenant_id']
+        );
+        if (is_array($lenRow) && isset($lenRow['n']) && is_numeric($lenRow['n'])) {
+            $afterMsgIndex = (int)$lenRow['n'];
+        }
+    } catch (Throwable) {
+        $afterMsgIndex = null;
+    }
     q(
-        'INSERT INTO agentfather_proposals(id, chat_id, tenant_id, user_id, agent_id, action_type, title, summary, payload) VALUES (?,?,?,?,?,?,?,?,?::jsonb)',
+        'INSERT INTO agentfather_proposals(id, chat_id, tenant_id, user_id, agent_id, action_type, title, summary, payload, after_msg_index) VALUES (?,?,?,?,?,?,?,?,?::jsonb,?)',
         $pid,
         $ctx['chat_id'],
         $ctx['tenant_id'],
@@ -1585,7 +2202,8 @@ function mcp_create_proposal(array $ctx, ?string $agentId, string $actionType, s
         $actionType,
         $title,
         $summary,
-        json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE)
+        json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE),
+        $afterMsgIndex
     );
     return [
         'status' => 'pending_confirmation',
@@ -1593,6 +2211,7 @@ function mcp_create_proposal(array $ctx, ?string $agentId, string $actionType, s
         'action_type' => $actionType,
         'title' => $title,
         'summary' => $summary,
+        'after_msg_index' => $afterMsgIndex,
         'note' => 'Action Card created for the owner. Summarize the proposal and ask them to click Approve & Apply.',
     ];
 }
@@ -1725,7 +2344,33 @@ function mcp_call_tool(string $name, array $args, ?array $ctxOverride = null): a
             ];
 
         case 'list_skill_catalog':
+            $includeInactive = ($args['include_inactive'] ?? false) === true;
             $lib = account_skill_library($u['tenant_id'], $enabledProviders);
+            if ($includeInactive) {
+                $skillsOut = array_values(array_map(fn($sk) => [
+                    'id' => $sk['id'],
+                    'name' => $sk['name'],
+                    'description' => $sk['description'],
+                    'source' => $sk['source'],
+                    'active' => (bool)($sk['active'] ?? true),
+                ], $lib['skills'] ?? []));
+                $toolsOut = array_values(array_map(fn($t) => [
+                    'id' => 'tool:' . $t['id'],
+                    'feature' => $t['feature'],
+                    'name' => $t['name'],
+                    'description' => $t['description'],
+                    'active' => (bool)($t['active'] ?? false),
+                    'ready_for' => array_keys(array_filter($t['ready'])),
+                    'needs' => $t['how'],
+                    'risk' => $t['risk'],
+                ], $lib['tools'] ?? []));
+                return [
+                    'skills' => $skillsOut,
+                    'tools' => $toolsOut,
+                    'note' => 'Includes inactive skills and tools. Managers can enable/disable them with propose_toggle_library_item before attaching them to agents.',
+                    'features' => feature_catalog(),
+                ];
+            }
             return [
                 'skills' => array_map(
                     fn($sk) => array_intersect_key($sk, ['id' => 1, 'name' => 1, 'description' => 1, 'source' => 1]),
@@ -1741,6 +2386,9 @@ function mcp_call_tool(string $name, array $args, ?array $ctxOverride = null): a
                     . "agent's runtime needs its key in Model providers first (say so).",
                 'features' => feature_catalog(),
             ];
+
+        case 'list_knowledge':
+            return knowledge_overview($u);
 
         case 'set_chat_title':
             $cleanTitle = af_sanitize_chat_title((string)($args['title'] ?? ''));
@@ -1810,7 +2458,7 @@ function mcp_call_tool(string $name, array $args, ?array $ctxOverride = null): a
             // A manager may create the agent for one or more members of the company (it appears in their lists).
             $memberIds = resolve_agent_members($u, $args['for_members'] ?? (string)($args['for_member'] ?? ''));
             $forEmails = $memberIds === [$u['id']] ? [] : array_map(fn($id) => team_member($u, $id)['email'] ?? $id, $memberIds);
-            $summary = "Create {$validCfg['name']} ({$validCfg['runtime']} · {$validCfg['model']}) on Telegram"
+            $summary = "Create {$validCfg['name']} ({$validCfg['runtime']} · {$validCfg['model']}) on WhatsApp (or Telegram if you add a bot token below)"
                 . ($skills ? ' with ' . count($skills) . ' skill(s)' : '')
                 . ($forEmails ? ' for ' . implode(', ', $forEmails) : '') . '.';
             return mcp_create_proposal($ctx, null, 'create', "Create agent: {$validCfg['name']}", $summary, [
@@ -1818,6 +2466,43 @@ function mcp_call_tool(string $name, array $args, ?array $ctxOverride = null): a
                 'skills' => $skills,
                 'features' => (object)$cleanFeatures,
                 'member_ids' => $memberIds,
+            ]);
+
+        case 'propose_clone_agent':
+            $src = mcp_resolve_agent((string)($args['agent'] ?? ''), $u);
+            $newName = trim((string)($args['name'] ?? ''));
+            $cloneModel = trim((string)($args['model'] ?? $src['model']));
+            $cfgInput = [
+                'name' => $newName,
+                'job' => trim((string)($args['job'] ?? $src['job'])),
+                'instructions' => (string)$src['instructions'],
+                'prohibited_tasks' => json_decode((string)$src['prohibited_tasks'], true) ?: [],
+                'channel_type' => 'whatsapp',
+                'runtime' => 'hermes',
+                'model' => $cloneModel,
+                'allowed_users' => json_decode((string)$src['allowed_users'], true) ?: [],
+            ];
+            [$validCfg, $cfgErr] = validate_config($cfgInput);
+            if (!$validCfg) {
+                api_fail(422, $cfgErr ?? 'Invalid clone configuration');
+            }
+            if (!in_array(AF_MODEL_PROVIDER[$validCfg['model']], $enabledProviders, true)) {
+                api_fail(422, "Model '{$validCfg['model']}' requires a connected provider (" . AF_MODEL_PROVIDER[$validCfg['model']] . ').');
+            }
+            $cloneSkills = decode_agent_skills($src);
+            $cloneFeatures = decode_agent_features($src);
+            assert_tools_allowed($u['tenant_id'], $cloneFeatures);
+            $memberIds = resolve_agent_members($u, $args['for_members'] ?? '');
+            $forEmails = $memberIds === [$u['id']] ? [] : array_map(fn($id) => team_member($u, $id)['email'] ?? $id, $memberIds);
+            $summary = "Clone {$src['name']} as {$validCfg['name']} ({$validCfg['model']})"
+                . ($cloneSkills ? ' with ' . count($cloneSkills) . ' skill(s)' : '')
+                . ($forEmails ? ' for ' . implode(', ', $forEmails) : '') . '.';
+            return mcp_create_proposal($ctx, null, 'create', "Create agent: {$validCfg['name']}", $summary, [
+                'config' => $validCfg,
+                'skills' => $cloneSkills,
+                'features' => (object)$cloneFeatures,
+                'member_ids' => $memberIds,
+                'cloned_from' => $src['id'],
             ]);
 
         case 'propose_edit_agent':
@@ -1828,8 +2513,58 @@ function mcp_call_tool(string $name, array $args, ?array $ctxOverride = null): a
                     $patch[$k] = $k === 'allowed_users' ? array_values(array_map('strval', (array)$args[$k])) : $args[$k];
                 }
             }
-            if ($patch === []) {
-                api_fail(422, 'Provide at least one field to update.');
+            $memberIds = null;
+            $forEmails = [];
+            if (array_key_exists('for_members', $args)) {
+                require_manager($u, 'assign agents');
+                $rawRefs = is_array($args['for_members']) ? $args['for_members'] : [];
+                if (count($rawRefs) > TEAM_MAX_MEMBERS) {
+                    api_fail(422, 'Too many team members.');
+                }
+                $memberIds = [];
+                foreach ($rawRefs as $ref) {
+                    $mem = team_member($u, trim((string)$ref)) ?? api_fail(404, 'Team member not found: ' . (string)$ref);
+                    $memberIds[$mem['id']] = $mem['id'];
+                    $forEmails[$mem['id']] = $mem['email'];
+                }
+                $memberIds = array_values($memberIds);
+                $forEmails = array_values($forEmails);
+            }
+            if (array_key_exists('skills', $args)) {
+                if (!is_array($args['skills'])) {
+                    api_fail(422, 'skills must be an array.');
+                }
+                $nextSkills = [];
+                foreach ($args['skills'] as $skItem) {
+                    if (!is_array($skItem)) {
+                        api_fail(422, 'Each skill must be an object.');
+                    }
+                    if (!empty($skItem['catalog_id']) && empty($skItem['instructions'])) {
+                        $nextSkills = apply_skill_operation($nextSkills, 'add', ['catalog_id' => (string)$skItem['catalog_id'], 'enabled' => $skItem['enabled'] ?? true], $u['tenant_id']);
+                    } else {
+                        $nextSkills = apply_skill_operation($nextSkills, 'add', ['skill' => $skItem], $u['tenant_id']);
+                    }
+                }
+                $patch['skills'] = $nextSkills;
+            }
+            if (array_key_exists('features', $args)) {
+                if (!is_array($args['features'])) {
+                    api_fail(422, 'features must be an object.');
+                }
+                $curFeatures = decode_agent_features($a);
+                $mergedFeatures = array_merge($curFeatures, $args['features']);
+                if (array_key_exists('welcome_message', $mergedFeatures) && trim((string)$mergedFeatures['welcome_message']) === '') {
+                    unset($mergedFeatures['welcome_message']);
+                }
+                [$cleanFeatures, $ftErr] = validate_features($mergedFeatures);
+                if ($cleanFeatures === null) {
+                    api_fail(422, $ftErr ?? 'Invalid features');
+                }
+                assert_tools_allowed($u['tenant_id'], $cleanFeatures, $curFeatures);
+                $patch['features'] = (object)$cleanFeatures;
+            }
+            if ($patch === [] && $memberIds === null) {
+                api_fail(422, 'Provide at least one field, skill, feature, or member assignment to update.');
             }
             if (array_key_exists('runtime', $patch)) {
                 $editRuntime = strtolower(trim((string)$patch['runtime']));
@@ -1838,29 +2573,40 @@ function mcp_call_tool(string $name, array $args, ?array $ctxOverride = null): a
                 }
                 $patch['runtime'] = 'hermes';
             }
-            $merged = [
-                'name' => $patch['name'] ?? $a['name'],
-                'job' => $patch['job'] ?? $a['job'],
-                'instructions' => $patch['instructions'] ?? $a['instructions'],
-                'prohibited_tasks' => $patch['prohibited_tasks'] ?? (json_decode((string)$a['prohibited_tasks'], true) ?: []),
-                'channel_type' => $a['channel_type'],
-                'runtime' => $patch['runtime'] ?? $a['runtime'],
-                'model' => $patch['model'] ?? $a['model'],
-                'allowed_users' => $patch['allowed_users'] ?? (json_decode((string)$a['allowed_users'], true) ?: []),
-            ];
-            [$validCfg, $cfgErr] = validate_config($merged);
-            if (!$validCfg) {
-                api_fail(422, $cfgErr ?? 'Invalid agent configuration');
+            if ($patch !== []) {
+                $merged = [
+                    'name' => $patch['name'] ?? $a['name'],
+                    'job' => $patch['job'] ?? $a['job'],
+                    'instructions' => $patch['instructions'] ?? $a['instructions'],
+                    'prohibited_tasks' => $patch['prohibited_tasks'] ?? (json_decode((string)$a['prohibited_tasks'], true) ?: []),
+                    'channel_type' => $a['channel_type'],
+                    'runtime' => $patch['runtime'] ?? $a['runtime'],
+                    'model' => $patch['model'] ?? $a['model'],
+                    'allowed_users' => $patch['allowed_users'] ?? (json_decode((string)$a['allowed_users'], true) ?: []),
+                ];
+                [$validCfg, $cfgErr] = validate_config($merged);
+                if (!$validCfg) {
+                    api_fail(422, $cfgErr ?? 'Invalid agent configuration');
+                }
+                if (array_key_exists('model', $patch) && !in_array(AF_MODEL_PROVIDER[$validCfg['model']], $enabledProviders, true)) {
+                    api_fail(422, "Model '{$validCfg['model']}' requires a connected provider.");
+                }
             }
-            if (array_key_exists('model', $patch) && !in_array(AF_MODEL_PROVIDER[$validCfg['model']], $enabledProviders, true)) {
-                api_fail(422, "Model '{$validCfg['model']}' requires a connected provider.");
+            $summaryFields = array_keys($patch);
+            if ($memberIds !== null) {
+                $summaryFields[] = 'members';
             }
-            $summary = "Update " . implode(', ', array_keys($patch)) . " on {$a['name']}"
-                . (in_array($a['state'], ['active', 'unhealthy'], true) ? ' and redeploy container.' : '.');
-            return mcp_create_proposal($ctx, $a['id'], 'edit', "Edit agent: {$a['name']}", $summary, [
+            $payload = [
                 'agent_name' => $a['name'],
                 'patch' => $patch,
-            ]);
+            ];
+            if ($memberIds !== null) {
+                $payload['member_ids'] = $memberIds;
+                $payload['member_emails'] = $forEmails;
+            }
+            $summary = "Update " . implode(', ', $summaryFields) . " on {$a['name']}"
+                . ($patch !== [] && in_array($a['state'], ['active', 'unhealthy'], true) ? ' and redeploy container.' : '.');
+            return mcp_create_proposal($ctx, $a['id'], 'edit', "Edit agent: {$a['name']}", $summary, $payload);
 
         case 'propose_manage_skills':
             $a = mcp_resolve_agent((string)($args['agent'] ?? ''), $u);
@@ -1920,6 +2666,313 @@ function mcp_call_tool(string $name, array $args, ?array $ctxOverride = null): a
         case 'propose_delete_agent':
             $a = mcp_resolve_agent((string)($args['agent'] ?? ''), $u);
             return mcp_create_proposal($ctx, $a['id'], 'delete', "Delete agent: {$a['name']}", "Permanently stop {$a['name']} ({$a['channel_account']}) and remove its container, volume, and bot token.", [
+                'agent_name' => $a['name'],
+            ]);
+
+        case 'propose_update_company':
+            require_manager($u, 'update the company profile');
+            $cur = company_profile($u['tenant_id']) ?? ['name' => '', 'domain' => '', 'description' => ''];
+            $merged = [
+                'name' => array_key_exists('name', $args) ? (string)$args['name'] : $cur['name'],
+                'domain' => array_key_exists('domain', $args) ? (string)$args['domain'] : $cur['domain'],
+                'description' => array_key_exists('description', $args) ? (string)$args['description'] : $cur['description'],
+            ];
+            [$validComp, $compErr] = validate_company($merged);
+            if ($validComp === null) {
+                api_fail(422, $compErr ?? 'Invalid company profile.');
+            }
+            $applyToAgents = ($args['apply_to_agents'] ?? false) === true;
+            $summary = "Update company profile to \"{$validComp['name']}\" ({$validComp['domain']})"
+                . ($applyToAgents ? ' and redeploy running agents.' : '.');
+            return mcp_create_proposal($ctx, null, 'company', "Update company: {$validComp['name']}", $summary, [
+                'company' => $validComp,
+                'apply_to_agents' => $applyToAgents,
+            ]);
+
+        case 'propose_assign_agent_members':
+            require_manager($u, 'assign agents');
+            $a = mcp_resolve_agent((string)($args['agent'] ?? ''), $u);
+            $refs = is_array($args['members'] ?? null) ? $args['members'] : [];
+            if (count($refs) > TEAM_MAX_MEMBERS) {
+                api_fail(422, 'Too many team members.');
+            }
+            $memberIds = [];
+            $emails = [];
+            foreach ($refs as $ref) {
+                $mem = team_member($u, trim((string)$ref)) ?? api_fail(404, 'Team member not found: ' . (string)$ref);
+                $memberIds[$mem['id']] = $mem['id'];
+                $emails[$mem['id']] = $mem['email'];
+            }
+            $memberIds = array_values($memberIds);
+            $emails = array_values($emails);
+            $summary = "Assign {$a['name']} to " . ($emails ? implode(', ', $emails) : 'nobody (managers only)') . '.';
+            return mcp_create_proposal($ctx, $a['id'], 'members', "Assign members: {$a['name']}", $summary, [
+                'agent_name' => $a['name'],
+                'member_ids' => $memberIds,
+                'member_emails' => $emails,
+            ]);
+
+        case 'propose_save_custom_skill':
+            require_manager($u, 'manage the skills library');
+            $skillId = isset($args['id']) && trim((string)$args['id']) !== '' ? trim((string)$args['id']) : null;
+            $skillName = trim((string)($args['name'] ?? ''));
+            $skillDesc = trim((string)($args['description'] ?? ''));
+            $skillInst = trim((string)($args['instructions'] ?? ''));
+            $slug = trim(preg_replace('/[^a-z0-9]+/', '-', strtolower($skillName)) ?? '', '-');
+            $checkId = $skillId ?? substr('my-' . ($slug !== '' ? $slug : 'skill'), 0, 50);
+            [$clean, $err] = validate_skills([[
+                'id' => $checkId, 'name' => $skillName, 'description' => $skillDesc, 'instructions' => $skillInst, 'enabled' => true,
+            ]]);
+            if ($clean === null) {
+                api_fail(422, $err ?? 'Invalid skill.');
+            }
+            $verb = $skillId !== null ? 'Update' : 'Create';
+            return mcp_create_proposal($ctx, null, 'skill_library', "$verb custom skill: {$clean[0]['name']}", "$verb reusable custom skill \"{$clean[0]['name']}\" in the account Skills library.", [
+                'op' => 'save_custom',
+                'skill_id' => $skillId,
+                'skill' => ['name' => $clean[0]['name'], 'description' => $clean[0]['description'], 'instructions' => $clean[0]['instructions']],
+            ]);
+
+        case 'propose_delete_custom_skill':
+            require_manager($u, 'manage the skills library');
+            $skillId = trim((string)($args['id'] ?? ''));
+            if ($skillId === '' || !q1('SELECT 1 FROM account_custom_skills WHERE tenant_id=? AND id=?', $u['tenant_id'], $skillId)) {
+                api_fail(404, 'Custom skill not found.');
+            }
+            return mcp_create_proposal($ctx, null, 'skill_library', "Delete custom skill: $skillId", "Remove custom skill '$skillId' from the account Skills library (agents keep existing copies).", [
+                'op' => 'delete_custom',
+                'skill_id' => $skillId,
+            ]);
+
+        case 'propose_toggle_library_item':
+            require_manager($u, 'manage the skills library');
+            $itemId = trim((string)($args['id'] ?? ''));
+            if (!is_bool($args['enabled'] ?? null)) {
+                api_fail(422, 'enabled must be boolean.');
+            }
+            $enabled = (bool)$args['enabled'];
+            $itemName = $itemId;
+            $risk = null;
+            if (str_starts_with($itemId, 'tool:')) {
+                $tid = substr($itemId, 5);
+                $toolRow = null;
+                foreach (tool_catalog() as $t) {
+                    if ($t['id'] === $tid) {
+                        $toolRow = $t;
+                        break;
+                    }
+                }
+                if ($toolRow === null) {
+                    api_fail(404, "Unknown tool: $itemId");
+                }
+                $itemName = $toolRow['name'];
+                $risk = $enabled ? $toolRow['risk'] : null;
+            } else {
+                $sk = find_library_skill($u['tenant_id'], $itemId);
+                if ($sk === null) {
+                    api_fail(404, "Unknown skill: $itemId");
+                }
+                $itemName = $sk['name'];
+            }
+            $verb = $enabled ? 'Enable' : 'Disable';
+            $summary = "$verb \"$itemName\" in the account Skills library." . ($risk ? " Risk: $risk" : '');
+            return mcp_create_proposal($ctx, null, 'skill_library', "$verb library item: $itemName", $summary, [
+                'op' => 'toggle_item',
+                'item_id' => $itemId,
+                'item_name' => $itemName,
+                'enabled' => $enabled,
+                'risk' => $risk,
+            ]);
+
+        case 'propose_save_knowledge_circle':
+            require_manager($u, 'manage knowledge circles');
+            $circleId = isset($args['circle_id']) && trim((string)$args['circle_id']) !== '' ? trim((string)$args['circle_id']) : null;
+            if ($circleId !== null) {
+                knowledge_circle_row($u, $circleId);
+            }
+            $fields = knowledge_circle_fields($args, $circleId !== null);
+            $agentIds = null;
+            $agentNames = [];
+            if (array_key_exists('agents', $args)) {
+                if (!is_array($args['agents'])) {
+                    api_fail(422, 'agents must be a list of agent names or UUIDs.');
+                }
+                $agentIds = [];
+                foreach ($args['agents'] as $ref) {
+                    $resolved = mcp_resolve_agent((string)$ref, $u);
+                    $agentIds[$resolved['id']] = $resolved['id'];
+                    $agentNames[$resolved['id']] = $resolved['name'];
+                }
+                $agentIds = array_values($agentIds);
+                $agentNames = array_values($agentNames);
+                $fields['agents'] = $agentIds;
+            }
+            $op = $circleId !== null ? 'update' : 'create';
+            $label = $fields['name'] ?? ($circleId ?? 'circle');
+            $verb = $op === 'create' ? 'Create' : 'Update';
+            $summary = "$verb knowledge circle \"$label\"" . ($agentNames ? ' with ' . implode(', ', $agentNames) : '') . '.';
+            return mcp_create_proposal($ctx, null, 'circle', "$verb circle: $label", $summary, [
+                'op' => $op,
+                'circle_id' => $circleId,
+                'circle' => $fields,
+                'agent_names' => $agentNames,
+            ]);
+
+        case 'propose_delete_knowledge_circle':
+            require_manager($u, 'delete knowledge circles');
+            $circleId = trim((string)($args['circle_id'] ?? ''));
+            $c = knowledge_circle_row($u, $circleId);
+            return mcp_create_proposal($ctx, null, 'circle', "Delete circle: {$c['name']}", "Delete knowledge circle \"{$c['name']}\" and its shared docs/facts.", [
+                'op' => 'delete',
+                'circle_id' => $c['id'],
+                'circle_name' => $c['name'],
+            ]);
+
+        case 'propose_add_knowledge_note':
+            $title = trim((string)($args['title'] ?? ''));
+            $content = trim((string)($args['content'] ?? ''));
+            if (mb_strlen($title) < 2 || mb_strlen($title) > 120) {
+                api_fail(422, 'Note title must be 2–120 characters.');
+            }
+            if ($content === '' || mb_strlen($content) > 50000) {
+                api_fail(422, 'Note content must be 1–50,000 characters.');
+            }
+            $hasAgent = isset($args['agent']) && trim((string)$args['agent']) !== '';
+            $hasCircle = isset($args['circle_id']) && trim((string)$args['circle_id']) !== '';
+            if ($hasAgent === $hasCircle) {
+                api_fail(422, 'Specify either agent or circle_id (not both).');
+            }
+            $targetAgentId = null;
+            $targetCircleId = null;
+            $targetLabel = '';
+            if ($hasAgent) {
+                $a = mcp_resolve_agent((string)$args['agent'], $u);
+                $targetAgentId = $a['id'];
+                $targetLabel = "agent {$a['name']}";
+            } else {
+                require_manager($u, 'add files to a knowledge circle');
+                $c = knowledge_circle_row($u, trim((string)$args['circle_id']));
+                $targetCircleId = $c['id'];
+                $targetLabel = "circle \"{$c['name']}\"";
+            }
+            return mcp_create_proposal($ctx, $targetAgentId, 'knowledge', "Add knowledge: $title", "Add Markdown note \"$title\" (" . mb_strlen($content) . " chars) to $targetLabel.", [
+                'op' => 'add_note',
+                'agent_id' => $targetAgentId,
+                'circle_id' => $targetCircleId,
+                'target_label' => $targetLabel,
+                'title' => $title,
+                'filename' => (preg_replace('/[^a-z0-9\-]+/i', '-', strtolower($title)) ?: 'note') . '.md',
+                'content' => redact($content),
+            ]);
+
+        case 'propose_delete_knowledge_doc':
+            $docId = trim((string)($args['doc_id'] ?? ''));
+            $d = knowledge_doc_row($u, $docId);
+            if (!empty($d['circle_id'])) {
+                require_manager($u, 'remove files from a knowledge circle');
+            }
+            return mcp_create_proposal($ctx, $d['agent_id'] ?? null, 'knowledge', "Remove doc: {$d['title']}", "Remove knowledge document \"{$d['title']}\" from Knowledge storage.", [
+                'op' => 'delete_doc',
+                'doc_id' => $d['id'],
+                'doc_title' => $d['title'],
+            ]);
+
+        case 'propose_add_shared_memory':
+            require_manager($u, "change a circle's shared memory");
+            $circleId = trim((string)($args['circle_id'] ?? ''));
+            $c = knowledge_circle_row($u, $circleId);
+            $fact = trim(preg_replace('/\s+/u', ' ', (string)($args['fact'] ?? '')) ?? '');
+            if (mb_strlen($fact) < 3 || mb_strlen($fact) > KNOWLEDGE_MEMORY_FACT_MAX) {
+                api_fail(422, 'Write a fact (3 to ' . KNOWLEDGE_MEMORY_FACT_MAX . ' characters).');
+            }
+            return mcp_create_proposal($ctx, null, 'memory', "Add shared memory: {$c['name']}", "Save fact to circle \"{$c['name']}\": " . mb_substr($fact, 0, 120), [
+                'op' => 'add',
+                'circle_id' => $c['id'],
+                'circle_name' => $c['name'],
+                'fact' => redact($fact),
+            ]);
+
+        case 'propose_forget_shared_memory':
+            require_manager($u, "change a circle's shared memory");
+            $memId = trim((string)($args['memory_id'] ?? ''));
+            $mem = is_uuid($memId) ? q1('SELECT * FROM knowledge_memories WHERE id=? AND tenant_id=?', $memId, $u['tenant_id']) : null;
+            if (!$mem) {
+                api_fail(404, 'Shared memory fact not found.');
+            }
+            return mcp_create_proposal($ctx, null, 'memory', 'Forget shared memory', 'Remove shared memory fact: ' . mb_substr((string)$mem['fact'], 0, 120), [
+                'op' => 'forget',
+                'memory_id' => $mem['id'],
+                'fact' => (string)$mem['fact'],
+            ]);
+
+        case 'propose_sync_knowledge':
+            return mcp_create_proposal($ctx, null, 'knowledge', 'Sync knowledge across agents', 'Queue knowledge sync so updated documents and shared memory facts take effect on all agents.', [
+                'op' => 'sync',
+            ]);
+
+        case 'propose_add_rag_note':
+            $a = mcp_resolve_agent((string)($args['agent'] ?? ''), $u);
+            $title = trim((string)($args['title'] ?? ''));
+            $content = trim((string)($args['content'] ?? ''));
+            $runId = isset($args['run_id']) && trim((string)$args['run_id']) !== '' ? trim((string)$args['run_id']) : null;
+            if ($runId !== null) {
+                fine_tune_run_row($u, $runId);
+            }
+            if (mb_strlen($title) < 2 || mb_strlen($title) > 120) {
+                api_fail(422, 'Note title must be 2–120 characters.');
+            }
+            if ($content === '' || mb_strlen($content) > 50000) {
+                api_fail(422, 'RAG note content must be 1–50,000 characters.');
+            }
+            $summary = $runId !== null
+                ? "Add RAG note \"$title\" to draft run $runId for {$a['name']}."
+                : "Create draft RAG training run for {$a['name']} with note \"$title\".";
+            return mcp_create_proposal($ctx, $a['id'], 'rag', "Add RAG note: {$a['name']}", $summary, [
+                'op' => 'add_note',
+                'agent_name' => $a['name'],
+                'run_id' => $runId,
+                'title' => $title,
+                'filename' => (preg_replace('/[^a-z0-9\-]+/i', '-', strtolower($title)) ?: 'note') . '.md',
+                'content' => redact($content),
+                'note' => trim((string)($args['note'] ?? '')),
+            ]);
+
+        case 'propose_train_and_apply_rag':
+            $runId = trim((string)($args['run_id'] ?? ''));
+            $run = fine_tune_run_row($u, $runId);
+            $isCompleted = $run['status'] === 'completed';
+            $action = $isCompleted ? 'Apply RAG run' : 'Start RAG training';
+            $summary = $isCompleted
+                ? "Publish completed RAG run $runId live to its agent."
+                : "Queue training on RAG run $runId (you can apply it once verification finishes).";
+            return mcp_create_proposal($ctx, $run['agent_id'], 'rag', "$action: " . substr($runId, 0, 8), $summary, [
+                'op' => 'train_or_apply',
+                'run_id' => $run['id'],
+                'status' => $run['status'],
+            ]);
+
+        case 'propose_add_rag_check':
+            $runId = trim((string)($args['run_id'] ?? ''));
+            $run = fine_tune_run_row($u, $runId);
+            $question = trim((string)($args['question'] ?? ''));
+            $expected = trim((string)($args['expected'] ?? ''));
+            if (mb_strlen($question) < 3 || mb_strlen($question) > 500) {
+                api_fail(422, 'Question must be 3–500 characters.');
+            }
+            if (mb_strlen($expected) < 2 || mb_strlen($expected) > 500) {
+                api_fail(422, 'Expected answer/keywords must be 2–500 characters.');
+            }
+            return mcp_create_proposal($ctx, $run['agent_id'], 'rag', 'Add RAG check', "Add Q&A check to run " . substr($runId, 0, 8) . ": $question", [
+                'op' => 'add_check',
+                'run_id' => $run['id'],
+                'question' => $question,
+                'expected' => $expected,
+            ]);
+
+        case 'propose_unpublish_rag':
+            $a = mcp_resolve_agent((string)($args['agent'] ?? ''), $u);
+            return mcp_create_proposal($ctx, $a['id'], 'rag', "Unpublish RAG: {$a['name']}", "Remove active Fine Tuning / RAG corpus from {$a['name']} (past runs are preserved).", [
+                'op' => 'unpublish',
                 'agent_name' => $a['name'],
             ]);
 

@@ -131,12 +131,13 @@ interface AfProposal {
   id: string;
   chat_id: string;
   agent_id: string | null;
-  action_type: 'create' | 'edit' | 'skills' | 'features' | 'switch' | 'redeploy' | 'delete' | 'email_send';
+  action_type: 'create' | 'edit' | 'skills' | 'features' | 'switch' | 'redeploy' | 'delete' | 'email_send' | 'company' | 'members' | 'skill_library' | 'circle' | 'knowledge' | 'memory' | 'rag';
   title: string;
   summary: string;
   payload: Record<string, unknown>;
   status: 'pending' | 'applied' | 'rejected';
   result_note: string | null;
+  after_msg_index?: number | null;
   created_at: string;
   applied_at: string | null;
 }
@@ -403,6 +404,7 @@ let afQId: string | null = null;
 let afQStep = 0;
 let afQPicked = new Map<number, Set<string>>();
 const afApplyingProposal = new Set<string>();
+const afProposalErrors = new Map<string, string>();
 let catalogCache: CatalogResponse | null = null;
 let currentView: ViewName = 'agentfather';
 let agentsSearchQuery = '';
@@ -414,8 +416,23 @@ let connectNotice: string | null = null;
 let activeConnectorModal: LiveConnectorId | null = null;
 let connectorModalBusy = false;
 let connectorModalError: string | null = null;
+const AF_MARK_SVG = '<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="3.5" y="3.5" width="17" height="17" rx="3.5" stroke="currentColor" stroke-width="1.9"/><path d="M8.5 12h7M12 8.5v7" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>';
+const AF_EFFORT_KEY = 'af_reasoning_effort';
+type AfEffort = 'low' | 'medium' | 'high';
+const AF_EFFORT_LABELS: Record<AfEffort, string> = {
+  low: 'Low',
+  medium: 'Medium',
+  high: 'High',
+};
+const AF_CHAT_VISIBLE_LIMIT = 12;
+let afEffort: AfEffort = 'medium';
+let chatFilterQuery = '';
+let chatFilterChannel: 'all' | 'web' | 'telegram' = 'all';
+let chatShowAll = false;
+let renamingChatId: string | null = null;
 let afChannelsAllowed = true;
 let userEmail = '';
+let userDisplayName = '';
 /** Team roles: managers see the whole company and its settings; employees only their own agents. */
 let userRole: 'manager' | 'employee' = 'manager';
 let userId = '';
@@ -435,11 +452,8 @@ function hideSidebarTooltip(): void {
 }
 
 function closeSidebarPopovers(): void {
-  $('#rail-chats-popover').hidden = true;
-  $('#side-chats-rail-btn').setAttribute('aria-expanded', 'false');
   $('#account-popover').hidden = true;
   $('#account-menu-btn').setAttribute('aria-expanded', 'false');
-  $('#foot-settings-btn').setAttribute('aria-expanded', 'false');
   hideSidebarTooltip();
 }
 
@@ -447,6 +461,9 @@ function closeTopAndComposerPopovers(): void {
   $('#af-slash-menu').hidden = true;
   $('#af-plus-popover').hidden = true;
   $('#af-connect-popover').hidden = true;
+  const effortPop = document.getElementById('af-effort-popover');
+  if (effortPop) effortPop.hidden = true;
+  document.getElementById('af-effort-btn')?.setAttribute('aria-expanded', 'false');
   closeSidebarPopovers();
 }
 
@@ -466,17 +483,47 @@ function setMobileSidebarOpen(open: boolean): void {
   }
 }
 
+function userShortLabel(): string {
+  const explicit = userDisplayName.trim();
+  if (explicit) return explicit.split(/\s+/)[0];
+  if (userEmail) {
+    const local = userEmail.split('@')[0] ?? '';
+    const token = local.split(/[._-]+/).find((t) => /[a-zA-Z\u0600-\u06FF]{2,}/.test(t)) ?? '';
+    const clean = token.replace(/\d+$/g, '');
+    if (clean.length >= 2) return clean[0].toUpperCase() + clean.slice(1);
+  }
+  return company?.name?.trim() || '';
+}
+
+function syncAfEffortUi(): void {
+  const lbl = document.getElementById('af-effort-label');
+  if (lbl) lbl.textContent = AF_EFFORT_LABELS[afEffort];
+  document.querySelectorAll<HTMLButtonElement>('[data-af-effort]').forEach((item) => {
+    const selected = item.dataset.afEffort === afEffort;
+    item.classList.toggle('is-selected', selected);
+    item.setAttribute('aria-checked', selected ? 'true' : 'false');
+  });
+}
+
+function setAfEffort(next: AfEffort): void {
+  afEffort = next;
+  try {
+    localStorage.setItem(AF_EFFORT_KEY, next);
+  } catch {
+    // Ignore storage restrictions.
+  }
+  syncAfEffortUi();
+}
+
 function setSidebarCollapsed(collapsed: boolean): void {
   $('#shell').classList.toggle('is-collapsed', collapsed);
   closeSidebarPopovers();
   const toggleBtn = $('#sidebar-toggle');
-  const expandBtn = $('#sidebar-expand-foot');
   const accLbl = $('#acc-toggle-sidebar-lbl');
-  const label = collapsed ? 'Expand sidebar' : 'Collapse sidebar';
+  const label = collapsed ? 'Open sidebar' : 'Close sidebar';
   toggleBtn.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
   toggleBtn.setAttribute('aria-label', label);
   toggleBtn.dataset.tooltip = label;
-  expandBtn.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
   accLbl.textContent = label;
   try {
     localStorage.setItem(SIDEBAR_COLLAPSED_KEY, collapsed ? '1' : '0');
@@ -492,22 +539,14 @@ function renderSidebarUser(): void {
   const popName = $('#acc-pop-name');
   const popEmail = $('#acc-pop-email');
   const popAv = $('#acc-pop-avatar');
-  const companyName = company?.name?.trim() || '';
-  if (companyName) {
-    nameEl.textContent = companyName;
-    subEl.textContent = userEmail;
-    subEl.hidden = !userEmail;
-    popName.textContent = companyName;
-    popEmail.textContent = userEmail;
-  } else {
-    nameEl.textContent = userEmail || 'Not connected';
-    subEl.textContent = '';
-    subEl.hidden = true;
-    popName.textContent = userEmail || 'Account';
-    popEmail.textContent = userEmail ? 'Signed in' : 'Not connected';
-  }
-  const avatarSource = (companyName || userEmail || 'AF').trim();
-  const avatarParts = avatarSource.split(/[\s@._-]+/).filter(Boolean);
+  const displayName = userShortLabel() || company?.name?.trim() || userEmail || 'Account';
+  const roleLabel = isManager() ? 'Manager' : 'Member';
+  nameEl.textContent = displayName;
+  subEl.textContent = roleLabel;
+  subEl.hidden = !userEmail;
+  popName.textContent = company?.name?.trim() ? `${displayName} · ${company.name.trim()}` : displayName;
+  popEmail.textContent = userEmail || 'Not connected';
+  const avatarParts = displayName.split(/[\s@._-]+/).filter(Boolean);
   const initials = ((avatarParts[0]?.[0] ?? 'A') + (avatarParts[1]?.[0] ?? avatarParts[0]?.[1] ?? 'F')).toUpperCase();
   avEl.textContent = initials;
   popAv.textContent = initials;
@@ -546,10 +585,9 @@ function showView(view: ViewName): void {
   $('#view-knowledge').hidden = view !== 'knowledge';
   syncNavActiveState($('#nav-knowledge'), view === 'knowledge');
   $('#view-agentfather').hidden = view !== 'agentfather';
-  $('#af-head-controls').hidden = view !== 'agentfather';
   syncNavActiveState($('#nav-agents'), view === 'agents');
   syncNavActiveState($('#nav-providers'), view === 'providers');
-  syncNavActiveState($('#side-new-chat'), view === 'agentfather');
+  syncTopAfControls();
   if (prevView !== view) renderAfSessions();
   if (view !== 'agents' && side) closeSide();
   if (view !== 'providers' && activeConnectorModal !== 'whatsapp') stopWaPoll();
@@ -1239,12 +1277,25 @@ function formatInlineMarkdown(escaped: string): string {
     const trail = url.slice(clean.length);
     return `${prefix}${stash(`<a href="${clean}" target="_blank" rel="noopener noreferrer">${clean}</a>`)}${trail}`;
   });
+  text = text.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
   text = text.replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>');
   text = text.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>');
   for (let i = 0; i < saved.length; i++) {
     text = text.replace(`\u0000INL${i}\u0000`, saved[i]);
   }
   return text;
+}
+
+function splitTableRow(line: string): string[] {
+  const trimmed = line.trim().replace(/^\|/, '').replace(/\|$/, '');
+  return trimmed.split('|').map((c) => c.trim());
+}
+
+function isTableSeparator(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed.includes('-')) return false;
+  return /^\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?$/.test(trimmed)
+    || /^\|\s*:?-{3,}:?\s*\|$/.test(trimmed);
 }
 
 function formatChatText(raw: string): string {
@@ -1255,12 +1306,18 @@ function formatChatText(raw: string): string {
     return `\n\u0000BLK${idx}\u0000\n`;
   };
   const normalized = String(raw ?? '').replace(/\r\n/g, '\n');
-  const withCode = normalized.replace(/```(?:[a-zA-Z0-9_+-]+)?\n([\s\S]*?)```/g, (_, code: string) =>
-    stashBlock(`<pre><code>${esc(code.replace(/\n$/, ''))}</code></pre>`),
-  );
+  const withCode = normalized.replace(/```([a-zA-Z0-9_+-]+)?\n([\s\S]*?)```/g, (_, lang: string | undefined, code: string) => {
+    const cleanLang = (lang ?? '').trim().toLowerCase() || 'code';
+    return stashBlock(
+      `<div class="af-code-block"><div class="af-code-head"><span>${esc(cleanLang)}</span>`
+      + `<button type="button" class="af-code-copy">${esc(afCopy().copy)}</button></div>`
+      + `<pre><code>${esc(code.replace(/\n$/, ''))}</code></pre></div>`,
+    );
+  });
   const lines = withCode.split('\n');
   const out: string[] = [];
   let para: string[] = [];
+  let quoteLines: string[] = [];
   let listMode: 'ul' | 'ol' | null = null;
   let listItems: string[] = [];
 
@@ -1268,6 +1325,11 @@ function formatChatText(raw: string): string {
     if (!para.length) return;
     out.push(`<p dir="auto">${para.map((l) => formatInlineMarkdown(esc(l))).join('<br>')}</p>`);
     para = [];
+  };
+  const flushQuote = (): void => {
+    if (!quoteLines.length) return;
+    out.push(`<blockquote dir="auto">${quoteLines.map((l) => formatInlineMarkdown(esc(l))).join('<br>')}</blockquote>`);
+    quoteLines = [];
   };
   const flushList = (): void => {
     if (!listMode || !listItems.length) {
@@ -1281,35 +1343,56 @@ function formatChatText(raw: string): string {
     listItems = [];
   };
 
-  for (const line of lines) {
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
     const trimmed = line.trim();
     const blkMatch = /^\u0000BLK(\d+)\u0000$/.exec(trimmed);
     if (blkMatch) {
-      flushPara();
-      flushList();
+      flushPara(); flushQuote(); flushList();
       out.push(blocks[Number(blkMatch[1])] ?? '');
       continue;
     }
     if (trimmed === '') {
-      flushPara();
-      flushList();
+      flushPara(); flushQuote(); flushList();
+      continue;
+    }
+    if (/^(?:-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
+      flushPara(); flushQuote(); flushList();
+      out.push('<hr>');
+      continue;
+    }
+    // GFM Markdown table
+    if (trimmed.includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
+      flushPara(); flushQuote(); flushList();
+      const headers = splitTableRow(line);
+      const bodyRows: string[][] = [];
+      i += 2;
+      while (i < lines.length && lines[i].trim() !== '' && lines[i].includes('|') && !/^\u0000BLK/.test(lines[i].trim())) {
+        bodyRows.push(splitTableRow(lines[i]));
+        i++;
+      }
+      i--;
+      const ths = headers.map((h) => `<th dir="auto">${formatInlineMarkdown(esc(h))}</th>`).join('');
+      const trs = bodyRows.map((row) =>
+        `<tr>${headers.map((_, ci) => `<td dir="auto">${formatInlineMarkdown(esc(row[ci] ?? ''))}</td>`).join('')}</tr>`,
+      ).join('');
+      out.push(`<div class="af-table-wrap"><table><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table></div>`);
       continue;
     }
     const hMatch = /^(#{1,3})\s+(.+)$/.exec(trimmed);
     if (hMatch) {
-      flushPara();
-      flushList();
+      flushPara(); flushQuote(); flushList();
       const lvl = hMatch[1].length;
       out.push(`<h${lvl} dir="auto">${formatInlineMarkdown(esc(hMatch[2]))}</h${lvl}>`);
       continue;
     }
     const bqMatch = /^>\s?(.*)$/.exec(trimmed);
     if (bqMatch) {
-      flushPara();
-      flushList();
-      out.push(`<blockquote dir="auto">${formatInlineMarkdown(esc(bqMatch[1]))}</blockquote>`);
+      flushPara(); flushList();
+      quoteLines.push(bqMatch[1]);
       continue;
     }
+    flushQuote();
     const ulMatch = /^(?:[-*•])\s+(.+)$/.exec(trimmed);
     if (ulMatch) {
       flushPara();
@@ -1329,8 +1412,7 @@ function formatChatText(raw: string): string {
     flushList();
     para.push(line);
   }
-  flushPara();
-  flushList();
+  flushPara(); flushQuote(); flushList();
   return out.join('') || `<p dir="auto">${esc(raw)}</p>`;
 }
 
@@ -1587,7 +1669,7 @@ function openShareMenu(agentId: string, anchorEl: HTMLElement): void {
   const cy = Math.max(122, Math.min(window.innerHeight - 154, rect.top + rect.height / 2));
 
   const captionParts = [`Share ${a.name}`];
-  if (a.restricted) captionParts.push('🔒 Allowlist');
+  if (a.restricted) captionParts.push('Allowlist');
   if (a.state !== 'active') captionParts.push(STATE_LABEL[a.state] ?? a.state);
 
   const layer = $('#share-radial-layer');
@@ -1752,7 +1834,7 @@ function renderAgents(): void {
     return `
     <tr data-id="${a.id}" class="${selected === a.id ? 'selected' : ''}">
       <td><div class="a-name">${esc(a.name)}</div><div class="a-job" title="${esc(a.job)}">${esc(a.job)}</div>
-          <div class="a-meta">${RUNTIME_LABEL[a.runtime] ?? a.runtime} · ${esc(MODEL_LABEL[a.model] ?? a.model)}${a.restricted ? ' · 🔒 allowlist' : ''}${extraMeta ? ' · ' + esc(extraMeta) : ''}</div>${renderAgentOwner(a)}</td>
+          <div class="a-meta">${RUNTIME_LABEL[a.runtime] ?? a.runtime} · ${esc(MODEL_LABEL[a.model] ?? a.model)}${a.restricted ? ' · allowlist' : ''}${extraMeta ? ' · ' + esc(extraMeta) : ''}</div>${renderAgentOwner(a)}</td>
       <td class="chan">${esc(a.channel_account || '—')}<small>${a.channel_type === 'telegram' ? 'Telegram' : 'WhatsApp'}</small></td>
       <td><span class="badge ${a.state}">${STATE_LABEL[a.state] ?? a.state}</span>
           ${(a.state === 'failed' || a.state === 'unhealthy' || a.state === 'delete_failed') && a.state_reason ? `<div class="reason">${esc(a.state_reason)}</div>` : ''}</td>
@@ -1854,6 +1936,13 @@ interface AfUiCopy {
   copy: string;
   copied: string;
   copyReply: string;
+  retry: string;
+  reuse: string;
+  rename: string;
+  deleteChat: string;
+  viewAll: string;
+  showLess: string;
+  disclaimer: string;
   clickFullReply: string;
   stopResponse: string;
   sendMessage: string;
@@ -1872,6 +1961,10 @@ interface AfUiCopy {
   formJob: string;
   formInstructions: string;
   formRedLines: string;
+  formModel: string;
+  formAllowedUsers: string;
+  telegramTokenToggle: string;
+  telegramTokenPlaceholder: string;
   editPromptApplied: (name: string) => string;
   editPromptPending: (name: string) => string;
   status: Record<string, string>;
@@ -1918,8 +2011,8 @@ const AF_UI_COPY: Record<AfUiLang, AfUiCopy> = {
     applied: 'Applied',
     dismissed: 'Dismissed',
     edit: 'Edit ▾',
-    editManual: '✏️ Edit manually',
-    editWithAf: '🤖 Edit with Agent Father',
+    editManual: 'Edit manually',
+    editWithAf: 'Edit with Agent Father',
     cancel: 'Cancel',
     saveChanges: 'Save changes',
     viewInstructions: (c) => `View instructions (${c} chars)`,
@@ -1935,12 +2028,19 @@ const AF_UI_COPY: Record<AfUiLang, AfUiCopy> = {
     copy: 'Copy',
     copied: 'Copied',
     copyReply: 'Copy reply',
+    retry: 'Retry',
+    reuse: 'Reuse',
+    rename: 'Rename chat',
+    deleteChat: 'Delete chat',
+    viewAll: 'View all',
+    showLess: 'Show less',
+    disclaimer: 'Agent Father can make mistakes. Review proposals before applying.',
     clickFullReply: 'Click to show full reply',
     stopResponse: 'Stop response',
     sendMessage: 'Send message',
     phBusy: 'Agent Father is working… click ■ to stop',
     phQuestion: 'Or write your own answer…',
-    phIdle: 'Ask Agent Father or type / for commands…',
+    phIdle: 'How can I help you build today?',
     stopped: 'Stopped — you can send a new message whenever you’re ready.',
     netInterrupted: 'Connection was interrupted while waiting for Agent Father. Your message was sent — please refresh the chat in a moment or send it again.',
     noChatsYet: 'No chats yet',
@@ -1950,33 +2050,62 @@ const AF_UI_COPY: Record<AfUiLang, AfUiCopy> = {
     actionType: {
       create: 'create', edit: 'edit', skills: 'skills', features: 'features',
       switch: 'switch', redeploy: 'redeploy', delete: 'delete', email_send: 'email',
+      company: 'company', members: 'team', skill_library: 'library', circle: 'circle',
+      knowledge: 'knowledge', memory: 'memory', rag: 'rag',
     },
     fields: {
       name: 'Name', job: 'Role', runtime: 'Runtime', model: 'Model', skills: 'Skills',
       features: 'Features', prohibited_tasks: 'Red lines', instructions: 'Instructions',
       allowed_users: 'Allowed users', operation: 'Operation', to: 'To', subject: 'Subject', body: 'Message',
+      domain: 'Domain', description: 'Description', members: 'Members', circle: 'Circle',
+      title: 'Title', fact: 'Fact', question: 'Question', expected: 'Expected', run_id: 'Run',
+      risk: 'Risk', apply_to_agents: 'Redeploy agents',
     },
     formName: 'Name',
     formJob: 'Job',
     formInstructions: 'Instructions',
     formRedLines: 'Red lines (one per line)',
+    formModel: 'Model',
+    formAllowedUsers: 'Telegram allowlist (IDs, comma or line separated)',
+    telegramTokenToggle: 'Optional: deploy to Telegram with a bot token',
+    telegramTokenPlaceholder: 'Paste @BotFather token (leave blank for WhatsApp only)',
     editPromptApplied: (n) => `Edit agent "${n}": `,
     editPromptPending: (n) => `Edit the proposed agent "${n}": `,
     status: {
+      'Starting runtime': 'Starting runtime',
       Working: 'Working',
       Thinking: 'Thinking',
       'Checking your agents': 'Checking your agents',
       'Reading agent details': 'Reading agent details',
+      'Checking team members': 'Checking team members',
       'Checking providers': 'Checking providers',
       'Checking skills': 'Checking skills',
+      'Checking knowledge circles': 'Checking knowledge circles',
       'Reading company profile': 'Reading company profile',
       'Drafting new agent': 'Drafting new agent',
+      'Cloning agent draft': 'Cloning agent draft',
       'Drafting agent updates': 'Drafting agent updates',
       'Preparing skills update': 'Preparing skills update',
       'Preparing feature changes': 'Preparing feature changes',
       'Preparing status change': 'Preparing status change',
       'Preparing redeploy': 'Preparing redeploy',
       'Preparing removal': 'Preparing removal',
+      'Drafting company update': 'Drafting company update',
+      'Preparing team assignment': 'Preparing team assignment',
+      'Drafting custom skill': 'Drafting custom skill',
+      'Preparing skill deletion': 'Preparing skill deletion',
+      'Preparing library toggle': 'Preparing library toggle',
+      'Drafting knowledge circle': 'Drafting knowledge circle',
+      'Preparing circle removal': 'Preparing circle removal',
+      'Drafting knowledge note': 'Drafting knowledge note',
+      'Preparing doc removal': 'Preparing doc removal',
+      'Drafting shared memory': 'Drafting shared memory',
+      'Preparing memory removal': 'Preparing memory removal',
+      'Preparing knowledge sync': 'Preparing knowledge sync',
+      'Drafting RAG note': 'Drafting RAG note',
+      'Preparing RAG training': 'Preparing RAG training',
+      'Drafting RAG check': 'Drafting RAG check',
+      'Preparing RAG unpublish': 'Preparing RAG unpublish',
       'Drafting email': 'Drafting email',
       'Preparing questions': 'Preparing questions',
       'Naming conversation': 'Naming conversation',
@@ -2022,8 +2151,8 @@ const AF_UI_COPY: Record<AfUiLang, AfUiCopy> = {
     applied: 'تم التطبيق',
     dismissed: 'تم التجاهل',
     edit: 'تعديل ▾',
-    editManual: '✏️ تعديل يدوي',
-    editWithAf: '🤖 تعديل مع Agent Father',
+    editManual: 'تعديل يدوي',
+    editWithAf: 'تعديل مع Agent Father',
     cancel: 'إلغاء',
     saveChanges: 'حفظ التعديلات',
     viewInstructions: (c) => `عرض التعليمات (${c} حرف)`,
@@ -2039,6 +2168,13 @@ const AF_UI_COPY: Record<AfUiLang, AfUiCopy> = {
     copy: 'نسخ',
     copied: 'تم النسخ',
     copyReply: 'نسخ الرد',
+    retry: 'إعادة',
+    reuse: 'تعديل وإرسال',
+    rename: 'إعادة تسمية',
+    deleteChat: 'حذف المحادثة',
+    viewAll: 'عرض الكل',
+    showLess: 'عرض أقل',
+    disclaimer: 'قد يخطئ Agent Father. راجع المقترحات قبل التطبيق.',
     clickFullReply: 'اضغط لعرض الرد كاملاً',
     stopResponse: 'إيقاف الرد',
     sendMessage: 'إرسال الرسالة',
@@ -2054,33 +2190,62 @@ const AF_UI_COPY: Record<AfUiLang, AfUiCopy> = {
     actionType: {
       create: 'إنشاء', edit: 'تعديل', skills: 'مهارات', features: 'مميزات',
       switch: 'تشغيل/إيقاف', redeploy: 'إعادة نشر', delete: 'حذف', email_send: 'بريد',
+      company: 'الشركة', members: 'الفريق', skill_library: 'المكتبة', circle: 'دائرة',
+      knowledge: 'معرفة', memory: 'ذاكرة', rag: 'RAG',
     },
     fields: {
       name: 'الاسم', job: 'الدور', runtime: 'بيئة التشغيل', model: 'الموديل', skills: 'المهارات',
       features: 'المميزات', prohibited_tasks: 'الخطوط الحمراء', instructions: 'التعليمات',
       allowed_users: 'المستخدمون المسموحون', operation: 'العملية', to: 'إلى', subject: 'الموضوع', body: 'الرسالة',
+      domain: 'المجال', description: 'الوصف', members: 'الأعضاء', circle: 'الدائرة',
+      title: 'العنوان', fact: 'المعلومة', question: 'السؤال', expected: 'المتوقع', run_id: 'التشغيل',
+      risk: 'المخاطر', apply_to_agents: 'إعادة نشر الوكلاء',
     },
     formName: 'الاسم',
     formJob: 'الدور',
     formInstructions: 'التعليمات',
     formRedLines: 'الخطوط الحمراء (سطر لكل بند)',
+    formModel: 'الموديل',
+    formAllowedUsers: 'قائمة تيليجرام المسموح لها (معرّفات رقمية)',
+    telegramTokenToggle: 'اختياري: الربط ببوت تيليجرام عبر توكن',
+    telegramTokenPlaceholder: 'ألصق توكن BotFather (اتركه فارغاً لواتساب فقط)',
     editPromptApplied: (n) => `عدّل الوكيل "${n}": `,
     editPromptPending: (n) => `عدّل الوكيل المقترح "${n}": `,
     status: {
+      'Starting runtime': 'جارٍ تشغيل البيئة',
       Working: 'جارٍ العمل',
       Thinking: 'جارٍ التفكير',
       'Checking your agents': 'جارٍ فحص الوكلاء',
       'Reading agent details': 'جارٍ قراءة تفاصيل الوكيل',
+      'Checking team members': 'جارٍ فحص أعضاء الفريق',
       'Checking providers': 'جارٍ فحص المزوّدين',
       'Checking skills': 'جارٍ فحص المهارات',
+      'Checking knowledge circles': 'جارٍ فحص دوائر المعرفة',
       'Reading company profile': 'جارٍ قراءة ملف الشركة',
       'Drafting new agent': 'جارٍ إعداد الوكيل الجديد',
+      'Cloning agent draft': 'جارٍ نسخ الوكيل',
       'Drafting agent updates': 'جارٍ إعداد التعديلات',
       'Preparing skills update': 'جارٍ تجهيز تحديث المهارات',
       'Preparing feature changes': 'جارٍ تجهيز تعديل المميزات',
       'Preparing status change': 'جارٍ تجهيز تغيير الحالة',
       'Preparing redeploy': 'جارٍ تجهيز إعادة النشر',
       'Preparing removal': 'جارٍ تجهيز الحذف',
+      'Drafting company update': 'جارٍ إعداد تحديث الشركة',
+      'Preparing team assignment': 'جارٍ تجهيز تعيين الفريق',
+      'Drafting custom skill': 'جارٍ صياغة المهارة المخصصة',
+      'Preparing skill deletion': 'جارٍ تجهيز حذف المهارة',
+      'Preparing library toggle': 'جارٍ تجهيز تحديث المكتبة',
+      'Drafting knowledge circle': 'جارٍ إعداد دائرة المعرفة',
+      'Preparing circle removal': 'جارٍ تجهيز حذف الدائرة',
+      'Drafting knowledge note': 'جارٍ إعداد ملاحظة المعرفة',
+      'Preparing doc removal': 'جارٍ تجهيز حذف المستند',
+      'Drafting shared memory': 'جارٍ إعداد الذاكرة المشتركة',
+      'Preparing memory removal': 'جارٍ تجهيز حذف المعلومة',
+      'Preparing knowledge sync': 'جارٍ تجهيز مزامنة المعرفة',
+      'Drafting RAG note': 'جارٍ إعداد ملاحظة RAG',
+      'Preparing RAG training': 'جارٍ تجهيز تدريب RAG',
+      'Drafting RAG check': 'جارٍ إعداد فحص RAG',
+      'Preparing RAG unpublish': 'جارٍ تجهيز إلغاء نشر RAG',
       'Drafting email': 'جارٍ صياغة البريد',
       'Preparing questions': 'جارٍ تجهيز الأسئلة',
       'Naming conversation': 'جارٍ تسمية المحادثة',
@@ -2126,8 +2291,8 @@ const AF_UI_COPY: Record<AfUiLang, AfUiCopy> = {
     applied: 'Appliqué',
     dismissed: 'Ignoré',
     edit: 'Modifier ▾',
-    editManual: '✏️ Modifier manuellement',
-    editWithAf: '🤖 Modifier avec Agent Father',
+    editManual: 'Modifier manuellement',
+    editWithAf: 'Modifier avec Agent Father',
     cancel: 'Annuler',
     saveChanges: 'Enregistrer',
     viewInstructions: (c) => `Voir les instructions (${c} car.)`,
@@ -2143,6 +2308,13 @@ const AF_UI_COPY: Record<AfUiLang, AfUiCopy> = {
     copy: 'Copier',
     copied: 'Copié',
     copyReply: 'Copier la réponse',
+    retry: 'Réessayer',
+    reuse: 'Réutiliser',
+    rename: 'Renommer',
+    deleteChat: 'Supprimer',
+    viewAll: 'Tout voir',
+    showLess: 'Réduire',
+    disclaimer: 'Agent Father peut faire des erreurs. Vérifiez les propositions avant d’appliquer.',
     clickFullReply: 'Cliquer pour afficher toute la réponse',
     stopResponse: 'Arrêter la réponse',
     sendMessage: 'Envoyer le message',
@@ -2158,19 +2330,29 @@ const AF_UI_COPY: Record<AfUiLang, AfUiCopy> = {
     actionType: {
       create: 'créer', edit: 'modifier', skills: 'compétences', features: 'options',
       switch: 'statut', redeploy: 'redéployer', delete: 'supprimer', email_send: 'e-mail',
+      company: 'entreprise', members: 'équipe', skill_library: 'bibliothèque', circle: 'cercle',
+      knowledge: 'connaissance', memory: 'mémoire', rag: 'RAG',
     },
     fields: {
       name: 'Nom', job: 'Rôle', runtime: 'Moteur', model: 'Modèle', skills: 'Compétences',
       features: 'Options', prohibited_tasks: 'Limites strictes', instructions: 'Instructions',
       allowed_users: 'Utilisateurs autorisés', operation: 'Opération', to: 'À', subject: 'Objet', body: 'Message',
+      domain: 'Domaine', description: 'Description', members: 'Membres', circle: 'Cercle',
+      title: 'Titre', fact: 'Fait', question: 'Question', expected: 'Attendu', run_id: 'Exécution',
+      risk: 'Risque', apply_to_agents: 'Redéployer les agents',
     },
     formName: 'Nom',
     formJob: 'Rôle',
     formInstructions: 'Instructions',
     formRedLines: 'Limites strictes (une par ligne)',
+    formModel: 'Modèle',
+    formAllowedUsers: 'Liste blanche Telegram (IDs numériques)',
+    telegramTokenToggle: 'Optionnel : connecter un bot Telegram avec un jeton',
+    telegramTokenPlaceholder: 'Collez le jeton @BotFather (vide = WhatsApp uniquement)',
     editPromptApplied: (n) => `Modifie l’agent « ${n} » : `,
     editPromptPending: (n) => `Modifie l’agent proposé « ${n} » : `,
     status: {
+      'Starting runtime': 'Démarrage de l’environnement',
       Working: 'En cours',
       Thinking: 'Réflexion',
       'Checking your agents': 'Vérification de vos agents',
@@ -2230,8 +2412,8 @@ const AF_UI_COPY: Record<AfUiLang, AfUiCopy> = {
     applied: 'Aplicado',
     dismissed: 'Descartado',
     edit: 'Editar ▾',
-    editManual: '✏️ Editar manualmente',
-    editWithAf: '🤖 Editar con Agent Father',
+    editManual: 'Editar manualmente',
+    editWithAf: 'Editar con Agent Father',
     cancel: 'Cancelar',
     saveChanges: 'Guardar cambios',
     viewInstructions: (c) => `Ver instrucciones (${c} car.)`,
@@ -2247,6 +2429,13 @@ const AF_UI_COPY: Record<AfUiLang, AfUiCopy> = {
     copy: 'Copiar',
     copied: 'Copiado',
     copyReply: 'Copiar respuesta',
+    retry: 'Reintentar',
+    reuse: 'Reutilizar',
+    rename: 'Renombrar',
+    deleteChat: 'Eliminar',
+    viewAll: 'Ver todo',
+    showLess: 'Ver menos',
+    disclaimer: 'Agent Father puede cometer errores. Revisa las propuestas antes de aplicarlas.',
     clickFullReply: 'Haz clic para ver la respuesta completa',
     stopResponse: 'Detener respuesta',
     sendMessage: 'Enviar mensaje',
@@ -2262,19 +2451,29 @@ const AF_UI_COPY: Record<AfUiLang, AfUiCopy> = {
     actionType: {
       create: 'crear', edit: 'editar', skills: 'habilidades', features: 'funciones',
       switch: 'estado', redeploy: 'redesplegar', delete: 'eliminar', email_send: 'correo',
+      company: 'empresa', members: 'equipo', skill_library: 'biblioteca', circle: 'círculo',
+      knowledge: 'conocimiento', memory: 'memoria', rag: 'RAG',
     },
     fields: {
       name: 'Nombre', job: 'Rol', runtime: 'Entorno', model: 'Modelo', skills: 'Habilidades',
       features: 'Funciones', prohibited_tasks: 'Límites', instructions: 'Instrucciones',
       allowed_users: 'Usuarios permitidos', operation: 'Operación', to: 'Para', subject: 'Asunto', body: 'Mensaje',
+      domain: 'Sector', description: 'Descripción', members: 'Miembros', circle: 'Círculo',
+      title: 'Título', fact: 'Hecho', question: 'Pregunta', expected: 'Esperado', run_id: 'Ejecución',
+      risk: 'Riesgo', apply_to_agents: 'Redesplegar agentes',
     },
     formName: 'Nombre',
     formJob: 'Rol',
     formInstructions: 'Instrucciones',
     formRedLines: 'Límites (uno por línea)',
+    formModel: 'Modelo',
+    formAllowedUsers: 'Lista permitida de Telegram (IDs numéricos)',
+    telegramTokenToggle: 'Opcional: conectar un bot de Telegram con token',
+    telegramTokenPlaceholder: 'Pega el token de @BotFather (vacío = solo WhatsApp)',
     editPromptApplied: (n) => `Edita el agente "${n}": `,
     editPromptPending: (n) => `Edita el agente propuesto "${n}": `,
     status: {
+      'Starting runtime': 'Iniciando entorno',
       Working: 'Trabajando',
       Thinking: 'Pensando',
       'Checking your agents': 'Revisando tus agentes',
@@ -2334,8 +2533,8 @@ const AF_UI_COPY: Record<AfUiLang, AfUiCopy> = {
     applied: 'Angewendet',
     dismissed: 'Verworfen',
     edit: 'Bearbeiten ▾',
-    editManual: '✏️ Manuell bearbeiten',
-    editWithAf: '🤖 Mit Agent Father bearbeiten',
+    editManual: 'Manuell bearbeiten',
+    editWithAf: 'Mit Agent Father bearbeiten',
     cancel: 'Abbrechen',
     saveChanges: 'Änderungen speichern',
     viewInstructions: (c) => `Anweisungen anzeigen (${c} Zeichen)`,
@@ -2351,6 +2550,13 @@ const AF_UI_COPY: Record<AfUiLang, AfUiCopy> = {
     copy: 'Kopieren',
     copied: 'Kopiert',
     copyReply: 'Antwort kopieren',
+    retry: 'Nochmal',
+    reuse: 'Wiederverwenden',
+    rename: 'Umbenennen',
+    deleteChat: 'Löschen',
+    viewAll: 'Alle anzeigen',
+    showLess: 'Weniger',
+    disclaimer: 'Agent Father kann Fehler machen. Prüfe Vorschläge vor dem Anwenden.',
     clickFullReply: 'Klicken für die vollständige Antwort',
     stopResponse: 'Antwort stoppen',
     sendMessage: 'Nachricht senden',
@@ -2366,19 +2572,29 @@ const AF_UI_COPY: Record<AfUiLang, AfUiCopy> = {
     actionType: {
       create: 'erstellen', edit: 'bearbeiten', skills: 'skills', features: 'funktionen',
       switch: 'status', redeploy: 'neu starten', delete: 'löschen', email_send: 'e-mail',
+      company: 'firma', members: 'team', skill_library: 'bibliothek', circle: 'kreis',
+      knowledge: 'wissen', memory: 'gedächtnis', rag: 'RAG',
     },
     fields: {
       name: 'Name', job: 'Rolle', runtime: 'Laufzeit', model: 'Modell', skills: 'Skills',
       features: 'Funktionen', prohibited_tasks: 'Grenzen', instructions: 'Anweisungen',
       allowed_users: 'Erlaubte Nutzer', operation: 'Aktion', to: 'An', subject: 'Betreff', body: 'Nachricht',
+      domain: 'Branche', description: 'Beschreibung', members: 'Mitglieder', circle: 'Kreis',
+      title: 'Titel', fact: 'Fakt', question: 'Frage', expected: 'Erwartet', run_id: 'Lauf',
+      risk: 'Risiko', apply_to_agents: 'Agenten neu starten',
     },
     formName: 'Name',
     formJob: 'Rolle',
     formInstructions: 'Anweisungen',
     formRedLines: 'Grenzen (eine pro Zeile)',
+    formModel: 'Modell',
+    formAllowedUsers: 'Telegram-Allowlist (numerische IDs)',
+    telegramTokenToggle: 'Optional: Telegram-Bot per Token verbinden',
+    telegramTokenPlaceholder: '@BotFather-Token einfügen (leer = nur WhatsApp)',
     editPromptApplied: (n) => `Bearbeite Agent „${n}“: `,
     editPromptPending: (n) => `Bearbeite vorgeschlagenen Agenten „${n}“: `,
     status: {
+      'Starting runtime': 'Starte Laufzeit',
       Working: 'Arbeitet',
       Thinking: 'Denkt nach',
       'Checking your agents': 'Prüft deine Agenten',
@@ -2556,6 +2772,15 @@ function renderProposalDetails(p: AfProposal): string {
   } else if (p.action_type === 'edit') {
     const patch = (pay.patch ?? {}) as Record<string, unknown>;
     for (const [k, v] of Object.entries(patch)) {
+      if (k === 'skills' && Array.isArray(v)) {
+        rows.push([c.fields.skills, (v as SkillEntry[]).map((s) => `${s.name} (${s.enabled !== false ? c.on : c.off})`).join(', ') || c.none]);
+        continue;
+      }
+      if (k === 'features' && v && typeof v === 'object') {
+        const fList = featureTags(v as AgentFeatures);
+        rows.push([c.fields.features, fList.length ? fList.join(', ') : c.none]);
+        continue;
+      }
       const val = Array.isArray(v) ? v.join(' · ') : String(v ?? '');
       if (k === 'instructions' && val.length > 220) {
         longInstructions = val;
@@ -2563,6 +2788,8 @@ function renderProposalDetails(p: AfProposal): string {
         rows.push([c.fields[k] ?? k.replace(/_/g, ' '), val]);
       }
     }
+    const memEmails = Array.isArray(pay.member_emails) ? (pay.member_emails as string[]) : [];
+    if (memEmails.length) rows.push([c.fields.members, memEmails.join(', ')]);
   } else if (p.action_type === 'skills') {
     const sks = (pay.skills ?? []) as SkillEntry[];
     rows.push([c.fields.operation, String(pay.operation ?? 'update')]);
@@ -2576,6 +2803,45 @@ function renderProposalDetails(p: AfProposal): string {
     if (pay.to) rows.push([c.fields.to, String(pay.to)]);
     if (pay.subject) rows.push([c.fields.subject, String(pay.subject)]);
     if (pay.body) rows.push([c.fields.body, String(pay.body)]);
+  } else if (p.action_type === 'company') {
+    const comp = (pay.company ?? {}) as Record<string, unknown>;
+    if (comp.name) rows.push([c.fields.name, String(comp.name)]);
+    if (comp.domain) rows.push([c.fields.domain, String(comp.domain)]);
+    if (comp.description) rows.push([c.fields.description, String(comp.description)]);
+    if (pay.apply_to_agents) rows.push([c.fields.apply_to_agents, c.on]);
+  } else if (p.action_type === 'members') {
+    const memEmails = Array.isArray(pay.member_emails) ? (pay.member_emails as string[]) : [];
+    rows.push([c.fields.members, memEmails.length ? memEmails.join(', ') : c.none]);
+  } else if (p.action_type === 'skill_library') {
+    if (pay.op) rows.push([c.fields.operation, String(pay.op)]);
+    const sk = (pay.skill ?? {}) as Record<string, unknown>;
+    if (sk.name) rows.push([c.fields.name, String(sk.name)]);
+    if (pay.item_name) rows.push([c.fields.name, String(pay.item_name)]);
+    if (pay.risk) rows.push([c.fields.risk, String(pay.risk)]);
+    if (sk.instructions) longInstructions = String(sk.instructions);
+  } else if (p.action_type === 'circle') {
+    const cir = (pay.circle ?? {}) as Record<string, unknown>;
+    if (pay.op) rows.push([c.fields.operation, String(pay.op)]);
+    if (cir.name || pay.circle_name) rows.push([c.fields.circle, String(cir.name ?? pay.circle_name)]);
+    const aNames = Array.isArray(pay.agent_names) ? (pay.agent_names as string[]) : [];
+    if (aNames.length) rows.push([c.fields.name, aNames.join(', ')]);
+  } else if (p.action_type === 'knowledge') {
+    if (pay.op) rows.push([c.fields.operation, String(pay.op)]);
+    if (pay.target_label) rows.push([c.fields.name, String(pay.target_label)]);
+    if (pay.title || pay.doc_title) rows.push([c.fields.title, String(pay.title ?? pay.doc_title)]);
+    if (pay.content) longInstructions = String(pay.content);
+  } else if (p.action_type === 'memory') {
+    if (pay.op) rows.push([c.fields.operation, String(pay.op)]);
+    if (pay.circle_name) rows.push([c.fields.circle, String(pay.circle_name)]);
+    if (pay.fact) rows.push([c.fields.fact, String(pay.fact)]);
+  } else if (p.action_type === 'rag') {
+    if (pay.op) rows.push([c.fields.operation, String(pay.op)]);
+    if (pay.agent_name) rows.push([c.fields.name, String(pay.agent_name)]);
+    if (pay.run_id) rows.push([c.fields.run_id, String(pay.run_id).slice(0, 8)]);
+    if (pay.title) rows.push([c.fields.title, String(pay.title)]);
+    if (pay.question) rows.push([c.fields.question, String(pay.question)]);
+    if (pay.expected) rows.push([c.fields.expected, String(pay.expected)]);
+    if (pay.content) longInstructions = String(pay.content);
   }
   if (!rows.length && !longInstructions) return '';
   const dlHtml = rows.length
@@ -2610,6 +2876,7 @@ function proposalWhatsappLinks(p: AfProposal): {code: string; name: string; chat
 
 let afEditMenuProposal: string | null = null;
 let afEditingProposal: string | null = null;
+const afEditAgentDetails = new Map<string, AgentConfig & {id: string}>();
 
 function renderProposalCard(p: AfProposal): string {
   const lang = activeAfLang();
@@ -2621,7 +2888,15 @@ function renderProposalCard(p: AfProposal): string {
     : p.status === 'rejected'
       ? `<span class="badge inactive">${esc(c.dismissed)}</span>`
       : '';
-  const cfg = ((p.payload?.config ?? {}) as Partial<AgentConfig>);
+  const cfg = ((p.action_type === 'edit' ? (p.payload?.patch ?? {}) : (p.payload?.config ?? {})) as Partial<AgentConfig>);
+  const targetAgent = p.action_type === 'edit' && p.agent_id ? agents.find((x) => x.id === p.agent_id) : undefined;
+  const detailAgent = p.action_type === 'edit' && p.agent_id ? afEditAgentDetails.get(p.agent_id) : undefined;
+  const effName = cfg.name ?? detailAgent?.name ?? targetAgent?.name ?? '';
+  const effJob = cfg.job ?? detailAgent?.job ?? targetAgent?.job ?? '';
+  const effInst = cfg.instructions ?? detailAgent?.instructions ?? '';
+  const effRedLines = cfg.prohibited_tasks ?? detailAgent?.prohibited_tasks ?? [];
+  const effModel = cfg.model ?? detailAgent?.model ?? targetAgent?.model ?? '';
+  const effAllowed = cfg.allowed_users ?? detailAgent?.allowed_users ?? [];
   const wa = p.action_type === 'create' && p.status !== 'rejected' ? proposalWhatsappLinks(p) : null;
   const waBtns = wa
     ? `${wa.chatUrl
@@ -2635,7 +2910,8 @@ function renderProposalCard(p: AfProposal): string {
         : (whatsappNumber ? c.waHintAppliedReady : c.waHintAppliedLink)}</p>`
     : '';
   const editMenuOpen = afEditMenuProposal === p.id;
-  const editBtn = p.action_type === 'create' && p.status !== 'rejected'
+  const canEditCard = (p.action_type === 'create' || p.action_type === 'edit') && p.status !== 'rejected';
+  const editBtn = canEditCard
     ? `<div class="af-prop-edit-wrap">
         <button class="btn small" type="button" data-prop-edit-menu="${esc(p.id)}" aria-haspopup="menu" aria-expanded="${editMenuOpen ? 'true' : 'false'}" ${applying ? 'disabled' : ''}>${esc(c.edit)}</button>
         ${editMenuOpen ? `<div class="af-prop-edit-menu" role="menu">
@@ -2644,19 +2920,30 @@ function renderProposalCard(p: AfProposal): string {
         </div>` : ''}
       </div>`
     : '';
-  const isManualEdit = p.status === 'pending' && p.action_type === 'create' && afEditingProposal === p.id;
+  const isManualEdit = p.status === 'pending' && (p.action_type === 'create' || p.action_type === 'edit') && afEditingProposal === p.id;
+  const modelOptions = Object.entries(MODEL_LABEL).map(([id, label]) =>
+    `<option value="${esc(id)}"${id === effModel ? ' selected' : ''}>${esc(label)}</option>`
+  ).join('');
+  const isCreateEdit = p.action_type === 'create';
   const editForm = isManualEdit
-    ? `<form class="af-prop-edit-form" data-prop-edit-form="${esc(p.id)}">
-        <label>${esc(c.formName)}<input name="name" required minlength="2" maxlength="60" dir="auto" value="${esc(cfg.name ?? '')}"></label>
-        <label>${esc(c.formJob)}<input name="job" required maxlength="200" dir="auto" value="${esc(cfg.job ?? '')}"></label>
-        <label>${esc(c.formInstructions)}<textarea name="instructions" required rows="5" maxlength="8000" dir="auto">${esc(cfg.instructions ?? '')}</textarea></label>
-        <label>${esc(c.formRedLines)}<textarea name="prohibited_tasks" rows="2" dir="auto">${esc((cfg.prohibited_tasks ?? []).join('\n'))}</textarea></label>
+    ? `<form class="af-prop-edit-form" data-prop-edit-form="${esc(p.id)}" data-prop-edit-type="${esc(p.action_type)}">
+        <label>${esc(c.formName)}<input name="name" ${isCreateEdit ? 'required' : ''} minlength="2" maxlength="40" dir="auto" value="${esc(effName)}"></label>
+        <label>${esc(c.formJob)}<input name="job" ${isCreateEdit ? 'required' : ''} minlength="3" maxlength="160" dir="auto" value="${esc(effJob)}"></label>
+        <label>${esc(c.formModel)}<select name="model"><option value="">—</option>${modelOptions}</select></label>
+        <label><span class="af-prop-field-head"><span>${esc(c.formInstructions)}</span><span class="af-prop-char-count${effInst.length > 3600 ? ' is-near' : ''}" dir="ltr" data-inst-counter>${effInst.length.toLocaleString()} / 4,000</span></span><textarea name="instructions" ${isCreateEdit ? 'required' : ''} rows="5" maxlength="4000" dir="auto">${esc(effInst)}</textarea></label>
+        <label>${esc(c.formRedLines)}<textarea name="prohibited_tasks" rows="2" dir="auto">${esc(effRedLines.join('\n'))}</textarea></label>
+        <label>${esc(c.formAllowedUsers)}<input name="allowed_users" dir="ltr" value="${esc(effAllowed.join(', '))}" placeholder="e.g. 123456789"></label>
         <div class="row-btns">
           <button class="btn small" type="button" data-prop-edit-cancel>${esc(c.cancel)}</button>
           <button class="btn small primary" type="submit" ${applying ? 'disabled' : ''}>${esc(c.saveChanges)}</button>
         </div>
       </form>`
     : '';
+  const tgTokenField = p.status === 'pending' && p.action_type === 'create' && !isManualEdit
+    ? `<details class="af-prop-token-details"><summary>${esc(c.telegramTokenToggle)}</summary><input type="password" autocomplete="off" data-prop-token="${esc(p.id)}" placeholder="${esc(c.telegramTokenPlaceholder)}" aria-label="${esc(c.telegramTokenToggle)}"></details>`
+    : '';
+  const cardErr = afProposalErrors.get(p.id);
+  const cardErrHtml = cardErr ? `<p class="af-prop-error" role="alert" dir="auto">${esc(cardErr)}</p>` : '';
   const createdAgent = p.status === 'applied' && p.action_type === 'create' && p.agent_id
     ? agents.find((x) => x.id === p.agent_id)
     : undefined;
@@ -2684,7 +2971,9 @@ function renderProposalCard(p: AfProposal): string {
     <div class="af-prop-title" dir="auto">${esc(afLocalizeProposalTitle(p, c))}</div>
     <p class="af-prop-summary" dir="auto">${esc(afLocalizeProposalSummary(p, c))}</p>
     ${isManualEdit ? editForm : renderProposalDetails(p)}
+    ${tgTokenField}
     ${waHint}
+    ${cardErrHtml}
     ${buttons}
   </div>`;
 }
@@ -2859,58 +3148,140 @@ function setAfChat(chat: AfChat): void {
   if (chat.id) saveActiveAfChatId(chat.id);
 }
 
-function renderChatRowsHtml(sessions: AfChatSummary[]): string {
+function renderChatRowsHtml(sessions: AfChatSummary[], totalCount: number): string {
   if (!sessions.length) {
-    return '<div class="muted small" style="padding:6px 10px">No chats yet</div>';
+    const emptyMsg = chatFilterQuery.trim() || chatFilterChannel !== 'all'
+      ? 'No matching conversations'
+      : afCopy().noChatsYet;
+    return `<div class="muted small" style="padding:8px 10px">${esc(emptyMsg)}</div>`;
   }
+  const c = afCopy();
+  const pencilIcon = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>`;
   const trashIcon = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M6 6l1 14h10l1-14"/></svg>`;
   return sessions.map((s) => {
     const isCurrent = s.id === afChat?.id;
     const isActive = isCurrent && currentView === 'agentfather';
-    const rowCls = isActive ? 'active' : isCurrent ? 'is-current-thread' : '';
+    const isBusyRow = isCurrent && afBusy;
+    const rowCls = [
+      isActive ? 'active' : isCurrent ? 'is-current-thread' : '',
+      isBusyRow ? 'is-busy' : '',
+    ].filter(Boolean).join(' ');
     const chanBadge = s.channel === 'telegram'
       ? '<span class="side-chat-chan tg" title="Telegram conversation" aria-label="Telegram">TG</span>'
       : s.channel === 'whatsapp'
         ? '<span class="side-chat-chan wa" title="WhatsApp conversation" aria-label="WhatsApp">WA</span>'
         : '';
-    const canDel = sessions.length > 1 && !afBusy;
+    const canDel = totalCount > 1 && !afBusy;
     const chanSuffix = s.channel === 'telegram' ? ' · Telegram' : s.channel === 'whatsapp' ? ' · WhatsApp' : '';
     return `<div class="side-chat-row ${rowCls}" role="listitem">
       <button type="button" class="side-chat-btn" data-chat-id="${esc(s.id)}" data-tooltip="${esc(s.title + chanSuffix)}" title="${esc(s.title)}" ${isActive ? 'aria-current="true"' : ''}>
+        <span class="side-chat-dot" aria-hidden="true"></span>
         ${chanBadge}
         <span class="side-chat-title" dir="auto">${esc(s.title)}</span>
       </button>
-      ${canDel ? `<button type="button" class="side-chat-del" data-del-chat="${esc(s.id)}" title="Delete chat" aria-label="Delete ${esc(s.title)}">${trashIcon}</button>` : ''}
+      <div class="side-chat-acts">
+        <button type="button" class="side-chat-act" data-rename-chat="${esc(s.id)}" title="${esc(c.rename)}" aria-label="${esc(c.rename)}">${pencilIcon}</button>
+        ${canDel ? `<button type="button" class="side-chat-act del" data-del-chat="${esc(s.id)}" title="${esc(c.deleteChat)}" aria-label="${esc(c.deleteChat)}">${trashIcon}</button>` : ''}
+      </div>
     </div>`;
   }).join('');
 }
 
 function renderAfSessions(): void {
-  const sel = $<HTMLSelectElement>('#af-session-select');
   const listEl = $('#af-chat-list');
-  const railListEl = $('#rail-pop-chat-list');
-  const countEl = $('#side-chats-count');
-  const railCountEl = $('#rail-chats-count');
+  const moreBtn = document.getElementById('side-chats-more') as HTMLButtonElement | null;
   const sessions = afChat?.sessions ?? (afChat
     ? [{id: afChat.id, title: afChat.title, channel: afChat.channel, message_count: afChat.messages.length, created_at: afChat.created_at, updated_at: afChat.updated_at}]
     : []);
-  sel.innerHTML = sessions.length
-    ? sessions.map((s) => {
-        const tag = s.channel === 'telegram' ? '[Telegram] ' : s.channel === 'whatsapp' ? '[WhatsApp] ' : '';
-        return `<option value="${esc(s.id)}" ${s.id === afChat?.id ? 'selected' : ''}>${esc(tag + s.title)} (${s.message_count})</option>`;
-      }).join('')
-    : '<option value="">No saved chats</option>';
-  sel.disabled = afBusy || !sessions.length;
+  const q = chatFilterQuery.trim().toLowerCase();
+  const filtered = sessions.filter((s) => {
+    if (chatFilterChannel === 'web' && s.channel && s.channel !== 'web') return false;
+    if (chatFilterChannel === 'telegram' && s.channel !== 'telegram') return false;
+    if (q && !s.title.toLowerCase().includes(q)) return false;
+    return true;
+  });
+  const limit = chatShowAll || q ? filtered.length : AF_CHAT_VISIBLE_LIMIT;
+  const shown = filtered.slice(0, limit);
+  listEl.innerHTML = renderChatRowsHtml(shown, sessions.length);
+  if (moreBtn) {
+    const hasMore = !q && filtered.length > AF_CHAT_VISIBLE_LIMIT;
+    moreBtn.hidden = !hasMore;
+    if (hasMore) {
+      moreBtn.textContent = chatShowAll ? afCopy().showLess : `${afCopy().viewAll} (${filtered.length})`;
+    }
+  }
+}
 
-  countEl.textContent = String(sessions.length);
-  countEl.hidden = sessions.length === 0;
-  railCountEl.textContent = String(sessions.length);
-  railCountEl.hidden = sessions.length === 0;
-  $('#side-chats-rail-btn').dataset.tooltip = sessions.length ? `Saved chats (${sessions.length})` : 'Saved chats';
+function syncTopAfControls(): void {
+  const inAf = currentView === 'agentfather';
+  const active = inAf && afChatHasActivity(afChat);
+  const topbar = document.getElementById('topbar');
+  topbar?.classList.toggle('has-active-chat', active);
+  const titleBtn = document.getElementById('af-active-title-btn');
+  const titleText = document.getElementById('af-active-title');
+  const exportBtn = document.getElementById('af-export-btn');
+  const topNewBtn = document.getElementById('af-top-new-btn');
+  const propBtn = document.getElementById('af-pending-prop-btn');
+  const propLbl = document.getElementById('af-pending-prop-label');
+  const hint = document.getElementById('af-composer-hint');
+  if (titleBtn && titleText) {
+    titleBtn.hidden = !active;
+    if (active && afChat) titleText.textContent = afChat.title || 'Agent Father';
+  }
+  if (exportBtn) exportBtn.hidden = !active;
+  if (topNewBtn) topNewBtn.hidden = !active;
+  if (propBtn && propLbl) {
+    const pendingCount = active && afChat ? afChat.proposals.filter((p) => p.status === 'pending').length : 0;
+    propBtn.hidden = pendingCount === 0;
+    if (pendingCount > 0) propLbl.textContent = `${pendingCount} proposal${pendingCount === 1 ? '' : 's'}`;
+  }
+  if (hint) {
+    hint.hidden = !active;
+    hint.setAttribute('dir', activeAfLang() === 'ar' ? 'rtl' : 'ltr');
+    hint.textContent = afCopy().disclaimer;
+  }
+}
 
-  const html = renderChatRowsHtml(sessions);
-  listEl.innerHTML = html;
-  railListEl.innerHTML = html;
+function openRenameChatDialog(chatId: string): void {
+  const sessions = afChat?.sessions ?? [];
+  const current = sessions.find((x) => x.id === chatId)?.title ?? (afChat?.id === chatId ? afChat.title : '');
+  renamingChatId = chatId;
+  const dlg = $<HTMLDialogElement>('#rename-chat-dlg');
+  const inp = $<HTMLInputElement>('#rename-chat-input');
+  const err = $('#rename-chat-err');
+  inp.value = current;
+  err.hidden = true;
+  err.textContent = '';
+  dlg.showModal();
+  inp.focus();
+  inp.select();
+}
+
+function exportAfChatMarkdown(): void {
+  if (!afChat) return;
+  const msgs = visibleAfMessages(afChat);
+  const parts: string[] = [`# ${afChat.title || 'Agent Father'}`, ''];
+  for (const m of msgs) {
+    parts.push(m.role === 'user' ? '## You' : '## Agent Father');
+    parts.push('', m.content.trim(), '');
+  }
+  if (afChat.proposals.length) {
+    parts.push('## Proposals', '');
+    for (const pr of afChat.proposals) {
+      parts.push(`- **${pr.title}** (${pr.action_type} · ${pr.status}): ${pr.summary}`);
+    }
+    parts.push('');
+  }
+  const blob = new Blob([parts.join('\n')], {type: 'text/markdown;charset=utf-8'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  const slug = (afChat.title || 'agent-father-chat').toLowerCase().replace(/[^a-z0-9\u0600-\u06FF]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'chat';
+  a.href = url;
+  a.download = `${slug}.md`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function visibleAfMessages(chat: AfChat | null): ChatMessage[] {
@@ -3283,15 +3654,16 @@ function formatStreamingChatText(raw: string): string {
 }
 
 function afNextWordDelayMs(backlog: number, lastTok: string): number {
-  const baseMs = backlog > 180 ? 28 : backlog > 90 ? 40 : backlog > 35 ? 56 : 72;
-  const jitter = backlog > 180 ? 8 : backlog > 90 ? 10 : backlog > 35 ? 12 : 16;
+  if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return 0;
+  const baseMs = backlog > 140 ? 10 : backlog > 60 ? 16 : backlog > 20 ? 22 : 28;
+  const jitter = backlog > 60 ? 4 : 8;
   let delay = baseMs + Math.round(Math.random() * jitter);
   if (/\n/.test(lastTok)) {
-    delay += 140;
+    delay += 55;
   } else if (/[.!?؟…]\s*$/.test(lastTok)) {
-    delay += 185;
+    delay += 75;
   } else if (/[,،:;]\s*$/.test(lastTok)) {
-    delay += 85;
+    delay += 30;
   }
   return delay;
 }
@@ -3303,11 +3675,15 @@ function updateAfLiveDom(partial: string, showTypingRow: boolean): void {
   const thinkRow = body.querySelector<HTMLElement>('.af-thinking-row');
   if (!wrap) {
     wrap = document.createElement('div');
-    wrap.className = 'af-msg assistant';
+    wrap.className = 'af-msg assistant is-latest';
     wrap.setAttribute('data-af-streaming', '1');
     if (afStreamServerDone || afStreamMode === 'reveal') {
       wrap.title = afCopy().clickFullReply;
     }
+    const head = document.createElement('div');
+    head.className = 'af-asst-head';
+    head.innerHTML = `<span class="af-asst-mark">${AF_MARK_SVG}</span><span>Agent Father</span>`;
+    wrap.appendChild(head);
     const md = document.createElement('div');
     md.className = 'af-md is-streaming';
     md.setAttribute('dir', 'auto');
@@ -3363,7 +3739,9 @@ function scheduleAfStreamTick(chatId: string): void {
       }
       return;
     }
-    const chunkSize = backlog > 320 ? 2 : 1;
+    const chunkSize = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+      ? backlog
+      : backlog > 180 ? 5 : backlog > 80 ? 3 : backlog > 30 ? 2 : 1;
     afRevealPos = Math.min(total, afRevealPos + chunkSize);
     const partial = afStreamTokens.slice(0, afRevealPos).join('');
     updateAfLiveDom(partial, false);
@@ -3439,6 +3817,28 @@ function startAfReveal(chatId: string, msgIndex: number, fullText: string): void
   scheduleAfStreamTick(chatId);
 }
 
+function splitUserMessageAttachments(content: string): {body: string; attachments: string[]} {
+  const attachments: string[] = [];
+  const body = content.replace(/\n*\[(Attached images?|Attached file|Pasted text):\s*([^\]]+)\]/gi, (_, kind: string, label: string) => {
+    const clean = label.trim();
+    if (clean) attachments.push(`${kind.toLowerCase().includes('image') ? 'Image' : 'File'}: ${clean}`);
+    return '';
+  }).trim();
+  return {body: body || content, attachments};
+}
+
+function updateJumpBottomVisibility(): void {
+  const wrap = document.getElementById('af-thread-wrap');
+  const btn = document.getElementById('af-jump-bottom');
+  if (!wrap || !btn) return;
+  if (wrap.hidden) {
+    btn.hidden = true;
+    return;
+  }
+  const dist = wrap.scrollHeight - wrap.scrollTop - wrap.clientHeight;
+  btn.hidden = dist < 180;
+}
+
 function renderAfChat(): void {
   const workspace = $('#view-agentfather');
   const hero = $('#af-hero');
@@ -3452,10 +3852,11 @@ function renderAfChat(): void {
     hero.hidden = false;
     threadWrap.hidden = !showErr;
     body.innerHTML = showErr ? `<p class="error">${esc(showErr)}</p>` : '';
-    $('#af-head-controls').hidden = currentView !== 'agentfather' || window.innerWidth > 900;
     renderAfSessions();
     renderAfQuestionDock();
+    syncTopAfControls();
     syncComposerState();
+    updateJumpBottomVisibility();
     return;
   }
 
@@ -3463,43 +3864,82 @@ function renderAfChat(): void {
   workspace.classList.toggle('is-hero', !active);
   hero.hidden = active;
   threadWrap.hidden = !active;
-  $('#af-head-controls').hidden = currentView !== 'agentfather' || (!active && window.innerWidth > 900);
 
   if (active) {
     const c = afCopy();
-    const nearBottom = threadWrap.scrollHeight - threadWrap.scrollTop - threadWrap.clientHeight < 140;
+    const nearBottom = threadWrap.scrollHeight - threadWrap.scrollTop - threadWrap.clientHeight < 160;
     const msgs = visibleAfMessages(afChat);
+    const lastAssistantIdx = msgs.map((m, i) => (m.role === 'assistant' ? i : -1)).filter((i) => i >= 0).pop() ?? -1;
     const streamingNow = afRevealKey !== null && afRevealKey.startsWith(`${afChat.id}:`);
+    const copySvg = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
+    const reuseSvg = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>';
+    const retrySvg = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>';
+    const deferProps = streamingNow && afRevealDeferredProposals;
+    const anchoredProps = new Map<number, AfProposal[]>();
+    const tailProps: AfProposal[] = [];
+    if (!deferProps) {
+      for (const prop of afChat.proposals) {
+        const idx = typeof prop.after_msg_index === 'number' ? prop.after_msg_index : null;
+        if (idx !== null && idx >= 0 && idx < msgs.length) {
+          const list = anchoredProps.get(idx) ?? [];
+          list.push(prop);
+          anchoredProps.set(idx, list);
+        } else {
+          tailProps.push(prop);
+        }
+      }
+    }
     let html = msgs.map((m, i) => {
+      let piece = '';
       if (m.role === 'user') {
-        return `<div class="af-msg user"><div class="af-msg-bubble" dir="auto">${esc(m.content)}</div></div>`;
-      }
-      const isThisStreaming = afStreamMode === 'reveal' && afRevealKey === `${afChat!.id}:${i}` && afRevealFull === m.content;
-      if (isThisStreaming) {
-        const partial = afStreamTokens.slice(0, afRevealPos).join('');
-        return `<div class="af-msg assistant" data-af-streaming="1" title="${esc(c.clickFullReply)}">
-          <div class="af-md is-streaming" dir="auto">${formatStreamingChatText(partial)}</div>
+        const parsed = splitUserMessageAttachments(m.content);
+        const attHtml = parsed.attachments.length
+          ? `<div class="af-msg-atts">${parsed.attachments.map((a) => `<span class="af-msg-att-pill">${esc(a)}</span>`).join('')}</div>`
+          : '';
+        piece = `<div class="af-msg user">
+          <div class="af-msg-bubble" dir="auto">${esc(parsed.body)}${attHtml}</div>
+          <div class="af-user-actions">
+            <button type="button" class="af-msg-act" data-af-copy-idx="${i}" title="${esc(c.copy)}">${copySvg}<span>${esc(c.copy)}</span></button>
+            <button type="button" class="af-msg-act" data-af-reuse-idx="${i}" title="${esc(c.reuse)}" ${afBusy ? 'disabled' : ''}>${reuseSvg}<span>${esc(c.reuse)}</span></button>
+          </div>
         </div>`;
+      } else {
+        const isLatest = i === lastAssistantIdx && !afBusy;
+        const isThisStreaming = afStreamMode === 'reveal' && afRevealKey === `${afChat!.id}:${i}` && afRevealFull === m.content;
+        if (isThisStreaming) {
+          const partial = afStreamTokens.slice(0, afRevealPos).join('');
+          piece = `<div class="af-msg assistant is-latest" data-af-streaming="1" title="${esc(c.clickFullReply)}">
+            <div class="af-asst-head"><span class="af-asst-mark">${AF_MARK_SVG}</span><span>Agent Father</span></div>
+            <div class="af-md is-streaming" dir="auto">${formatStreamingChatText(partial)}</div>
+          </div>`;
+        } else {
+          const canRetry = isLatest && i > 0 && msgs[i - 1]?.role === 'user';
+          piece = `<div class="af-msg assistant${isLatest ? ' is-latest' : ''}">
+            <div class="af-asst-head"><span class="af-asst-mark">${AF_MARK_SVG}</span><span>Agent Father</span></div>
+            <div class="af-md" dir="auto">${formatChatText(m.content)}</div>
+            <div class="af-msg-actions">
+              <button type="button" class="af-msg-act" data-af-copy-idx="${i}" title="${esc(c.copyReply)}" aria-label="${esc(c.copyReply)}">${copySvg}<span>${esc(c.copy)}</span></button>
+              ${canRetry ? `<button type="button" class="af-msg-act" data-af-retry-idx="${i - 1}" title="${esc(c.retry)}" aria-label="${esc(c.retry)}">${retrySvg}<span>${esc(c.retry)}</span></button>` : ''}
+            </div>
+          </div>`;
+        }
       }
-      return `<div class="af-msg assistant">
-        <div class="af-md" dir="auto">${formatChatText(m.content)}</div>
-        <div class="af-msg-actions">
-          <button type="button" class="af-msg-act" data-af-copy-idx="${i}" title="${esc(c.copyReply)}" aria-label="${esc(c.copyReply)}">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-            <span>${esc(c.copy)}</span>
-          </button>
-        </div>
-      </div>`;
+      const afterHere = anchoredProps.get(i);
+      if (afterHere?.length) {
+        piece += afterHere.map(renderProposalCard).join('');
+      }
+      return piece;
     }).join('');
     if (afStreamMode === 'live' && afRevealKey === `${afChat.id}:live` && afStreamTokens.length > 0) {
       const partial = afStreamTokens.slice(0, afRevealPos).join('');
       const doneAttr = afStreamServerDone ? ` title="${esc(c.clickFullReply)}"` : '';
-      html += `<div class="af-msg assistant" data-af-streaming="1"${doneAttr}>
+      html += `<div class="af-msg assistant is-latest" data-af-streaming="1"${doneAttr}>
+        <div class="af-asst-head"><span class="af-asst-mark">${AF_MARK_SVG}</span><span>Agent Father</span></div>
         <div class="af-md is-streaming" dir="auto">${formatStreamingChatText(partial)}</div>
       </div>`;
     }
-    if (afChat.proposals.length && !(streamingNow && afRevealDeferredProposals)) {
-      html += afChat.proposals.map(renderProposalCard).join('');
+    if (tailProps.length) {
+      html += tailProps.map(renderProposalCard).join('');
     }
     if (afBusy) {
       const hideTyping = afStreamMode === 'live' && afRevealKey === `${afChat.id}:live` && afRevealPos > 0;
@@ -3507,7 +3947,7 @@ function renderAfChat(): void {
       const rawStep = afThinkingText && afThinkingText !== AF_DEFAULT_THINKING ? afThinkingText : 'Working';
       const stepLabel = afLocalizeStatusLabel(rawStep);
       html += `<div class="af-thinking-row"${hideTyping ? ' hidden' : ''} dir="${activeAfLang() === 'ar' ? 'rtl' : 'ltr'}" title="${esc(stepLabel)}" aria-label="${esc(stepLabel)}">
-        <span class="af-think-orb" aria-hidden="true"></span>
+        <span class="af-think-orb" aria-hidden="true">${AF_MARK_SVG}</span>
         <span class="af-think-label">${esc(stepLabel)}</span>
         <span class="af-think-elapsed" id="af-think-elapsed">${elapsedSec > 0 ? `${elapsedSec}s` : ''}</span>
       </div>`;
@@ -3521,10 +3961,12 @@ function renderAfChat(): void {
     body.innerHTML = html;
     renderAfSessions();
     renderAfQuestionDock();
+    syncTopAfControls();
     syncComposerState();
     if (afRevealKey === null && (nearBottom || afBusy)) {
       threadWrap.scrollTop = threadWrap.scrollHeight;
     }
+    updateJumpBottomVisibility();
     return;
   } else {
     body.innerHTML = '';
@@ -3532,7 +3974,9 @@ function renderAfChat(): void {
 
   renderAfSessions();
   renderAfQuestionDock();
+  syncTopAfControls();
   syncComposerState();
+  updateJumpBottomVisibility();
 }
 
 const AF_BLUEPRINTS: Array<{title: string; desc: string; prompt: string}> = [
@@ -3628,10 +4072,22 @@ function renderPlusPopover(): void {
   closeTopAndComposerPopovers();
   pop.innerHTML = `
     <button type="button" class="af-local-files-item" data-af-pick-files>
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/>
       </svg>
-      <span>Local files</span>
+      <span>Attach local files</span>
+    </button>
+    <button type="button" class="af-local-files-item" data-af-open-connectors>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>
+      </svg>
+      <span>Connect apps</span>
+    </button>
+    <button type="button" class="af-local-files-item" data-af-open-blueprints>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M9 18h6M10 22h4"/><path d="M12 2a7 7 0 0 0-4 12.7c.7.5 1 1.2 1 2V17h6v-.3c0-.8.3-1.5 1-2A7 7 0 0 0 12 2Z"/>
+      </svg>
+      <span>Agent blueprints</span>
     </button>
   `;
   pop.hidden = false;
@@ -4385,12 +4841,12 @@ async function deleteAfChatById(targetId: string): Promise<void> {
   renderAfChat();
 }
 
-async function sendAfMessage(text: string, images: Array<{name: string; mime_type: string; data_base64: string}> = []): Promise<void> {
+async function sendAfMessage(text: string, images: Array<{name: string; mime_type: string; data_base64: string}> = [], retry = false): Promise<void> {
   if (voiceActive) {
     await stopAndTranscribeVoice();
     text = $<HTMLTextAreaElement>('#af-input').value;
   }
-  if (!afChat || afBusy || (!text.trim() && images.length === 0)) return;
+  if (!afChat || afBusy || (!retry && !text.trim() && images.length === 0)) return;
   stopAfReveal();
   closeTopAndComposerPopovers();
   const clean = text.trim();
@@ -4406,8 +4862,16 @@ async function sendAfMessage(text: string, images: Array<{name: string; mime_typ
   afChatNotice = null;
   afChatError = null;
   const chatId = afChat.id;
-  const prevAssistantCount = visibleAfMessages(afChat).filter((m) => m.role === 'assistant').length;
-  const optimistic = [...afChat.messages, {role: 'user' as const, content: display}];
+  const prevMsgs = [...afChat.messages];
+  let optimistic = prevMsgs;
+  if (retry) {
+    if (optimistic.length && optimistic[optimistic.length - 1]?.role === 'assistant') {
+      optimistic = optimistic.slice(0, -1);
+    }
+  } else {
+    optimistic = [...optimistic, {role: 'user' as const, content: display}];
+  }
+  const prevAssistantCount = optimistic.filter((m) => m.role === 'assistant' && m.content !== AF_LEGACY_GREETING).length;
   afChat = {...afChat, messages: optimistic};
   renderAfChat();
   let newReplyToReveal: {index: number; content: string} | null = null;
@@ -4454,7 +4918,8 @@ async function sendAfMessage(text: string, images: Array<{name: string; mime_typ
   };
   let handingOffToReveal = false;
   try {
-    const bodyPayload: Record<string, unknown> = {message: clean};
+    const bodyPayload: Record<string, unknown> = {message: clean, effort: afEffort};
+    if (retry) bodyPayload.retry = true;
     if (images.length > 0) bodyPayload.images = images;
     const headers: Record<string, string> = {'Content-Type': 'application/json', Accept: 'text/event-stream'};
     if (csrfToken) headers['X-CSRF-Token'] = csrfToken;
@@ -4476,6 +4941,9 @@ async function sendAfMessage(text: string, images: Array<{name: string; mime_typ
         if (parsed?.detail) detail = parsed.detail;
       } catch {
         // Keep generic HTTP message.
+      }
+      if (res.status === 409) {
+        afChat = {...afChat!, messages: prevMsgs};
       }
       throw new Error(detail);
     }
@@ -4667,6 +5135,7 @@ async function applyAfProposal(id: string): Promise<void> {
   const tokenInput = document.querySelector<HTMLInputElement>(`input[data-prop-token="${id}"]`);
   const body = p.action_type === 'create' ? {telegram_token: tokenInput?.value ?? ''} : {};
   afApplyingProposal.add(id);
+  afProposalErrors.delete(id);
   afChatError = null;
   renderAfChat();
   try {
@@ -4678,9 +5147,10 @@ async function applyAfProposal(id: string): Promise<void> {
       ...afChat,
       proposals: afChat.proposals.map((item) => (item.id === id ? res.proposal : item)),
     };
+    afProposalErrors.delete(id);
     await refresh();
   } catch (e) {
-    afChatError = (e as Error).message;
+    afProposalErrors.set(id, (e as Error).message);
   }
   afApplyingProposal.delete(id);
   renderAfChat();
@@ -4689,6 +5159,7 @@ async function applyAfProposal(id: string): Promise<void> {
 async function rejectAfProposal(id: string): Promise<void> {
   if (!afChat || afApplyingProposal.has(id)) return;
   afApplyingProposal.add(id);
+  afProposalErrors.delete(id);
   afChatError = null;
   renderAfChat();
   try {
@@ -4698,7 +5169,7 @@ async function rejectAfProposal(id: string): Promise<void> {
       proposals: afChat.proposals.map((item) => (item.id === id ? res.proposal : item)),
     };
   } catch (e) {
-    afChatError = (e as Error).message;
+    afProposalErrors.set(id, (e as Error).message);
   }
   afApplyingProposal.delete(id);
   renderAfChat();
@@ -4904,7 +5375,7 @@ function renderSkills(): void {
       <p class="skill-desc">${esc(t.description)}</p>
       <div class="skill-badges">${runtimes}</div>
       <p class="muted small">${esc(t.how)}${missingKey ? ' Add keys in <a href="#providers" data-goto="providers">Model providers</a>.' : ''}</p>
-      ${t.risk ? `<p class="tool-risk">⚠ ${esc(t.risk)}</p>` : ''}
+      ${t.risk ? `<p class="tool-risk">Note: ${esc(t.risk)}</p>` : ''}
     </div>`;
   }).join('');
   const active = library.skills.filter((s) => s.active).length;
@@ -5102,6 +5573,12 @@ function openCmdSearch(): void {
 
 function handleSidebarChatListClick(e: Event): void {
   const el = e.target as HTMLElement;
+  const renameId = el.closest<HTMLElement>('[data-rename-chat]')?.dataset.renameChat;
+  if (renameId) {
+    e.stopPropagation();
+    openRenameChatDialog(renameId);
+    return;
+  }
   const delId = el.closest<HTMLElement>('[data-del-chat]')?.dataset.delChat;
   if (delId) {
     e.stopPropagation();
@@ -5119,11 +5596,9 @@ function handleSidebarChatListClick(e: Event): void {
 function showSidebarTooltipFor(target: HTMLElement): void {
   const text = target.dataset.tooltip?.trim();
   if (!text) return;
-  const collapsed = $('#shell').classList.contains('is-collapsed') && window.innerWidth > 900;
-  if (!collapsed) {
-    const titleSpan = target.querySelector<HTMLElement>('.side-chat-title');
-    if (!titleSpan || titleSpan.scrollWidth <= titleSpan.clientWidth + 1) return;
-  }
+  if ($('#shell').classList.contains('is-collapsed') && window.innerWidth > 900) return;
+  const titleSpan = target.querySelector<HTMLElement>('.side-chat-title');
+  if (titleSpan && titleSpan.scrollWidth <= titleSpan.clientWidth + 1) return;
   const tip = $('#sidebar-tooltip');
   tip.textContent = text;
   tip.hidden = false;
@@ -5185,10 +5660,7 @@ $('#sidebar-toggle').addEventListener('click', () => {
   }
   setSidebarCollapsed(!shell.classList.contains('is-collapsed'));
 });
-$('#sidebar-expand-foot').addEventListener('click', () => {
-  const shell = $('#shell');
-  setSidebarCollapsed(!shell.classList.contains('is-collapsed'));
-});
+$('#sidebar-open-btn').addEventListener('click', () => setSidebarCollapsed(false));
 $('#mobile-menu-btn').addEventListener('click', () => setMobileSidebarOpen(true));
 $('#sidebar-scrim').addEventListener('click', () => setMobileSidebarOpen(false));
 $('#brand-link').addEventListener('click', (e) => {
@@ -5199,21 +5671,155 @@ $('#side-new-chat').addEventListener('click', () => {
   setMobileSidebarOpen(false);
   smartNewChat();
 });
-$('#af-chat-list').addEventListener('click', handleSidebarChatListClick);
-$('#rail-pop-chat-list').addEventListener('click', handleSidebarChatListClick);
-$('#rail-pop-new-chat').addEventListener('click', () => {
-  closeSidebarPopovers();
-  smartNewChat();
+$('#af-top-new-btn').addEventListener('click', () => smartNewChat());
+$('#af-export-btn').addEventListener('click', () => exportAfChatMarkdown());
+$('#af-active-title-btn').addEventListener('click', () => {
+  if (afChat?.id) openRenameChatDialog(afChat.id);
 });
-$('#side-chats-rail-btn').addEventListener('click', (e) => {
-  e.stopPropagation();
-  const pop = $('#rail-chats-popover');
-  const willOpen = pop.hidden;
-  closeSidebarPopovers();
+$('#af-pending-prop-btn').addEventListener('click', () => {
+  const card = document.querySelector<HTMLElement>('.af-proposal-card.pending');
+  if (!card) return;
+  card.scrollIntoView({behavior: 'smooth', block: 'center'});
+  card.classList.add('is-highlight');
+  window.setTimeout(() => card.classList.remove('is-highlight'), 1800);
+});
+$('#af-chat-list').addEventListener('click', handleSidebarChatListClick);
+$('#side-chats-toggle').addEventListener('click', () => {
+  const btn = $('#side-chats-toggle');
+  const body = $('#side-chats-body');
+  const open = btn.getAttribute('aria-expanded') !== 'false';
+  btn.setAttribute('aria-expanded', open ? 'false' : 'true');
+  body.hidden = open;
+});
+$('#side-chats-filter-btn').addEventListener('click', () => {
+  const btn = $('#side-chats-filter-btn');
+  const bar = $('#side-chats-filter-bar');
+  const willOpen = bar.hidden;
+  bar.hidden = !willOpen;
+  btn.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+  btn.classList.toggle('is-active', willOpen);
   if (willOpen) {
-    positionSidebarPopover(pop, $('#side-chats-rail-btn'), false);
-    $('#side-chats-rail-btn').setAttribute('aria-expanded', 'true');
+    $<HTMLInputElement>('#side-chats-search').focus();
+  } else {
+    chatFilterQuery = '';
+    chatFilterChannel = 'all';
+    $<HTMLInputElement>('#side-chats-search').value = '';
+    document.querySelectorAll<HTMLElement>('[data-chat-chan]').forEach((b) => b.classList.toggle('is-active', b.dataset.chatChan === 'all'));
+    renderAfSessions();
   }
+});
+$('#side-chats-search').addEventListener('input', (e) => {
+  chatFilterQuery = (e.target as HTMLInputElement).value;
+  renderAfSessions();
+});
+document.querySelectorAll<HTMLButtonElement>('[data-chat-chan]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    chatFilterChannel = (btn.dataset.chatChan as 'all' | 'web' | 'telegram') || 'all';
+    document.querySelectorAll<HTMLElement>('[data-chat-chan]').forEach((b) => b.classList.toggle('is-active', b === btn));
+    renderAfSessions();
+  });
+});
+$('#side-chats-more').addEventListener('click', () => {
+  chatShowAll = !chatShowAll;
+  renderAfSessions();
+});
+$('#rename-chat-cancel').addEventListener('click', () => {
+  renamingChatId = null;
+  $<HTMLDialogElement>('#rename-chat-dlg').close();
+});
+$('#rename-chat-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  if (!renamingChatId) return;
+  const title = $<HTMLInputElement>('#rename-chat-input').value.trim();
+  const errEl = $('#rename-chat-err');
+  if (!title) {
+    errEl.textContent = 'Enter a conversation title.';
+    errEl.hidden = false;
+    return;
+  }
+  const saveBtn = $<HTMLButtonElement>('#rename-chat-save');
+  saveBtn.disabled = true;
+  errEl.hidden = true;
+  try {
+    const updated = await api<AfChat>(`/agent-father/chats/${renamingChatId}`, {method: 'PATCH', body: {title}});
+    if (afChat && afChat.id === updated.id) {
+      setAfChat(updated);
+    } else if (afChat?.sessions) {
+      afChat = {
+        ...afChat,
+        sessions: afChat.sessions.map((s) => (s.id === updated.id ? {...s, title: updated.title} : s)),
+      };
+    }
+    renamingChatId = null;
+    $<HTMLDialogElement>('#rename-chat-dlg').close();
+    renderAfSessions();
+    syncTopAfControls();
+  } catch (err) {
+    errEl.textContent = (err as Error).message;
+    errEl.hidden = false;
+  } finally {
+    saveBtn.disabled = false;
+  }
+});
+
+// Reasoning effort selector (Low / Medium / High)
+function openEffortPopover(focusCurrent = false): void {
+  const pop = $('#af-effort-popover');
+  const btn = $('#af-effort-btn');
+  closeTopAndComposerPopovers();
+  syncAfEffortUi();
+  pop.hidden = false;
+  btn.setAttribute('aria-expanded', 'true');
+  if (focusCurrent) {
+    const active = pop.querySelector<HTMLButtonElement>('.af-effort-item.is-selected') ?? pop.querySelector<HTMLButtonElement>('.af-effort-item');
+    active?.focus();
+  }
+}
+$('#af-effort-btn').addEventListener('click', (e) => {
+  e.stopPropagation();
+  const pop = $('#af-effort-popover');
+  if (pop.hidden) {
+    openEffortPopover(false);
+  } else {
+    pop.hidden = true;
+    $('#af-effort-btn').setAttribute('aria-expanded', 'false');
+  }
+});
+$('#af-effort-btn').addEventListener('keydown', (e) => {
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault();
+    openEffortPopover(true);
+  }
+});
+$('#af-effort-popover').addEventListener('click', (e) => {
+  const item = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-af-effort]');
+  const val = item?.dataset.afEffort as AfEffort | undefined;
+  if (!val || !(val in AF_EFFORT_LABELS)) return;
+  setAfEffort(val);
+  $('#af-effort-popover').hidden = true;
+  $('#af-effort-btn').setAttribute('aria-expanded', 'false');
+  $('#af-effort-btn').focus();
+});
+$('#af-effort-popover').addEventListener('keydown', (e) => {
+  const items = [...document.querySelectorAll<HTMLButtonElement>('#af-effort-popover .af-effort-item')];
+  const cur = items.indexOf(document.activeElement as HTMLButtonElement);
+  if (e.key === 'ArrowDown') {
+    e.preventDefault();
+    items[(cur + 1) % items.length]?.focus();
+  } else if (e.key === 'ArrowUp') {
+    e.preventDefault();
+    items[(cur - 1 + items.length) % items.length]?.focus();
+  } else if (e.key === 'Escape') {
+    e.preventDefault();
+    $('#af-effort-popover').hidden = true;
+    $('#af-effort-btn').setAttribute('aria-expanded', 'false');
+    $('#af-effort-btn').focus();
+  }
+});
+$('#af-thread-wrap').addEventListener('scroll', () => updateJumpBottomVisibility(), {passive: true});
+$('#af-jump-bottom').addEventListener('click', () => {
+  const wrap = $('#af-thread-wrap');
+  wrap.scrollTo({top: wrap.scrollHeight, behavior: 'smooth'});
 });
 
 function toggleAccountPopover(anchor: HTMLElement): void {
@@ -5223,17 +5829,12 @@ function toggleAccountPopover(anchor: HTMLElement): void {
   if (willOpen) {
     positionSidebarPopover(pop, anchor, true);
     $('#account-menu-btn').setAttribute('aria-expanded', 'true');
-    $('#foot-settings-btn').setAttribute('aria-expanded', 'true');
   }
 }
 
 $('#account-menu-btn').addEventListener('click', (e) => {
   e.stopPropagation();
   toggleAccountPopover($('#account-menu-btn'));
-});
-$('#foot-settings-btn').addEventListener('click', (e) => {
-  e.stopPropagation();
-  toggleAccountPopover($('#foot-settings-btn'));
 });
 $('#acc-company').addEventListener('click', () => {
   closeSidebarPopovers();
@@ -5504,9 +6105,6 @@ $('#af-wa-slot').addEventListener('click', (e) => {
   else if (el.id === 'af-wa-disconnect') void disconnectAfWhatsapp();
 });
 
-$('#af-session-select').addEventListener('change', (e) => {
-  void switchAfChat((e.target as HTMLSelectElement).value);
-});
 $('#af-question-dock').addEventListener('click', (e) => {
   const el = e.target as HTMLElement;
   const tabIdx = el.closest<HTMLElement>('[data-q-tab]')?.dataset.qTab;
@@ -5596,7 +6194,7 @@ $('#af-starter-grid').addEventListener('click', (e) => {
     return;
   }
   tray.hidden = true;
-  document.querySelectorAll('.af-starter-card.is-open').forEach((c) => c.classList.remove('is-open'));
+  document.querySelectorAll('.af-starter-pill.is-open').forEach((c) => c.classList.remove('is-open'));
   if (kind === 'create') {
     setComposerText('Design a new AI agent for our company: ', true);
   } else if (kind === 'skills') {
@@ -5625,13 +6223,31 @@ $('#af-plus-btn').addEventListener('click', (e) => {
   if (wasHidden) renderPlusPopover();
 });
 $('#af-plus-popover').addEventListener('click', (e) => {
-  const pick = (e.target as HTMLElement).closest('[data-af-pick-files]');
-  if (!pick) return;
-  $('#af-plus-popover').hidden = true;
-  const fi = document.getElementById('af-file-input') as HTMLInputElement | null;
-  if (fi) {
-    fi.value = '';
-    fi.click();
+  const target = e.target as HTMLElement;
+  if (target.closest('[data-af-pick-files]')) {
+    $('#af-plus-popover').hidden = true;
+    const fi = document.getElementById('af-file-input') as HTMLInputElement | null;
+    if (fi) {
+      fi.value = '';
+      fi.click();
+    }
+    return;
+  }
+  if (target.closest('[data-af-open-connectors]')) {
+    $('#af-plus-popover').hidden = true;
+    openConnectPopover();
+    return;
+  }
+  if (target.closest('[data-af-open-blueprints]')) {
+    $('#af-plus-popover').hidden = true;
+    const tray = $('#af-blueprints-tray');
+    if (afChat && afChatHasActivity(afChat)) {
+      setComposerText('Show me 4 practical agent blueprints tailored to our company and let me pick one.', true);
+    } else {
+      renderBlueprintsTray();
+      tray.hidden = false;
+      document.querySelector('[data-starter="more"]')?.classList.add('is-open');
+    }
   }
 });
 document.getElementById('af-file-input')?.addEventListener('change', (e) => {
@@ -5678,13 +6294,6 @@ if (afComposerShell) {
   });
 }
 
-$('#af-connect-btn').addEventListener('click', (e) => {
-  e.stopPropagation();
-  const pop = $('#af-connect-popover');
-  const wasHidden = pop.hidden;
-  closeTopAndComposerPopovers();
-  if (wasHidden) openConnectPopover();
-});
 $('#af-connect-search').addEventListener('input', (e) => {
   connectSearchQuery = (e.target as HTMLInputElement).value;
   renderConnectPopover(true);
@@ -5946,6 +6555,40 @@ $('#af-input').addEventListener('keydown', (e) => {
 });
 $('#af-chat-body').addEventListener('click', (e) => {
   const el = e.target as HTMLElement;
+  const codeCopyBtn = el.closest<HTMLButtonElement>('.af-code-copy');
+  if (codeCopyBtn) {
+    const codeText = codeCopyBtn.closest('.af-code-block')?.querySelector('pre code')?.textContent ?? '';
+    if (codeText) {
+      void copyTextSafe(codeText).then((ok) => {
+        if (!ok) return;
+        codeCopyBtn.textContent = afCopy().copied;
+        codeCopyBtn.classList.add('is-copied');
+        window.setTimeout(() => {
+          codeCopyBtn.textContent = afCopy().copy;
+          codeCopyBtn.classList.remove('is-copied');
+        }, 1400);
+      });
+    }
+    return;
+  }
+  const reuseBtn = el.closest<HTMLButtonElement>('[data-af-reuse-idx]');
+  if (reuseBtn && afChat) {
+    const idx = Number(reuseBtn.dataset.afReuseIdx);
+    const msg = visibleAfMessages(afChat)[idx];
+    if (msg) {
+      setComposerText(splitUserMessageAttachments(msg.content).body, true);
+    }
+    return;
+  }
+  const retryBtn = el.closest<HTMLButtonElement>('[data-af-retry-idx]');
+  if (retryBtn && afChat && !afBusy) {
+    const idx = Number(retryBtn.dataset.afRetryIdx);
+    const msg = visibleAfMessages(afChat)[idx];
+    if (msg && msg.role === 'user') {
+      void sendAfMessage(splitUserMessageAttachments(msg.content).body, [], true);
+    }
+    return;
+  }
   const copyBtn = el.closest<HTMLButtonElement>('[data-af-copy-idx]');
   if (copyBtn && afChat) {
     const idx = Number(copyBtn.dataset.afCopyIdx);
@@ -5993,6 +6636,15 @@ $('#af-chat-body').addEventListener('click', (e) => {
     } else if (prop) {
       afEditingProposal = editManualId;
       renderAfChat();
+      if (prop.action_type === 'edit' && prop.agent_id && !afEditAgentDetails.has(prop.agent_id)) {
+        const aid = prop.agent_id;
+        void api<AgentConfig & {id: string}>(`/agents/${encodeURIComponent(aid)}`)
+          .then((detail) => {
+            afEditAgentDetails.set(aid, detail);
+            if (afEditingProposal === editManualId) renderAfChat();
+          })
+          .catch(() => undefined);
+      }
     }
     return;
   }
@@ -6021,6 +6673,18 @@ $('#af-chat-body').addEventListener('click', (e) => {
   }
 });
 
+$('#af-chat-body').addEventListener('input', (e) => {
+  const ta = e.target as HTMLElement;
+  if (ta instanceof HTMLTextAreaElement && ta.name === 'instructions') {
+    const counter = ta.closest('label')?.querySelector<HTMLElement>('[data-inst-counter]');
+    if (counter) {
+      const len = ta.value.length;
+      counter.textContent = `${len.toLocaleString()} / 4,000`;
+      counter.classList.toggle('is-near', len > 3600);
+    }
+  }
+});
+
 $('#af-chat-body').addEventListener('submit', (e) => {
   const form = (e.target as HTMLElement).closest<HTMLFormElement>('[data-prop-edit-form]');
   if (!form || !afChat) return;
@@ -6028,13 +6692,22 @@ $('#af-chat-body').addEventListener('submit', (e) => {
   const id = form.dataset.propEditForm ?? '';
   if (!id || afApplyingProposal.has(id)) return;
   const data = new FormData(form);
-  const body = {
-    name: String(data.get('name') ?? '').trim(),
-    job: String(data.get('job') ?? '').trim(),
-    instructions: String(data.get('instructions') ?? '').trim(),
-    prohibited_tasks: String(data.get('prohibited_tasks') ?? ''),
-  };
+  const isCreateForm = form.dataset.propEditType === 'create';
+  const nameVal = String(data.get('name') ?? '').trim();
+  const jobVal = String(data.get('job') ?? '').trim();
+  const instVal = String(data.get('instructions') ?? '').trim();
+  const redVal = String(data.get('prohibited_tasks') ?? '');
+  const allowedVal = String(data.get('allowed_users') ?? '').trim();
+  const modelVal = String(data.get('model') ?? '').trim();
+  const body: Record<string, unknown> = {};
+  if (isCreateForm || nameVal) body.name = nameVal;
+  if (isCreateForm || jobVal) body.job = jobVal;
+  if (isCreateForm || instVal) body.instructions = instVal;
+  if (isCreateForm || redVal.trim()) body.prohibited_tasks = redVal;
+  if (isCreateForm || allowedVal) body.allowed_users = allowedVal;
+  if (modelVal) body.model = modelVal;
   afApplyingProposal.add(id);
+  afProposalErrors.delete(id);
   afChatError = null;
   renderAfChat();
   void api<{proposal: AfProposal}>(`/agent-father/proposals/${encodeURIComponent(id)}`, {method: 'PATCH', body})
@@ -6043,8 +6716,9 @@ $('#af-chat-body').addEventListener('submit', (e) => {
         afChat = {...afChat, proposals: afChat.proposals.map((item) => (item.id === id ? res.proposal : item))};
       }
       afEditingProposal = null;
+      afProposalErrors.delete(id);
     })
-    .catch((err) => { afChatError = (err as Error).message; })
+    .catch((err) => { afProposalErrors.set(id, (err as Error).message); })
     .finally(() => { afApplyingProposal.delete(id); renderAfChat(); });
 });
 
@@ -6108,7 +6782,6 @@ $('#edit-dlg-body').addEventListener('change', (e) => {
 });
 
 $('#close').addEventListener('click', closeSide);
-$('#logout').addEventListener('click', requestSignOut);
 $('#confirm-logout-cancel').addEventListener('click', () => $<HTMLDialogElement>('#confirm-logout').close());
 $('#confirm-logout-ok').addEventListener('click', async () => {
   const okBtn = $<HTMLButtonElement>('#confirm-logout-ok');
@@ -6154,8 +6827,10 @@ document.addEventListener('click', (e) => {
     $('#af-slash-menu').hidden = true;
     $('#af-plus-popover').hidden = true;
     $('#af-connect-popover').hidden = true;
+    $('#af-effort-popover').hidden = true;
+    $('#af-effort-btn').setAttribute('aria-expanded', 'false');
   }
-  if (!target.closest('#rail-chats-popover') && !target.closest('#account-popover') && !target.closest('#sidebar')) {
+  if (!target.closest('#account-popover') && !target.closest('#sidebar')) {
     closeSidebarPopovers();
   }
 });
@@ -6163,6 +6838,11 @@ document.addEventListener('keydown', (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
     e.preventDefault();
     openCmdSearch();
+    return;
+  }
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'b' && window.innerWidth > 900) {
+    e.preventDefault();
+    setSidebarCollapsed(!$('#shell').classList.contains('is-collapsed'));
     return;
   }
   if (e.key === 'Escape') {
@@ -6778,7 +7458,7 @@ function renderKnCircles(): void {
         <h3>${esc(c.name)}</h3>
         ${d.can_manage_circles ? `<button class="btn small" type="button" data-kn-edit="${esc(c.id)}">Edit</button>` : ''}
       </header>
-      <p class="kn-mode">${c.pool ? '🔄 Members share their own files with each other' : '📌 Members share only the files below'}</p>
+      <p class="kn-mode">${c.pool ? 'Members share their own files with each other' : 'Members share only the files below'}</p>
       <div class="kn-members">${c.agents.length
         ? c.agents.map((a) => `<span class="kn-chip" data-kn-focus="${esc(a.id)}">${esc(a.name)}</span>`).join('')
         : '<span class="muted small">No agent in this circle yet.</span>'}</div>
@@ -7098,7 +7778,7 @@ function renderKnCircleForm(): void {
     <label class="tog team-invite-tog"><input type="checkbox" name="memory" ${c ? (c.memory ? 'checked' : '') : 'checked'}>
       <span>🧠 Shared memory <small class="muted">(what one member learns in its conversations, the others know too: shared live, no restart)</small></span></label>
     ${c ? `<label class="tog team-invite-tog"><input type="checkbox" name="live" ${c.live !== false ? 'checked' : ''}>
-      <span>🔴 Live <small class="muted">(keeps learning from conversations; off: only the facts and files already in the circle)</small></span></label>` : ''}
+      <span>Live <small class="muted">(keeps learning from conversations; off: only the facts and files already in the circle)</small></span></label>` : ''}
     <fieldset class="kn-scope"><legend>What the shared memory keeps</legend>
       <label><input type="radio" name="memory_personal" value="no" ${c?.memory_personal ? '' : 'checked'}>
         <span><b>Business knowledge only</b><small>Prices, offers, hours, procedures, what the team decides. For agents that talk to customers: nothing a person says about themselves is shared.</small></span></label>
@@ -7161,7 +7841,7 @@ async function knShowDoc(id: string): Promise<void> {
     const polishBtn = $<HTMLButtonElement>('#kn-doc-polish');
     polishBtn.hidden = !knDocPreview.canPolish;
     polishBtn.disabled = false;
-    polishBtn.textContent = '✨ Polish with AI';
+    polishBtn.textContent = 'Polish with AI';
     $<HTMLDialogElement>('#kn-doc-dialog').showModal();
   } catch (e) {
     showKnError((e as Error).message);
@@ -7195,13 +7875,13 @@ $('#kn-doc-polish')?.addEventListener('click', () => {
       target.content = res.doc.content;
       $('#kn-doc-body').textContent = res.doc.content;
       $('#kn-doc-meta').textContent = `${res.doc.filename || 'Note'} → ${target.filename} · ${knChars(res.doc.chars)} · ${formatDocMeta(res.doc)}${res.truncated ? ' · (first 28k chars polished)' : ''}`;
-      btn.textContent = '✨ Polished';
+      btn.textContent = 'Polished';
       if (target.kind === 'knowledge') void loadKnowledge();
       else if (target.runId) void ftRefreshOverview().then(() => renderFineTuning());
     })
     .catch((e) => {
       btn.disabled = false;
-      btn.textContent = '✨ Polish with AI';
+      btn.textContent = 'Polish with AI';
       $('#kn-doc-meta').textContent = `AI polish failed: ${(e as Error).message}`;
     });
 });
@@ -7877,7 +8557,7 @@ function ftTruncationBanner(summary: FtSummary): string {
   if (dropped > 0) parts.push(`${dropped} unique chunk${dropped === 1 ? '' : 's'} exceeded the ${summary.chunks ?? 120}-chunk index limit and were skipped`);
   if (rtDropped > 0) parts.push(`${rtDropped} chunk${rtDropped === 1 ? '' : 's'} could not fit in the runtime package`);
   if (docsTrunc > 0) parts.push(`${docsTrunc} document${docsTrunc === 1 ? '' : 's'} exceeded the ${knChars(summary.budget_chars ?? 18000)} prompt budget and were shortened`);
-  return `<p class="ft-warn-banner">⚠️ <b>Partial ingestion:</b> ${esc(parts.join(' · '))}. Split or trim very large files for full coverage.</p>`;
+  return `<p class="ft-warn-banner"><b>Partial ingestion:</b> ${esc(parts.join(' · '))}. Split or trim very large files for full coverage.</p>`;
 }
 
 function ftStepsHtml(run: FtRun): string {
@@ -8393,7 +9073,7 @@ async function ftPreviewDoc(runId: string, docId: string): Promise<void> {
     const polishBtn = $<HTMLButtonElement>('#kn-doc-polish');
     polishBtn.hidden = !editable;
     polishBtn.disabled = false;
-    polishBtn.textContent = '✨ Polish with AI';
+    polishBtn.textContent = 'Polish with AI';
     $<HTMLDialogElement>('#kn-doc-dialog').showModal();
   } catch (e) {
     showFtError((e as Error).message);
@@ -8646,9 +9326,14 @@ void (async () => {
     if (localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === '1' && window.innerWidth > 900) {
       setSidebarCollapsed(true);
     }
+    const savedEffort = localStorage.getItem(AF_EFFORT_KEY);
+    if (savedEffort === 'low' || savedEffort === 'medium' || savedEffort === 'high') {
+      afEffort = savedEffort;
+    }
   } catch {
     // Ignore storage restrictions.
   }
+  syncAfEffortUi();
 
   const initialHash = location.hash;
   if (initialHash === '#agents' || initialHash === '#company' || initialHash === '#skills' || initialHash === '#providers' || initialHash === '#team' || initialHash === '#knowledge' || initialHash === '#fine-tuning') {
@@ -8668,6 +9353,7 @@ void (async () => {
     csrfToken = me.csrf_token ?? '';
     company = me.company ?? null;
     userEmail = me.email ?? '';
+    userDisplayName = me.name ?? '';
     renderSidebarUser();
   } catch (err) {
     backendNotice = (err as Error).message;
