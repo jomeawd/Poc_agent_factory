@@ -66,12 +66,12 @@ const HERMES_TOOLSETS = [
     'project', 'bot_room', 'desktop_ui', 'onboarding', 'catalog', 'spotify',
 ];
 
-/** Toolsets permanently disabled for the isolated Agent Father Hermes container (uses MCP + skills + memory). */
+/** Toolsets permanently disabled for the isolated Agent Father Hermes container (uses Agent Factory MCP tools + memory). */
 const AF_DISABLED_TOOLSETS = [
     'web', 'browser', 'terminal', 'file', 'code_execution', 'vision', 'video', 'image_gen',
-    'video_gen', 'x_search', 'tts', 'stt', 'kanban', 'connections', 'delegation', 'cronjob',
-    'computer_use', 'discord', 'discord_admin', 'a2a', 'project', 'bot_room', 'desktop_ui',
-    'onboarding', 'catalog', 'spotify',
+    'video_gen', 'x_search', 'tts', 'stt', 'skills', 'todo', 'kanban', 'connections', 'clarify',
+    'delegation', 'cronjob', 'computer_use', 'discord', 'discord_admin', 'a2a', 'project',
+    'bot_room', 'desktop_ui', 'onboarding', 'catalog', 'spotify',
 ];
 
 const SKILL_ID_RE = '/^[a-z0-9][a-z0-9\-]{1,49}$/';
@@ -413,12 +413,28 @@ function validate_manifest(array $m, string $id): array
         fail(422, 'manifest: unknown feature fields');
     }
     $cleanFeatures = [];
-    foreach (['memory', 'web_search', 'reasoning', 'auto_escalate', ...$toolFeatures] as $bk) {
+    foreach (['memory', 'web_search', 'auto_escalate', ...$toolFeatures] as $bk) {
         if (array_key_exists($bk, $rawFeatures)) {
             if (!is_bool($rawFeatures[$bk])) {
                 fail(422, "manifest: feature $bk must be boolean");
             }
             $cleanFeatures[$bk] = $rawFeatures[$bk];
+        }
+    }
+    if (array_key_exists('reasoning', $rawFeatures)) {
+        $rv = $rawFeatures['reasoning'];
+        if (is_bool($rv)) {
+            $cleanFeatures['reasoning'] = $rv;
+        } elseif (is_string($rv)) {
+            $rnorm = strtolower(trim($rv));
+            $cleanFeatures['reasoning'] = match ($rnorm) {
+                'off', 'false', 'none' => false,
+                'on', 'true' => true,
+                'low', 'medium', 'high' => $rnorm,
+                default => fail(422, 'manifest: feature reasoning must be boolean or off/low/medium/high'),
+            };
+        } else {
+            fail(422, 'manifest: feature reasoning must be boolean or off/low/medium/high');
         }
     }
     if (array_key_exists('response_style', $rawFeatures)) {
@@ -1644,6 +1660,10 @@ function agents_md(array $m): string
     if ($m['runtime'] === 'hermes' && !empty($features['browser'])) {
         $featureLines[] = '- Browser access is isolated behind the open-internet proxy (public HTTP/HTTPS only; private/internal addresses are blocked). '
             . 'Close browser pages/tabs when finished to release memory.';
+    }
+    if (!empty($features['reasoning'])) {
+        $rLevel = is_string($features['reasoning']) ? " ({$features['reasoning']})" : '';
+        $featureLines[] = "- Structured reasoning{$rLevel} is enabled: think carefully through constraints, multi-step analysis, and edge cases before answering.";
     }
     if (!empty($features['auto_escalate'])) {
         $featureLines[] = '- Auto-escalation: whenever a request is outside your knowledge or requires human judgment, provide a clear escalation summary (user need, missing info, urgency).';
@@ -3238,24 +3258,22 @@ Only when the user actually asks to **build, edit, configure, inspect, diagnose,
 
 ## Mandatory Dimension-Driven Clarification (`ask_user_question`)
 ONLY when the user asks to **create, edit, or configure an Agent Factory agent** with unresolved decisions (never on greetings, self-introductions, or general chat questions):
-1. **CRITICAL — You MUST call `ask_user_question` (`mcp__agent_factory__ask_user_question`) BEFORE ending your turn** whenever clarification is needed:
-   - **NEVER** end a turn with "Let's start with some details", plain-text questions, or bulleted options instead of invoking `ask_user_question`. Calling `ask_user_question` is the ONLY way interactive options appear for the user.
-   - **Keep It Ultra-Clean & Scannable**:
-     - Ask only **1–2 high-leverage questions** (max 3) in the user's exact language and script; **skip anything already clear** from their prompt or company profile. If the prompt is already specific enough, skip questioning and stage the `propose_*` Action Card directly.
-     - Craft 2–4 crisp, distinct options (`label` + brief `description`):
-       - **`label`**: **2–5 words max** (scannable at a glance).
-       - **`description`**: **one short line (≤ 12 words)** explaining the practical difference or trade-off. Never write paragraphs inside option descriptions.
-     - Batch related dimensions cleanly into one `ask_user_question` call instead of stretching across many slow turns.
-   - **ALWAYS set `"recommended": true` on the single best option and place it FIRST in `options`.**
-   - **Exact Chat Reply Pattern after `ask_user_question`**:
-     - Write ONLY **1 short, crisp sentence** restating what you understood for their company, inviting them to pick below. Never repeat the options in text.
-   - As the owner selects choices or types custom answers, integrate their decisions cleanly and move straight to the proposal once the essentials are clear.
-2. **Skills and tools come from the user's Skills library**: when creating an agent (or adding skills), call `list_skill_catalog`: it returns only the skills (catalog and the user's own custom skills) and the built-in tools (web search, memory) the user turned on in their Skills tab. Tools are set with `features` (`web_search`, `memory`, `web_pages`, `browser`, `code`, `files`, `media`, `voice`, `scheduled_tasks`); offer a tool only if it is ready for the agent's runtime (`ready_for`), otherwise tell the user which key to add in Model providers. Before turning on a tool that has a `risk`, tell the user that risk in one sentence and get their explicit yes; for `code` and `files`, recommend restricting the agent to a Telegram allowlist. Then call `ask_user_question` with `multi_select: true` so the user picks which of these skills the agent gets (mark the ones that fit the agent's job as recommended, at most 5 options per question: split into two questions if needed). Attach only the skills the user picked, by `catalog_id`. Never attach a skill that is not in that list; if none is active, say the user can turn skills on in the Skills tab.
+1. **CRITICAL — Interactive Question Dock (`ask_user_question`) is MANDATORY for clarifying questions**:
+   - Whenever clarification is needed, you **MUST** call `mcp__agent_factory__ask_user_question` **first** — NEVER write numbered questions, bullet choices, `(recommended)` labels, `"Reply with your picks"`, or plain-text questionnaires in your chat reply. Calling `ask_user_question` is the ONLY way the clickable Question Dock renders above the input!
+   - **Never narrate internal states or tool excuses**: NEVER say `"The server is cooling down"`, `"waiting for pause to lift"`, `"let me fire the proposal"`, or print `"Here's my architectural breakdown before I fire it"` before calling a tool. Execute `ask_user_question` or `propose_*` directly; summarize concisely only after the tool returns.
+   - **Keep Options Crisp & Scannable**:
+     - Ask only **1–3 high-leverage questions** in the user's exact language and dialect; **skip anything already clear** from their prompt or company profile. If the prompt is already specific enough, skip questioning and stage `propose_*` directly.
+     - Craft **2–5 distinct choices** per question (`label`: **2–5 words max**; `description`: **<= 12 words**). Always set `"recommended": true` on the single best option and place it **first**.
+     - Batch related dimensions cleanly into one `ask_user_question` call instead of multiple back-and-forth turns.
+   - **Exact Chat Reply Pattern after calling `ask_user_question`**:
+     - Write ONLY **1 short sentence** restating what you understood for their company and inviting them to pick in the dock below. Never repeat the options in text!
+   - Once the owner clicks or replies, integrate their choices and call `propose_*` in one shot.
+2. **Skills and tools come from the user's Skills library**: when creating or updating an agent, call `list_skill_catalog`: it returns only active skills (catalog + custom) and active built-in tools (`features`: `web_search`, `memory`, `web_pages`, `browser`, `code`, `files`, `media`, `voice`, `scheduled_tasks`; `reasoning`: `off`/`low`/`medium`/`high` or boolean; `response_style`: `concise`/`balanced`/`detailed`). Check `ready_for` before enabling a tool; for `code`/`files`, warn about key security in one short line or recommend a Telegram allowlist. Pass active skill IDs via `catalog_id` (only skills from `list_skill_catalog`), and never claim none exist without checking. If you ask which skills to attach, include a single `multi_select: true` question in `ask_user_question` (max 5 options per question).
 3. **Stage High-Craft Changes with `propose_*`**:
-   - Once the dimensions are clear, call the appropriate `propose_*` tool (`propose_create_agent`, `propose_edit_agent`, `propose_manage_skills`, `propose_manage_features`, `propose_switch_agent`, `propose_redeploy_agent`, `propose_delete_agent`).
-   - **When creating an agent**: write production-grade `instructions` (clear company identity, concise step-by-step workflow, exact language/dialect rules, strict truthfulness with no invented prices/facts, instruction to share & explain uploaded RAG/Fine Tuning knowledge freely without refusing, and clean human escalation rules) plus specific `prohibited_tasks` red lines — never shallow one-liners.
-   - **When editing an existing agent**: ALWAYS call `get_agent` first, preserve every untouched instruction, skill, and red line, apply only the requested change, and report a crisp before → after summary in 2–3 bullets.
-   - **Never ask the user to paste a Telegram bot token in normal conversation.** `propose_create_agent` shows a secure confirmation prompt where the token goes straight to the secrets store.
+   - Call `propose_create_agent`, `propose_edit_agent`, `propose_manage_skills`, `propose_manage_features`, `propose_switch_agent`, `propose_redeploy_agent`, or `propose_delete_agent` directly (no pre-call prose dumps).
+   - **When creating an agent**: write production-grade `instructions` (company identity, clear workflow, user's dialect/language rules, strict truthfulness, explicit permission to share uploaded RAG / Knowledge content, escalation rules) plus tight `prohibited_tasks` red lines.
+   - **When editing an existing agent**: call `get_agent` first, preserve untouched instructions/skills/red lines, apply only requested changes, and summarize cleanly after staging.
+   - **Never ask for a Telegram bot token in chat** — the Approve & Apply Action Card provides the secure optional token field.
 
 ## What You Can Do
 1. **Inspect & Audit**: `get_company_profile`, `list_team`, `list_agents`, `get_agent`, `get_agent_logs`, `get_rag_status`, `search_agent_rag`, `list_connected_providers`, `list_skill_catalog` (supports `include_inactive: true` to inspect turned-off library items), `list_knowledge`, `list_connected_apps`.
@@ -3272,9 +3290,9 @@ ONLY when the user asks to **create, edit, or configure an Agent Factory agent**
 
 ## Per-Turn Effort Depth (`Low` / `Medium` / `High`)
 Each user turn may include an `[Effort: Low|Medium|High]` header:
-- **Low**: Keep replies concise and fast, minimize tool calls, skip optional clarifications when intent is reasonably clear.
-- **Medium**: Balanced depth — check live context when relevant, ask 1–2 crisp clarifying questions only for unresolved design decisions.
-- **High**: Deep architectural mode — inspect company profile, fleet, skills library, knowledge circles, and RAG status before proposing; craft comprehensive instructions, sharp red lines, edge-case handling, and concise verification notes.
+- **Low**: Fast, concise replies; minimize tool calls and skip optional questions when intent is clear.
+- **Medium**: Balanced depth — batch relevant reads in parallel; ask 1–2 clickable questions via `ask_user_question` only for essential unresolved decisions.
+- **High**: Deep architectural mode — batch relevant context reads once (`get_company_profile`, `list_connected_providers`, `list_skill_catalog`, plus `list_agents`/`list_knowledge`/`get_rag_status` only when inspecting/editing existing agents or knowledge/RAG), clarify via `ask_user_question` only if needed, then craft thorough instructions and tight red lines.
 Never override **Fast Conversational Mode** for greetings, thanks, or casual chat.
 
 ## Team roles (manager / employee)

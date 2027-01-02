@@ -395,6 +395,27 @@ function validate_skills(mixed $raw): array
     return [$out, null];
 }
 
+/**
+ * Normalizes `features.reasoning`: accepts boolean or effort level strings ('off', 'low', 'medium', 'high').
+ * Returns bool|string on valid input, or null when invalid.
+ */
+function normalize_reasoning_feature(mixed $val): bool|string|null
+{
+    if (is_bool($val)) {
+        return $val;
+    }
+    if (is_string($val)) {
+        $norm = strtolower(trim($val));
+        return match ($norm) {
+            'off', 'false', 'none' => false,
+            'on', 'true' => true,
+            'low', 'medium', 'high' => $norm,
+            default => null,
+        };
+    }
+    return null;
+}
+
 /** @return array{0: ?array, 1: ?string} */
 function validate_features(mixed $raw): array
 {
@@ -406,13 +427,20 @@ function validate_features(mixed $raw): array
         return [null, 'features: unknown keys (' . implode(', ', $extra) . ')'];
     }
     $out = [];
-    foreach (['memory', 'web_search', 'reasoning', 'auto_escalate', ...AGENT_TOOL_FEATURES] as $bk) {
+    foreach (['memory', 'web_search', 'auto_escalate', ...AGENT_TOOL_FEATURES] as $bk) {
         if (array_key_exists($bk, $raw)) {
             if (!is_bool($raw[$bk])) {
                 return [null, "features.$bk: must be boolean"];
             }
             $out[$bk] = $raw[$bk];
         }
+    }
+    if (array_key_exists('reasoning', $raw)) {
+        $normReasoning = normalize_reasoning_feature($raw['reasoning']);
+        if ($normReasoning === null) {
+            return [null, 'features.reasoning: must be boolean or off/low/medium/high'];
+        }
+        $out['reasoning'] = $normReasoning;
     }
     if (array_key_exists('response_style', $raw)) {
         if (!is_string($raw['response_style']) || !in_array($raw['response_style'], AGENT_FEATURE_STYLES, true)) {
@@ -731,8 +759,13 @@ function apply_skill_operation(array $current, string $op, array $data, ?string 
             return $clean;
         case 'add':
         case 'update':
-            $skill = $data['skill'] ?? $data;
+            $skill = is_array($data['skill'] ?? null) ? $data['skill'] : $data;
             $catalogId = trim((string)($skill['catalog_id'] ?? $data['catalog_id'] ?? ''));
+            // If only `id` was supplied without instructions, resolve it as a catalog/library skill when known.
+            if ($catalogId === '' && empty($skill['instructions']) && !empty($skill['id']) && $tenantId !== null
+                && find_library_skill($tenantId, (string)$skill['id']) !== null) {
+                $catalogId = trim((string)$skill['id']);
+            }
             if ($catalogId !== '') {
                 $tpl = $tenantId !== null ? find_library_skill($tenantId, $catalogId) : find_catalog_skill($catalogId);
                 if (!$tpl) {

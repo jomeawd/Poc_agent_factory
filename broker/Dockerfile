@@ -7,5 +7,5 @@ WORKDIR /app
 COPY lib.php index.php connectors.php ./
 COPY activity ./activity
 # Runs as root only to reach the Docker socket; this is the one service that has it.
-ENV PHP_CLI_SERVER_WORKERS=4
+ENV PHP_CLI_SERVER_WORKERS=12
 CMD ["php", "-S", "0.0.0.0:8100", "index.php"]

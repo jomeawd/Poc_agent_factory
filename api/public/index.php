@@ -305,7 +305,7 @@ if ($path === '/internal/mcp') {
         fail(405, 'Method not allowed');
     }
     $rpc = body();
-    $GLOBALS['af_enabled_providers'] = enabled_providers();
+    // Resolve enabled providers lazily inside MCP tools that inspect/validate models so fast calls avoid broker hops.
     $GLOBALS['af_mcp_tenant'] = $mcpTenant;
     $res = handle_mcp_payload($rpc);
     if ($res['status'] === 202 || $res['body'] === null) {

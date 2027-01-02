@@ -5113,5 +5113,104 @@ test('Agent Father full-capability MCP tools, atomic edits, RBAC, after_msg_inde
     assert_eq('rag', $ragUnpubProp['action_type']);
 });
 
+test('Agent Father create reliability: reasoning string/bool, skill id resolution, disabled clarify/todo/skills, compact list_agents, and resilient questions', function () {
+    // 1. Both boolean and string effort values for features.reasoning survive API validation, manifest, and AGENTS.md
+    [$fHigh, $errHigh] = validate_features(['reasoning' => 'high', 'memory' => true, 'code' => false, 'response_style' => 'detailed']);
+    assert_eq(null, $errHigh);
+    assert_eq('high', $fHigh['reasoning']);
+    [$fOff, $errOff] = validate_features(['reasoning' => 'OFF']);
+    assert_eq(null, $errOff);
+    assert_eq(false, $fOff['reasoning']);
+    [$fBool, $errBool] = validate_features(['reasoning' => true]);
+    assert_eq(null, $errBool);
+    assert_eq(true, $fBool['reasoning']);
+    assert_eq(null, validate_features(['reasoning' => 'ultra'])[0], 'invalid reasoning value rejected');
+
+    $aid = '11111111-1111-4111-8111-111111111111';
+    $man = validate_manifest([
+        'agent_id' => $aid, 'name' => 'Satush', 'job' => 'Trading analyst', 'instructions' => 'Analyze crypto and forex swings.',
+        'prohibited_tasks' => ['Never guarantee profit'], 'channel_type' => 'whatsapp', 'secret_ref' => '',
+        'runtime' => 'hermes', 'model' => 'claude-sonnet-5-5', 'allowed_users' => [],
+        'features' => ['reasoning' => 'high', 'memory' => true],
+    ], $aid);
+    assert_eq('high', $man['features']['reasoning']);
+    assert_true(str_contains(agents_md($man), 'Structured reasoning (high)'), 'AGENTS.md reflects structured reasoning level');
+
+    // 2. Agent Father Hermes config disables clarify/todo/skills so ask_user_question and list_skill_catalog are never bypassed
+    $afCfg = af_hermes_config('anthropic', 'claude-sonnet-4-6', 'http://api:8000/internal/mcp');
+    foreach (['clarify', 'todo', 'skills'] as $disabledToolset) {
+        assert_true(in_array($disabledToolset, AF_DISABLED_TOOLSETS, true), "$disabledToolset disabled for Agent Father");
+        assert_true(str_contains($afCfg, $disabledToolset), "$disabledToolset appears in disabled_toolsets");
+    }
+    $soul = af_soul_md();
+    assert_true(str_contains($soul, 'NEVER write numbered questions'), 'SOUL.md forbids plain-text fallback questionnaires');
+
+    // 3. Tool status labels recognize mapped Hermes internal tools and varied prefixes
+    assert_eq('Checking memory', af_tool_status_label('memory'));
+    assert_eq('Searching past chats', af_tool_status_label('session_search'));
+    assert_eq('Preparing questions', af_tool_status_label('mcp_agent_factory_ask_user_question'));
+    assert_eq('Drafting new agent', af_tool_status_label('agent_factory.propose_create_agent'));
+
+    // 4. validate_pending_questions handles string options and >3 questions without failing into text fallback
+    $normalizedQ = validate_pending_questions([
+        ['question' => 'Market?', 'options' => ['Forex & Crypto', 'Stocks only']],
+        ['question' => 'Style?', 'options' => [['label' => 'Swing', 'recommended' => true], ['label' => 'Scalping']]],
+        ['question' => 'Risk?', 'options' => ['Conservative', 'Balanced']],
+        ['question' => 'Extra?', 'options' => ['Yes', 'No']],
+    ]);
+    assert_eq(3, count($normalizedQ['questions']), 'clamps 4 questions cleanly to 3');
+    assert_eq('Forex & Crypto', $normalizedQ['questions'][0]['options'][0]['label']);
+    assert_eq(true, $normalizedQ['questions'][0]['options'][0]['recommended']);
+
+    // 5. propose_create_agent accepts reasoning="high" + mixed skill objects/strings; list_agents omits bulky skill instructions
+    $tid = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    $mgrId = '11111111-1111-4111-8111-111111111111';
+    $cid = '33333333-3333-4333-8333-333333333333';
+    $ctx = ['chat_id' => $cid, 'tenant_id' => $tid, 'user_id' => $mgrId, 'role' => 'owner'];
+    $GLOBALS['af_enabled_providers'] = ['anthropic'];
+    $inserted = [];
+    set_pdo(new MockPdo(function (string $sql, array $params) use (&$inserted, $tid, $aid): array {
+        if (str_contains($sql, 'jsonb_array_length') && str_contains($sql, 'agentfather_chats')) {
+            return ['rows' => [['n' => 2]]];
+        }
+        if (str_starts_with($sql, 'INSERT INTO agentfather_proposals')) {
+            $inserted[] = $params;
+            return ['rows' => []];
+        }
+        if (str_starts_with($sql, 'SELECT * FROM agents WHERE tenant_id=?')) {
+            return ['rows' => [[
+                'id' => $aid, 'tenant_id' => $tid, 'name' => 'Alpha', 'job' => 'Trader',
+                'instructions' => 'Trade cleanly.', 'prohibited_tasks' => '[]', 'channel_type' => 'whatsapp',
+                'channel_account' => 'WhatsApp #11111111', 'runtime' => 'hermes', 'model' => 'claude-sonnet-5-5',
+                'allowed_users' => '[]', 'enabled' => true, 'state' => 'active', 'state_reason' => null,
+                'skills' => json_encode([['id' => 'concise-summarizer', 'name' => 'Executive Summarizer', 'description' => 'Short', 'instructions' => str_repeat('X', 2000), 'enabled' => true]]),
+                'features' => '{"reasoning":"high"}', 'last_message_at' => null, 'created_at' => '2026-01-01T00:00:00Z',
+            ]]];
+        }
+        return ['rows' => []];
+    }));
+    try {
+        $prop = mcp_call_tool('propose_create_agent', [
+            'name' => 'Satush',
+            'job' => 'Crypto & Forex trading assistant',
+            'instructions' => 'Analyze market swings carefully and never invent live prices.',
+            'runtime' => 'hermes',
+            'model' => 'claude-sonnet-5-5',
+            'skills' => [['id' => 'concise-summarizer'], 'faq-knowledge-base'],
+            'features' => ['memory' => true, 'reasoning' => 'high', 'response_style' => 'detailed'],
+        ], $ctx);
+        assert_eq('create', $prop['action_type']);
+        $savedPayload = json_decode($inserted[0][8], true);
+        assert_eq(2, count($savedPayload['skills']));
+        assert_eq('high', $savedPayload['features']['reasoning']);
+
+        $listed = mcp_call_tool('list_agents', [], $ctx);
+        assert_eq('concise-summarizer', $listed[0]['skills'][0]['id']);
+        assert_true(!array_key_exists('instructions', $listed[0]['skills'][0]), 'list_agents omits redundant full skill instructions');
+    } finally {
+        unset($GLOBALS['af_enabled_providers']);
+    }
+});
+
 echo "\nSummary: $passed passed, $failed failed\n";
 exit($failed > 0 ? 1 : 0);
