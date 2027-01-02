@@ -1747,10 +1747,14 @@ code {
   resize: none;
   min-height: 34px;
   max-height: 180px;
+  overflow-y: hidden;
   outline: none;
   font-size: 14.5px;
   line-height: 1.45;
   color: var(--text);
+}
+.af-composer textarea.is-scrollable {
+  overflow-y: auto;
 }
 .af-composer textarea::placeholder { color: #898989; }
 .af-composer-shell:not(.is-multiline) .af-composer textarea:placeholder-shown {
@@ -1867,8 +1871,8 @@ code {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 30px;
-  padding: 0 4px 0 8px;
+  height: 32px;
+  padding: 0 5px 0 9px;
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.06);
   border: 1px solid rgba(255, 255, 255, 0.14);

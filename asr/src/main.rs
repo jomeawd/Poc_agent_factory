@@ -23,9 +23,15 @@ const MAX_JSON_BYTES: usize = 18 * 1024 * 1024;
 const MAX_CHUNK_BYTES: usize = 512 * 1024; // ~16 s of s16le mono 16 kHz
 const MAX_STREAM_SESSIONS: usize = 8;
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
-const AUTO_DETECT_SAMPLES: usize = (SAMPLE_RATE as usize) * 3 / 2; // 1.5 s buffered for fast LID
-const MAX_AUTO_DETECT_SAMPLES: usize = (SAMPLE_RATE as usize) * 4; // cap detection wait at 4 s
+const AUTO_DETECT_SAMPLES: usize = (SAMPLE_RATE as usize) * 11 / 5; // 2.2 s buffered for sharper en/fr/ar LID
+const MAX_AUTO_DETECT_SAMPLES: usize = (SAMPLE_RATE as usize) * 5; // cap detection wait at 5 s
+const MAX_REDETECT_SAMPLES: usize = (SAMPLE_RATE as usize) * 30; // keep up to 30 s PCM for self-correcting Auto-LID
+const FINAL_DUAL_CHECK_MAX_SAMPLES: usize = (SAMPLE_RATE as usize) * 16; // en vs fr tie-break on short clips
+const FINAL_REFINE_MAX_SAMPLES: usize = (SAMPLE_RATE as usize) * 14; // high-beam pass cleans early streaming glitches
+const LID_LOCK_CONFIDENCE: f32 = 0.82;
+const LID_REDETECT_AT: [usize; 2] = [(SAMPLE_RATE as usize) * 19 / 5, (SAMPLE_RATE as usize) * 6]; // 3.8 s and 6.0 s
 const LID_CANDIDATES: &[&str] = &["ar", "en", "fr"];
+const LATIN_LID_CANDIDATES: &[&str] = &["en", "fr"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum PackKey {
@@ -286,18 +292,43 @@ impl ModelStore {
         let Ok(lid) = self.get_lid() else {
             return (PackKey::Ar, self.cfg.ar_default.clone(), 0.0);
         };
-        let slice = if pcm.len() > (SAMPLE_RATE as usize) * 30 {
-            &pcm[..(SAMPLE_RATE as usize) * 30]
+        let slice = if pcm.len() > MAX_REDETECT_SAMPLES {
+            &pcm[..MAX_REDETECT_SAMPLES]
         } else {
             pcm
         };
         match lid.detect(slice, LID_CANDIDATES) {
             Some((code, prob)) => {
                 let (pack, resolved) = resolve_detected_lang(&code, &self.cfg.ar_default);
+                // When the 3-way pass picks English or French with moderate confidence, run a direct
+                // binary en-vs-fr check so Arabic probability mass never blurs the en/fr boundary.
+                if (pack == PackKey::En || pack == PackKey::Fr) && prob < 0.88 {
+                    if let Some((bin_code, bin_prob)) = lid.detect(slice, LATIN_LID_CANDIDATES) {
+                        let (bin_pack, bin_resolved) = resolve_detected_lang(&bin_code, &self.cfg.ar_default);
+                        if bin_pack == PackKey::En || bin_pack == PackKey::Fr {
+                            return (bin_pack, bin_resolved, bin_prob.max(prob));
+                        }
+                    }
+                }
                 (pack, resolved, prob)
             }
             None => (PackKey::Ar, self.cfg.ar_default.clone(), 0.0),
         }
+    }
+
+    fn detect_latin_pair(&self, pcm: &[f32]) -> Option<(PackKey, String, f32)> {
+        if pcm.len() < 1600 {
+            return None;
+        }
+        let lid = self.get_lid().ok()?;
+        let slice = if pcm.len() > MAX_REDETECT_SAMPLES {
+            &pcm[..MAX_REDETECT_SAMPLES]
+        } else {
+            pcm
+        };
+        let (code, prob) = lid.detect(slice, LATIN_LID_CANDIDATES)?;
+        let (pack, resolved) = resolve_detected_lang(&code, &self.cfg.ar_default);
+        Some((pack, resolved, prob))
     }
 
     fn pick_effective_lang(&self, models: &Models, desired: &str) -> String {
@@ -506,15 +537,307 @@ fn combine_text(committed: &str, partial: &str) -> String {
     }
 }
 
+/// Scores how strongly a decoded Latin-script transcript matches real English vs French vocabulary.
+/// Used solely as a tie-breaker when tinylid's confidence between `en` and `fr` is ambiguous.
+fn lexical_lang_score(text: &str, pack: PackKey) -> f32 {
+    if text.trim().is_empty() {
+        return -1.0;
+    }
+    let low = text.to_lowercase();
+    let has_fr_accent = low
+        .chars()
+        .any(|c| matches!(c, 'à' | 'â' | 'ç' | 'é' | 'è' | 'ê' | 'ë' | 'î' | 'ï' | 'ô' | 'ù' | 'û' | 'ü' | 'œ'));
+    let has_fr_elision = [
+        "j'", "j’", "l'", "l’", "d'", "d’", "c'", "c’", "m'", "m’", "t'", "t’", "n'", "n’", "s'", "s’", "qu'", "qu’",
+    ]
+    .iter()
+    .filter(|p| low.contains(*p))
+    .count() as f32;
+
+    const FR_WORDS: &[&str] = &[
+        "bonjour", "bonsoir", "salut", "coucou", "merci", "oui", "non", "je", "tu", "il", "elle",
+        "nous", "vous", "ils", "elles", "suis", "appelle", "veux", "peux", "pouvez",
+        "vais", "vas", "va", "bien", "très", "tres", "comment", "pourquoi", "quand", "combien",
+        "avec", "pour", "dans", "sur", "sans", "chez", "une", "un", "des", "les", "est", "sont",
+        "pas", "plus", "cette", "notre", "votre", "faire", "fais", "créer", "creer", "modifier",
+        "entreprise", "agent", "agents", "compétence", "compétences", "ça", "ca", "mon", "ma", "mes",
+        "au", "aux", "du", "de", "la", "le", "et", "ou", "mais", "donc", "svp", "revoir", "alors",
+    ];
+    const EN_WORDS: &[&str] = &[
+        "hello", "hi", "hey", "thanks", "thank", "yes", "no", "the", "and", "or", "but", "for",
+        "with", "from", "into", "about", "this", "that", "these", "those", "what", "which", "who",
+        "when", "where", "why", "how", "can", "could", "would", "should", "will", "want", "need",
+        "like", "make", "create", "build", "edit", "update", "delete", "show", "list", "please",
+        "you", "your", "our", "my", "me", "we", "they", "is", "are", "was", "were", "am", "be",
+        "have", "has", "had", "do", "does", "did", "not", "very", "good", "name", "company", "skill",
+        "skills", "trading", "support", "help", "me", "it", "its", "of", "to", "in", "on", "at",
+    ];
+
+    let mut tokens: Vec<&str> = Vec::new();
+    for tok in low.split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’') {
+        if !tok.is_empty() {
+            tokens.push(tok);
+        }
+    }
+    if tokens.is_empty() {
+        return -1.0;
+    }
+
+    let fr_hits = tokens
+        .iter()
+        .filter(|t| FR_WORDS.contains(*t))
+        .count() as f32
+        + has_fr_elision * 1.4
+        + if has_fr_accent { 1.8 } else { 0.0 };
+    let en_hits = tokens
+        .iter()
+        .filter(|t| EN_WORDS.contains(*t))
+        .count() as f32;
+    let total = tokens.len() as f32;
+
+    match pack {
+        PackKey::Fr => (fr_hits - en_hits * 0.65) / total.max(1.0) + (fr_hits * 0.08),
+        PackKey::En => (en_hits - fr_hits * 0.65) / total.max(1.0) + (en_hits * 0.08),
+        PackKey::Ar => 0.0,
+    }
+}
+
+/// Decides between English and French candidates using tinylid probability + lexical transcript fit.
+fn pick_best_latin_candidate(
+    first_pack: PackKey,
+    first_lang: String,
+    first_text: String,
+    first_prob: f32,
+    second_pack: PackKey,
+    second_lang: String,
+    second_text: String,
+) -> (PackKey, String, String, f32) {
+    let second_prob = (1.0 - first_prob).clamp(0.0, 1.0);
+    let s1 = lexical_lang_score(&first_text, first_pack) + first_prob * 0.85;
+    let s2 = lexical_lang_score(&second_text, second_pack) + second_prob * 0.85;
+    if s2 > s1 + 0.12 && !second_text.trim().is_empty() {
+        (second_pack, second_lang, second_text, second_prob.max(first_prob * 0.9))
+    } else {
+        (first_pack, first_lang, first_text, first_prob)
+    }
+}
+
+fn push_recorded_pcm(recorded: &mut Vec<f32>, chunk: &[f32]) {
+    if recorded.len() >= MAX_REDETECT_SAMPLES {
+        return;
+    }
+    let remain = MAX_REDETECT_SAMPLES - recorded.len();
+    let take = remain.min(chunk.len());
+    recorded.extend_from_slice(&chunk[..take]);
+}
+
+enum DriveOutcome {
+    Cancelled,
+    Switch {
+        next_pack: PackKey,
+        next_lang: String,
+        next_prob: f32,
+        finish_after: bool,
+    },
+    Finished {
+        text: String,
+        language: String,
+        confidence: f32,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drive_active_session(
+    store: &Arc<ModelStore>,
+    sess: &mut Session<'_>,
+    rx: &Receiver<StreamCmd>,
+    active_pack: PackKey,
+    active_lang: &str,
+    confidence: f32,
+    auto_mode: bool,
+    lid_locked: &mut bool,
+    next_redetect_idx: &mut usize,
+    recorded_pcm: &mut Vec<f32>,
+    committed_words: &mut Vec<Word>,
+    partial_words: &mut Vec<Word>,
+    pending_finish_reply: &mut Option<Sender<StreamReply>>,
+) -> DriveOutcome {
+    loop {
+        let Ok(cmd) = rx.recv_timeout(STREAM_IDLE_TIMEOUT) else {
+            return DriveOutcome::Cancelled;
+        };
+        match cmd {
+            StreamCmd::Cancel => return DriveOutcome::Cancelled,
+            StreamCmd::Chunk(pcm, rtx) => {
+                if !pcm.is_empty() {
+                    push_recorded_pcm(recorded_pcm, &pcm);
+                    let evs = sess.push(&pcm);
+                    apply_events(evs, committed_words, partial_words);
+                }
+
+                // Self-correcting Auto-LID: if initial confidence was moderate/ambiguous, re-check
+                // at 3.8s and 6.0s of audio and transparently replay with the stronger language pack.
+                if auto_mode && !*lid_locked && *next_redetect_idx < LID_REDETECT_AT.len() {
+                    let threshold = LID_REDETECT_AT[*next_redetect_idx];
+                    if recorded_pcm.len() >= threshold {
+                        *next_redetect_idx += 1;
+                        let (cand_pack, cand_lang, cand_prob) = store.detect_lang(recorded_pcm);
+                        if cand_pack != active_pack && cand_prob >= 0.56 && cand_prob > confidence + 0.06 {
+                            let _ = rtx.send(StreamReply {
+                                committed: String::new(),
+                                partial: String::new(),
+                                text: String::new(),
+                                language: cand_lang.clone(),
+                                confidence: cand_prob,
+                                error: None,
+                            });
+                            return DriveOutcome::Switch {
+                                next_pack: cand_pack,
+                                next_lang: cand_lang,
+                                next_prob: cand_prob,
+                                finish_after: false,
+                            };
+                        }
+                        if cand_pack == active_pack && cand_prob >= LID_LOCK_CONFIDENCE {
+                            *lid_locked = true;
+                        }
+                    }
+                }
+
+                let committed = join_words(committed_words);
+                let partial = join_words(partial_words);
+                let text = combine_text(&committed, &partial);
+                let _ = rtx.send(StreamReply {
+                    committed,
+                    partial,
+                    text,
+                    language: active_lang.to_string(),
+                    confidence,
+                    error: None,
+                });
+            }
+            StreamCmd::Finish(rtx) => {
+                let evs = sess.finish();
+                apply_events(evs, committed_words, partial_words);
+                let stream_text = join_words(committed_words);
+
+                if auto_mode && recorded_pcm.len() >= AUTO_DETECT_SAMPLES {
+                    let (final_pack, final_lang, final_prob) = store.detect_lang(recorded_pcm);
+                    if final_pack != active_pack && final_prob >= 0.55 {
+                        *pending_finish_reply = Some(rtx);
+                        return DriveOutcome::Switch {
+                            next_pack: final_pack,
+                            next_lang: final_lang,
+                            next_prob: final_prob,
+                            finish_after: true,
+                        };
+                    }
+                    // For short clips with uncertain confidence, also save `rtx` and refine in caller.
+                    let final_conf = if final_pack == active_pack { final_prob.max(confidence) } else { confidence };
+                    *pending_finish_reply = Some(rtx);
+                    return DriveOutcome::Finished {
+                        text: stream_text,
+                        language: active_lang.to_string(),
+                        confidence: final_conf,
+                    };
+                }
+
+                let _ = rtx.send(StreamReply {
+                    committed: stream_text.clone(),
+                    partial: String::new(),
+                    text: stream_text.clone(),
+                    language: active_lang.to_string(),
+                    confidence,
+                    error: None,
+                });
+                return DriveOutcome::Finished {
+                    text: stream_text,
+                    language: active_lang.to_string(),
+                    confidence,
+                };
+            }
+        }
+    }
+}
+
+fn finalize_auto_transcript(
+    store: &ModelStore,
+    active_pack: PackKey,
+    active_lang: String,
+    active_text: String,
+    active_conf: f32,
+    recorded_pcm: &[f32],
+    refine_single_pass: bool,
+) -> (String, String, f32) {
+    let best_pack = active_pack;
+    let mut best_lang = active_lang;
+    let mut best_text = active_text;
+    let mut best_conf = active_conf;
+
+    // On short utterances with less-than-certain confidence, re-decode cleanly with default_beam
+    // to eliminate low_cpu streaming artifacts (e.g. garbled first words).
+    if refine_single_pass && recorded_pcm.len() <= FINAL_REFINE_MAX_SAMPLES && best_conf < 0.92 {
+        if let Ok(m) = store.get_pack(best_pack) {
+            let eff = store.pick_effective_lang(&m, &best_lang);
+            if let Ok(refined) = transcribe_pcm(&m, &eff, recorded_pcm, store.cfg.default_beam) {
+                if !refined.trim().is_empty() {
+                    best_text = refined;
+                    best_lang = eff;
+                }
+            }
+        }
+    }
+
+    // When tinylid is ambiguous between English and French on a short clip, compare BOTH models
+    // using real-word lexical scoring + tinylid probability prior so en/fr never get mixed up.
+    if (best_pack == PackKey::En || best_pack == PackKey::Fr)
+        && recorded_pcm.len() <= FINAL_DUAL_CHECK_MAX_SAMPLES
+    {
+        let (lid_pack, _lid_lang, lid_prob) = store
+            .detect_latin_pair(recorded_pcm)
+            .unwrap_or((best_pack, best_lang.clone(), best_conf));
+        let cur_score = lexical_lang_score(&best_text, best_pack);
+        let looks_uncertain = lid_prob < 0.84 || lid_pack != best_pack || cur_score < 0.35;
+        if looks_uncertain {
+            let alt_pack = if best_pack == PackKey::Fr { PackKey::En } else { PackKey::Fr };
+            let alt_code = if alt_pack == PackKey::Fr { "fr" } else { "en" };
+            let first_prob = if lid_pack == best_pack { lid_prob } else { 1.0 - lid_prob };
+            if let Ok(alt_m) = store.get_pack(alt_pack) {
+                let alt_eff = store.pick_effective_lang(&alt_m, alt_code);
+                if let Ok(alt_text) = transcribe_pcm(&alt_m, &alt_eff, recorded_pcm, store.cfg.default_beam) {
+                    let (_wp, wl, wt, wc) = pick_best_latin_candidate(
+                        best_pack,
+                        best_lang.clone(),
+                        best_text.clone(),
+                        first_prob,
+                        alt_pack,
+                        alt_eff,
+                        alt_text,
+                    );
+                    best_lang = wl;
+                    best_text = wt;
+                    best_conf = wc;
+                }
+            }
+        }
+    }
+
+    (best_text, best_lang, best_conf)
+}
+
 fn run_stream_worker(store: Arc<ModelStore>, req_lang: RequestedLang, rx: Receiver<StreamCmd>) {
-    let mut loaded_models: Option<Arc<Models>> = None;
+    let auto_mode = matches!(req_lang, RequestedLang::Auto);
+    let mut active_pack = PackKey::Ar;
     let mut active_lang = String::new();
+    let mut loaded_models: Option<Arc<Models>> = None;
     let mut confidence = 1.0_f32;
-    let mut pending_pcm: Vec<f32> = Vec::new();
+    let mut recorded_pcm: Vec<f32> = Vec::new();
     let mut committed_words: Vec<Word> = Vec::new();
     let mut partial_words: Vec<Word> = Vec::new();
+    let mut lid_locked = !auto_mode;
+    let mut next_redetect_idx = 0usize;
+    let mut switches = 0usize;
 
-    // Inner scope helper guarantees Session borrows `models` cleanly with zero unsafe code.
     let init_fixed = |store: &ModelStore, pack: PackKey, code: &str| -> Result<(Arc<Models>, String), String> {
         let m = store.get_pack(pack)?;
         let effective = store.pick_effective_lang(&m, code);
@@ -524,6 +847,7 @@ fn run_stream_worker(store: Arc<ModelStore>, req_lang: RequestedLang, rx: Receiv
     if let RequestedLang::Fixed { pack, code } = &req_lang {
         match init_fixed(&store, *pack, code) {
             Ok((m, eff)) => {
+                active_pack = *pack;
                 loaded_models = Some(m);
                 active_lang = eff;
             }
@@ -559,7 +883,9 @@ fn run_stream_worker(store: Arc<ModelStore>, req_lang: RequestedLang, rx: Receiv
         }
     }
 
-    // If language is fixed, run straight inside Session lifetime; if Auto, buffer up to 1.5s-4s first.
+    let mut initial_rtx: Option<Sender<StreamReply>> = None;
+    let mut replay_initial_pcm = false;
+    // In Auto mode, buffer ~2.2s of active speech (max 5s) before choosing initial language pack.
     if loaded_models.is_none() {
         loop {
             let Ok(cmd) = rx.recv_timeout(STREAM_IDLE_TIMEOUT) else {
@@ -567,15 +893,12 @@ fn run_stream_worker(store: Arc<ModelStore>, req_lang: RequestedLang, rx: Receiv
             };
             match cmd {
                 StreamCmd::Cancel => return,
-                StreamCmd::Chunk(mut pcm, rtx) => {
-                    pending_pcm.append(&mut pcm);
-                    let speech_energy = pending_pcm
-                        .iter()
-                        .map(|s| s * s)
-                        .sum::<f32>()
-                        / (pending_pcm.len().max(1) as f32);
-                    let enough = (pending_pcm.len() >= AUTO_DETECT_SAMPLES && speech_energy > 0.00015)
-                        || pending_pcm.len() >= MAX_AUTO_DETECT_SAMPLES;
+                StreamCmd::Chunk(pcm, rtx) => {
+                    push_recorded_pcm(&mut recorded_pcm, &pcm);
+                    let speech_energy = recorded_pcm.iter().map(|s| s * s).sum::<f32>()
+                        / (recorded_pcm.len().max(1) as f32);
+                    let enough = (recorded_pcm.len() >= AUTO_DETECT_SAMPLES && speech_energy > 0.0002)
+                        || recorded_pcm.len() >= MAX_AUTO_DETECT_SAMPLES;
                     if !enough {
                         let _ = rtx.send(StreamReply {
                             committed: String::new(),
@@ -587,45 +910,18 @@ fn run_stream_worker(store: Arc<ModelStore>, req_lang: RequestedLang, rx: Receiv
                         });
                         continue;
                     }
-                    let (pack, resolved, prob) = store.detect_lang(&pending_pcm);
+                    let (pack, resolved, prob) = store.detect_lang(&recorded_pcm);
+                    active_pack = pack;
                     confidence = prob;
+                    lid_locked = (pack == PackKey::Ar && prob >= LID_LOCK_CONFIDENCE)
+                        || prob >= 0.90;
                     match init_fixed(&store, pack, &resolved) {
                         Ok((m, eff)) => {
-                            loaded_models = Some(m);
                             active_lang = eff;
-                            let m_ref = loaded_models.as_ref().unwrap();
-                            let opt = Options {
-                                beam: 2,
-                                low_cpu: true,
-                                ..Options::default()
-                            };
-                            let Ok(mut sess) = Session::new(m_ref, &active_lang, opt) else {
-                                let _ = rtx.send(StreamReply {
-                                    committed: String::new(),
-                                    partial: String::new(),
-                                    text: String::new(),
-                                    language: active_lang,
-                                    confidence,
-                                    error: Some("Failed creating ASR session.".into()),
-                                });
-                                return;
-                            };
-                            let evs = sess.push(&pending_pcm);
-                            pending_pcm.clear();
-                            apply_events(evs, &mut committed_words, &mut partial_words);
-                            let committed = join_words(&committed_words);
-                            let partial = join_words(&partial_words);
-                            let text = combine_text(&committed, &partial);
-                            let _ = rtx.send(StreamReply {
-                                committed,
-                                partial,
-                                text,
-                                language: active_lang.clone(),
-                                confidence,
-                                error: None,
-                            });
-                            drive_active_session(&mut sess, &rx, &active_lang, confidence, &mut committed_words, &mut partial_words);
-                            return;
+                            loaded_models = Some(m);
+                            initial_rtx = Some(rtx);
+                            replay_initial_pcm = true;
+                            break;
                         }
                         Err(e) => {
                             let _ = rtx.send(StreamReply {
@@ -641,7 +937,7 @@ fn run_stream_worker(store: Arc<ModelStore>, req_lang: RequestedLang, rx: Receiv
                     }
                 }
                 StreamCmd::Finish(rtx) => {
-                    if pending_pcm.is_empty() {
+                    if recorded_pcm.is_empty() {
                         let _ = rtx.send(StreamReply {
                             committed: String::new(),
                             partial: String::new(),
@@ -652,17 +948,20 @@ fn run_stream_worker(store: Arc<ModelStore>, req_lang: RequestedLang, rx: Receiv
                         });
                         return;
                     }
-                    let (pack, resolved, prob) = store.detect_lang(&pending_pcm);
+                    let (pack, resolved, prob) = store.detect_lang(&recorded_pcm);
                     match init_fixed(&store, pack, &resolved) {
                         Ok((m, eff)) => {
-                            let text = transcribe_pcm(&m, &eff, &pending_pcm, store.cfg.default_beam)
+                            let base_text = transcribe_pcm(&m, &eff, &recorded_pcm, store.cfg.default_beam)
                                 .unwrap_or_default();
+                            let (text, final_lang, final_conf) = finalize_auto_transcript(
+                                &store, pack, eff, base_text, prob, &recorded_pcm, false,
+                            );
                             let _ = rtx.send(StreamReply {
                                 committed: text.clone(),
                                 partial: String::new(),
                                 text,
-                                language: eff,
-                                confidence: prob,
+                                language: final_lang,
+                                confidence: final_conf,
                                 error: None,
                             });
                         }
@@ -683,80 +982,148 @@ fn run_stream_worker(store: Arc<ModelStore>, req_lang: RequestedLang, rx: Receiv
         }
     }
 
-    let m_ref = loaded_models.as_ref().unwrap();
-    let opt = Options {
-        beam: 2,
-        low_cpu: true,
-        ..Options::default()
-    };
-    let mut sess = match Session::new(m_ref, &active_lang, opt) {
-        Ok(s) => s,
-        Err(e) => {
-            if let Ok(cmd) = rx.recv_timeout(STREAM_IDLE_TIMEOUT) {
-                match cmd {
-                    StreamCmd::Chunk(_, rtx) | StreamCmd::Finish(rtx) => {
-                        let _ = rtx.send(StreamReply {
-                            committed: String::new(),
-                            partial: String::new(),
-                            text: String::new(),
-                            language: active_lang,
-                            confidence: 0.0,
-                            error: Some(e),
-                        });
-                    }
-                    StreamCmd::Cancel => {}
-                }
-            }
-            return;
-        }
-    };
-    drive_active_session(&mut sess, &rx, &active_lang, confidence, &mut committed_words, &mut partial_words);
-}
-
-fn drive_active_session(
-    sess: &mut Session<'_>,
-    rx: &Receiver<StreamCmd>,
-    active_lang: &str,
-    confidence: f32,
-    committed_words: &mut Vec<Word>,
-    partial_words: &mut Vec<Word>,
-) {
+    // Drive session once per language pack; replay full PCM ONLY on initial detection or a language switch.
     loop {
-        let Ok(cmd) = rx.recv_timeout(STREAM_IDLE_TIMEOUT) else {
+        let Some(m_arc) = loaded_models.as_ref().map(Arc::clone) else {
             return;
         };
-        match cmd {
-            StreamCmd::Cancel => return,
-            StreamCmd::Chunk(pcm, rtx) => {
-                if !pcm.is_empty() {
-                    let evs = sess.push(&pcm);
-                    apply_events(evs, committed_words, partial_words);
+        let opt = Options { beam: 2, low_cpu: true, ..Options::default() };
+        let mut sess = match Session::new(&m_arc, &active_lang, opt) {
+            Ok(s) => s,
+            Err(e) => {
+                if let Some(rtx) = initial_rtx.take() {
+                    let _ = rtx.send(StreamReply {
+                        committed: String::new(),
+                        partial: String::new(),
+                        text: String::new(),
+                        language: active_lang,
+                        confidence: 0.0,
+                        error: Some(e),
+                    });
+                    return;
                 }
-                let committed = join_words(committed_words);
-                let partial = join_words(partial_words);
-                let text = combine_text(&committed, &partial);
-                let _ = rtx.send(StreamReply {
-                    committed,
-                    partial,
-                    text,
-                    language: active_lang.to_string(),
-                    confidence,
-                    error: None,
-                });
-            }
-            StreamCmd::Finish(rtx) => {
-                let evs = sess.finish();
-                apply_events(evs, committed_words, partial_words);
-                let text = join_words(committed_words);
-                let _ = rtx.send(StreamReply {
-                    committed: text.clone(),
-                    partial: String::new(),
-                    text,
-                    language: active_lang.to_string(),
-                    confidence,
-                    error: None,
-                });
+                if let Ok(cmd) = rx.recv_timeout(STREAM_IDLE_TIMEOUT) {
+                    match cmd {
+                        StreamCmd::Chunk(_, rtx) | StreamCmd::Finish(rtx) => {
+                            let _ = rtx.send(StreamReply {
+                                committed: String::new(),
+                                partial: String::new(),
+                                text: String::new(),
+                                language: active_lang,
+                                confidence: 0.0,
+                                error: Some(e),
+                            });
+                        }
+                        StreamCmd::Cancel => {}
+                    }
+                }
                 return;
+            }
+        };
+        if replay_initial_pcm {
+            committed_words.clear();
+            partial_words.clear();
+            let evs = sess.push(&recorded_pcm);
+            apply_events(evs, &mut committed_words, &mut partial_words);
+            replay_initial_pcm = false;
+        }
+        if let Some(rtx) = initial_rtx.take() {
+            let committed = join_words(&committed_words);
+            let partial = join_words(&partial_words);
+            let text = combine_text(&committed, &partial);
+            let _ = rtx.send(StreamReply {
+                committed,
+                partial,
+                text,
+                language: active_lang.clone(),
+                confidence,
+                error: None,
+            });
+        }
+        let mut pending_finish_reply: Option<Sender<StreamReply>> = None;
+        let outcome = drive_active_session(
+            &store,
+            &mut sess,
+            &rx,
+            active_pack,
+            &active_lang,
+            confidence,
+            auto_mode,
+            &mut lid_locked,
+            &mut next_redetect_idx,
+            &mut recorded_pcm,
+            &mut committed_words,
+            &mut partial_words,
+            &mut pending_finish_reply,
+        );
+        drop(sess);
+
+        match outcome {
+            DriveOutcome::Cancelled => return,
+            DriveOutcome::Finished { text, language, confidence: fconf } => {
+                if let Some(rtx) = pending_finish_reply {
+                    let (final_text, final_lang, final_conf) = finalize_auto_transcript(
+                        &store, active_pack, language, text, fconf, &recorded_pcm, true,
+                    );
+                    let _ = rtx.send(StreamReply {
+                        committed: final_text.clone(),
+                        partial: String::new(),
+                        text: final_text,
+                        language: final_lang,
+                        confidence: final_conf,
+                        error: None,
+                    });
+                }
+                return;
+            }
+            DriveOutcome::Switch { next_pack, next_lang, next_prob, finish_after } => {
+                switches += 1;
+                if finish_after {
+                    if let Some(rtx) = pending_finish_reply {
+                        match init_fixed(&store, next_pack, &next_lang) {
+                            Ok((nm, neff)) => {
+                                let base_text = transcribe_pcm(&nm, &neff, &recorded_pcm, store.cfg.default_beam)
+                                    .unwrap_or_default();
+                                let (ft, fl, fc) = finalize_auto_transcript(
+                                    &store, next_pack, neff, base_text, next_prob, &recorded_pcm, false,
+                                );
+                                let _ = rtx.send(StreamReply {
+                                    committed: ft.clone(),
+                                    partial: String::new(),
+                                    text: ft,
+                                    language: fl,
+                                    confidence: fc,
+                                    error: None,
+                                });
+                            }
+                            Err(_) => {
+                                let text = join_words(&committed_words);
+                                let _ = rtx.send(StreamReply {
+                                    committed: text.clone(),
+                                    partial: String::new(),
+                                    text,
+                                    language: active_lang,
+                                    confidence,
+                                    error: None,
+                                });
+                            }
+                        }
+                    }
+                    return;
+                }
+                if switches > 2 {
+                    lid_locked = true;
+                    continue;
+                }
+                if let Ok((nm, neff)) = init_fixed(&store, next_pack, &next_lang) {
+                    active_pack = next_pack;
+                    active_lang = neff;
+                    loaded_models = Some(nm);
+                    confidence = next_prob;
+                    replay_initial_pcm = true;
+                } else {
+                    lid_locked = true;
+                }
             }
         }
     }
@@ -1210,6 +1577,7 @@ fn handle_client(mut stream: TcpStream, store: Arc<ModelStore>, streams: Arc<Str
                 return;
             }
             let duration_s = (pcm.len() as f32) / (SAMPLE_RATE as f32);
+            let is_auto = matches!(req_lang, RequestedLang::Auto);
             let (pack, chosen_lang, confidence) = match req_lang {
                 RequestedLang::Auto => store.detect_lang(&pcm),
                 RequestedLang::Fixed { pack, code } => (pack, code, 1.0),
@@ -1222,12 +1590,17 @@ fn handle_client(mut stream: TcpStream, store: Arc<ModelStore>, streams: Arc<Str
                 }
             };
             let effective_lang = store.pick_effective_lang(&models, &chosen_lang);
-            let text = match transcribe_pcm(&models, &effective_lang, &pcm, beam) {
+            let raw_text = match transcribe_pcm(&models, &effective_lang, &pcm, beam) {
                 Ok(t) => t,
                 Err(e) => {
                     write_err(&mut stream, 500, &e);
                     return;
                 }
+            };
+            let (text, effective_lang, confidence) = if is_auto {
+                finalize_auto_transcript(&store, pack, effective_lang, raw_text, confidence, &pcm, false)
+            } else {
+                (raw_text, effective_lang, confidence)
             };
             let elapsed_ms = t0.elapsed().as_millis();
             let resp = format!(
@@ -1444,5 +1817,25 @@ mod tests {
         let q = parse_query("session_id=s1-abc&lang=ar%2DEG");
         assert_eq!(q.get("session_id").map(String::as_str), Some("s1-abc"));
         assert_eq!(q.get("lang").map(String::as_str), Some("ar-EG"));
+    }
+
+    #[test]
+    fn lexical_scoring_separates_english_and_french_cleanly() {
+        let fr_text = "Bonjour, ça va bien ? Je m'appelle Brahim.";
+        assert!(lexical_lang_score(fr_text, PackKey::Fr) > lexical_lang_score(fr_text, PackKey::En));
+        let en_text = "Hello, I want to create a new trading agent for my company.";
+        assert!(lexical_lang_score(en_text, PackKey::En) > lexical_lang_score(en_text, PackKey::Fr));
+        let (wp, wl, wt, _) = pick_best_latin_candidate(
+            PackKey::En,
+            "en".into(),
+            "Bunjur Savabia Jimmabil".into(),
+            0.55,
+            PackKey::Fr,
+            "fr".into(),
+            "Bonjour ça va bien je m'appelle Brahim".into(),
+        );
+        assert_eq!(wp, PackKey::Fr);
+        assert_eq!(wl, "fr");
+        assert!(wt.starts_with("Bonjour"));
     }
 }
