@@ -5262,10 +5262,12 @@ let voiceProcessor: ScriptProcessorNode | null = null;
 let voiceFlushTimer = 0;
 let voicePcmQueue: Int16Array[] = [];
 let voiceStreamSessionId: string | null = null;
+let voiceStartPromise: Promise<string | null> | null = null;
 let voiceUploadChain: Promise<void> = Promise.resolve();
 let voiceDraftPrefix = '';
 let voiceDraftGen = 0;
 let voiceActive = false;
+let voiceStarting = false;
 let voiceBusy = false;
 // Voice language is strictly Auto (Arabic / English / French) with no manual selector UI.
 try { localStorage.removeItem(VOICE_LANG_KEY); } catch { /* ignore */ }
@@ -5279,22 +5281,52 @@ function downsampleToS16(input: Float32Array, inRate: number): Int16Array {
     }
     return out;
   }
+  if (inRate === VOICE_TARGET_SR * 3) {
+    const outLen = Math.max(1, Math.floor(input.length / 3));
+    const out = new Int16Array(outLen);
+    for (let i = 0; i < outLen; i += 1) {
+      const base = i * 3;
+      const avg = (input[base] + input[base + 1] + input[base + 2]) / 3;
+      const s = Math.max(-1, Math.min(1, avg));
+      out[i] = s < 0 ? Math.round(s * 32768) : Math.round(s * 32767);
+    }
+    return out;
+  }
   const ratio = inRate / VOICE_TARGET_SR;
   const outLen = Math.max(1, Math.round(input.length / ratio));
   const out = new Int16Array(outLen);
-  let offset = 0;
   for (let i = 0; i < outLen; i += 1) {
-    const nextOffset = Math.min(input.length, Math.round((i + 1) * ratio));
-    let sum = 0;
-    let count = 0;
-    for (let j = offset; j < nextOffset; j += 1) {
-      sum += input[j];
-      count += 1;
+    const start = i * ratio;
+    const end = Math.min(input.length, (i + 1) * ratio);
+    const s0 = Math.floor(start);
+    const e0 = Math.floor(end);
+    let acc = 0;
+    let wSum = 0;
+    if (s0 >= input.length) {
+      acc = 0;
+    } else if (s0 === e0) {
+      acc = input[s0];
+      wSum = 1;
+    } else {
+      const wFirst = (s0 + 1) - start;
+      acc += input[s0] * wFirst;
+      wSum += wFirst;
+      const fullEnd = Math.min(e0, input.length);
+      for (let j = s0 + 1; j < fullEnd; j += 1) {
+        acc += input[j];
+        wSum += 1;
+      }
+      if (e0 < input.length) {
+        const wLast = end - e0;
+        if (wLast > 0) {
+          acc += input[e0] * wLast;
+          wSum += wLast;
+        }
+      }
     }
-    const avg = count > 0 ? sum / count : 0;
+    const avg = wSum > 0 ? acc / wSum : 0;
     const s = Math.max(-1, Math.min(1, avg));
     out[i] = s < 0 ? Math.round(s * 32768) : Math.round(s * 32767);
-    offset = nextOffset;
   }
   return out;
 }
@@ -5410,7 +5442,7 @@ function flushVoicePcmChunk(): void {
 }
 
 async function startVoiceRecording(): Promise<void> {
-  if (afBusy || voiceBusy) return;
+  if (afBusy || voiceBusy || voiceStarting) return;
   if (voiceActive) {
     await stopAndTranscribeVoice();
     return;
@@ -5432,13 +5464,16 @@ async function startVoiceRecording(): Promise<void> {
     return;
   }
 
+  voiceStarting = true;
   afChatError = null;
   voiceDraftPrefix = $<HTMLTextAreaElement>('#af-input').value;
+  voiceDraftGen += 1;
+  const startGen = voiceDraftGen;
   voicePcmQueue = [];
   voiceUploadChain = Promise.resolve();
   voiceStreamSessionId = null;
 
-  try {
+  const startSessionPromise = (async (): Promise<string | null> => {
     const startRes = await fetch('/api/voice/stream/start', {
       method: 'POST',
       headers: voiceHeaders('application/json'),
@@ -5446,27 +5481,43 @@ async function startVoiceRecording(): Promise<void> {
     });
     if (startRes.status === 401) {
       location.href = '/login';
-      return;
+      return null;
     }
     const startRaw = await startRes.text();
     const startData = startRaw.trim() ? (JSON.parse(startRaw) as {session_id?: string; detail?: string}) : {};
     if (!startRes.ok || !startData.session_id) {
       throw new Error(startData.detail || 'Speech recognition service (TinyASR) is starting up. Please try again.');
     }
-    voiceStreamSessionId = startData.session_id;
+    return startData.session_id;
+  })();
+  voiceStartPromise = startSessionPromise;
 
-    voiceStream = await navigator.mediaDevices.getUserMedia({
+  try {
+    // Open mic hardware concurrently with session creation so initial syllables are buffered instead of clipped.
+    const acquiredStream = await navigator.mediaDevices.getUserMedia({
       audio: {echoCancellation: true, noiseSuppression: true, autoGainControl: true},
     });
+    if (voiceDraftGen !== startGen) {
+      acquiredStream.getTracks().forEach((t) => t.stop());
+      const staleSid = await startSessionPromise.catch(() => null);
+      if (staleSid) {
+        void fetch(`/api/voice/stream/cancel?session_id=${encodeURIComponent(staleSid)}`, {
+          method: 'POST',
+          headers: voiceHeaders(),
+        }).catch(() => undefined);
+      }
+      return;
+    }
+    voiceStream = acquiredStream;
     voiceCtx = new AudioCtx();
     if (voiceCtx.state === 'suspended') {
       await voiceCtx.resume().catch(() => undefined);
     }
     const inRate = voiceCtx.sampleRate;
     voiceSource = voiceCtx.createMediaStreamSource(voiceStream);
-    voiceProcessor = voiceCtx.createScriptProcessor(4096, 1, 1);
+    voiceProcessor = voiceCtx.createScriptProcessor(2048, 1, 1);
     voiceProcessor.onaudioprocess = (ev) => {
-      if (!voiceActive) return;
+      if (!voiceActive || voiceDraftGen !== startGen) return;
       const mono = ev.inputBuffer.getChannelData(0);
       let sum = 0;
       for (let i = 0; i < mono.length; i += 4) sum += mono[i] * mono[i];
@@ -5487,9 +5538,22 @@ async function startVoiceRecording(): Promise<void> {
     syncComposerState();
     $<HTMLTextAreaElement>('#af-input').focus();
 
-    voiceFlushTimer = window.setInterval(flushVoicePcmChunk, 380);
+    voiceFlushTimer = window.setInterval(flushVoicePcmChunk, 240);
+
+    const sid = await startSessionPromise;
+    if (!sid || voiceDraftGen !== startGen) {
+      if (sid) {
+        void fetch(`/api/voice/stream/cancel?session_id=${encodeURIComponent(sid)}`, {
+          method: 'POST',
+          headers: voiceHeaders(),
+        }).catch(() => undefined);
+      }
+      return;
+    }
+    voiceStreamSessionId = sid;
+    flushVoicePcmChunk();
   } catch (err) {
-    const staleSid = voiceStreamSessionId;
+    const staleSid = voiceStreamSessionId ?? (await startSessionPromise.catch(() => null));
     voiceActive = false;
     voiceStreamSessionId = null;
     cleanupVoiceAudio();
@@ -5504,15 +5568,22 @@ async function startVoiceRecording(): Promise<void> {
       ? 'Microphone permission was denied. Allow microphone access in your browser to dictate.'
       : (err as Error).message;
     renderAfChat();
+  } finally {
+    voiceStarting = false;
+    if (voiceStartPromise === startSessionPromise) {
+      voiceStartPromise = null;
+    }
   }
 }
 
 async function stopAndTranscribeVoice(writeToInput = true, prefixOverride?: string): Promise<string> {
-  if (!voiceActive && !voiceStreamSessionId) return '';
-  const sid = voiceStreamSessionId;
+  if (!voiceActive && !voiceStreamSessionId && !voiceStartPromise) return '';
   const gen = voiceDraftGen;
   const prefix = prefixOverride ?? voiceDraftPrefix;
+  const pendingStart = voiceStartPromise;
   flushVoicePcmChunk();
+  const bufferedTail = voicePcmQueue.length > 0 ? concatInt16(voicePcmQueue) : null;
+  voicePcmQueue = [];
   voiceActive = false;
   voiceBusy = true;
   cleanupVoiceAudio();
@@ -5522,10 +5593,24 @@ async function stopAndTranscribeVoice(writeToInput = true, prefixOverride?: stri
   $<HTMLButtonElement>('#af-voice-stop').disabled = true;
   $<HTMLButtonElement>('#af-voice-cancel').disabled = true;
 
+  let sid = voiceStreamSessionId;
   let finalized = prefix.trimEnd();
   try {
+    if (!sid && pendingStart) {
+      sid = await pendingStart;
+      if (sid && gen === voiceDraftGen) {
+        voiceStreamSessionId = sid;
+      }
+    }
     await voiceUploadChain;
     if (!sid) return finalized;
+    if (bufferedTail && bufferedTail.length > 0) {
+      await fetch(`/api/voice/stream/chunk?session_id=${encodeURIComponent(sid)}&format=s16le`, {
+        method: 'POST',
+        headers: voiceHeaders('application/octet-stream'),
+        body: bufferedTail.slice().buffer,
+      }).catch(() => undefined);
+    }
     const r = await fetch(`/api/voice/stream/finish?session_id=${encodeURIComponent(sid)}`, {
       method: 'POST',
       headers: voiceHeaders(),
@@ -5566,9 +5651,11 @@ async function stopAndTranscribeVoice(writeToInput = true, prefixOverride?: stri
 
 async function cancelVoiceRecording(restoreDraft = true): Promise<void> {
   const sid = voiceStreamSessionId;
+  const pendingStart = voiceStartPromise;
   const savedPrefix = voiceDraftPrefix;
   voiceDraftGen += 1;
   voiceActive = false;
+  voiceStarting = false;
   voiceStreamSessionId = null;
   voicePcmQueue = [];
   voiceDraftPrefix = '';
@@ -5578,8 +5665,9 @@ async function cancelVoiceRecording(restoreDraft = true): Promise<void> {
     $<HTMLTextAreaElement>('#af-input').value = savedPrefix;
     syncComposerState();
   }
-  if (sid) {
-    await fetch(`/api/voice/stream/cancel?session_id=${encodeURIComponent(sid)}`, {
+  const resolvedSid = sid ?? (pendingStart ? await pendingStart.catch(() => null) : null);
+  if (resolvedSid) {
+    await fetch(`/api/voice/stream/cancel?session_id=${encodeURIComponent(resolvedSid)}`, {
       method: 'POST',
       headers: voiceHeaders(),
     }).catch(() => undefined);
