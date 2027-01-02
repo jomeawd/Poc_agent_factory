@@ -31,10 +31,17 @@ interface SkillEntry {
 interface AgentFeatures {
   memory?: boolean;
   web_search?: boolean;
-  reasoning?: boolean;
+  reasoning?: boolean | 'off' | 'low' | 'medium' | 'high';
   auto_escalate?: boolean;
   response_style?: 'balanced' | 'concise' | 'detailed';
   welcome_message?: string;
+  web_pages?: boolean;
+  browser?: boolean;
+  code?: boolean;
+  files?: boolean;
+  media?: boolean;
+  voice?: boolean;
+  scheduled_tasks?: boolean;
 }
 
 interface Agent {
@@ -1853,6 +1860,16 @@ function featureTags(f?: AgentFeatures): string[] {
   const tags: string[] = [];
   if (f.memory) tags.push('memory');
   if (f.web_search) tags.push('web search');
+  if (f.web_pages) tags.push('web pages');
+  if (f.browser) tags.push('browser');
+  if (f.code) tags.push('code');
+  if (f.files) tags.push('files');
+  if (f.scheduled_tasks) tags.push('scheduled tasks');
+  if (f.voice) tags.push('voice');
+  if (f.media) tags.push('media');
+  if (f.reasoning && f.reasoning !== 'off') {
+    tags.push(typeof f.reasoning === 'string' ? `reasoning (${f.reasoning})` : 'reasoning');
+  }
   if (f.auto_escalate) tags.push('auto-escalate');
   if (f.response_style && f.response_style !== 'balanced') tags.push(f.response_style);
   return tags;
@@ -6003,12 +6020,19 @@ async function sendAfMessage(
       return true;
     }
     if (streamError) {
-      if (isTransientNetworkError(new Error(streamError))) {
+      const transportInterruption = /^(?:Agent Father stream was interrupted|Agent Father runtime is unreachable|Could not start Agent Father runtime)/i.test(streamError)
+        || isTransientNetworkError(new Error(streamError));
+      // Explicit Hermes turn rejections (e.g. rate limit after server retry, invalid request, context limit)
+      // should not trigger 3 extra client re-submissions that worsen throttling.
+      const serverTurnFailure = /^Agent Father (?:failed|could not complete this turn)/i.test(streamError);
+      if (transportInterruption && !serverTurnFailure) {
         throw new Error(streamError);
       }
       stopAfReveal();
       settleAfComputerTrace('error', true);
-      throw new Error(streamError);
+      const errObj = new Error(streamError) as Error & {noRetry?: boolean};
+      errObj.noRetry = serverTurnFailure;
+      throw errObj;
     }
     if (!finalChat) {
       throw new Error('Failed to fetch');
@@ -6048,9 +6072,18 @@ async function sendAfMessage(
         if (afTurnCancelled || (e as Error)?.name === 'AbortError') {
           return;
         }
-        const transient = isTransientNetworkError(e);
+        const noRetry = Boolean((e as {noRetry?: boolean})?.noRetry);
+        const transient = !noRetry && isTransientNetworkError(e);
         if (!transient) {
           stopAfReveal();
+          if (noRetry) {
+            const recoveredCheck = await pollServerTurn(3_000);
+            if (afTurnCancelled) return;
+            if (recoveredCheck.recovered) {
+              done = true;
+              break;
+            }
+          }
           settleAfComputerTrace('error', true);
           afChatError = (e as Error).message;
           break;
@@ -6234,7 +6267,7 @@ async function openEditModal(agentId: string): Promise<void> {
         <div class="feat-grid">
           <label class="feat-check"><input type="checkbox" id="ft-memory" ${f.memory ? 'checked' : ''}><div><b>Persistent memory</b><small>Remember user context across sessions.</small></div></label>
           <label class="feat-check"><input type="checkbox" id="ft-web" ${f.web_search ? 'checked' : ''}><div><b>Web search (allowlisted)</b><small>Allow built-in web lookup tools.</small></div></label>
-          <label class="feat-check"><input type="checkbox" id="ft-reasoning" ${f.reasoning ? 'checked' : ''}><div><b>Structured reasoning</b><small>Think step-by-step on complex prompts.</small></div></label>
+          <label class="feat-check"><input type="checkbox" id="ft-reasoning" data-level="${typeof f.reasoning === 'string' && f.reasoning !== 'off' ? esc(f.reasoning) : ''}" ${f.reasoning && f.reasoning !== 'off' ? 'checked' : ''}><div><b>Structured reasoning</b><small>Think step-by-step on complex prompts.</small></div></label>
           <label class="feat-check"><input type="checkbox" id="ft-escalate" ${f.auto_escalate ? 'checked' : ''}><div><b>Auto-escalation</b><small>Produce structured handoff notes.</small></div></label>
         </div>
         <div class="edit-grid">
@@ -6292,10 +6325,15 @@ async function saveEditModal(e: SubmitEvent): Promise<void> {
   const allowedRaw = $<HTMLTextAreaElement>('#ed-allowed').value
     .split(/[\s,;]+/).map((x) => x.trim()).filter(Boolean);
   const welcome = $<HTMLInputElement>('#ft-welcome').value.trim();
+  const reasoningEl = $<HTMLInputElement>('#ft-reasoning');
+  const reasoningLevel = reasoningEl.dataset.level;
+  const reasoningVal: AgentFeatures['reasoning'] = reasoningEl.checked
+    ? (reasoningLevel === 'low' || reasoningLevel === 'medium' || reasoningLevel === 'high' ? reasoningLevel : true)
+    : false;
   const features: AgentFeatures = {
     memory: $<HTMLInputElement>('#ft-memory').checked,
     web_search: $<HTMLInputElement>('#ft-web').checked,
-    reasoning: $<HTMLInputElement>('#ft-reasoning').checked,
+    reasoning: reasoningVal,
     auto_escalate: $<HTMLInputElement>('#ft-escalate').checked,
     response_style: $<HTMLSelectElement>('#ft-style').value as 'balanced' | 'concise' | 'detailed',
   };

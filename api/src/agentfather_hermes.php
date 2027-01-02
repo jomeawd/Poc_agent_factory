@@ -256,17 +256,23 @@ function af_effort_directive(string $effort): string
 {
     return match (af_normalize_effort($effort)) {
         'low' => '[Effort: Low] Keep replies brief and direct. For agent tasks, minimize tool calls and skip optional clarifying questions when intent is reasonably clear.',
-        'high' => '[Effort: High] Use deep architectural reasoning. Keep greetings instant with zero tools; for agent or platform tasks, inspect company profile, fleet, skills library, knowledge circles, and RAG status first, then produce comprehensive instructions, tight red lines, edge-case coverage, and concise verification notes.',
-        default => '[Effort: Medium] Use balanced depth and clarity. Keep greetings instant with zero tools; for agent tasks, check relevant state and ask only essential clarifying questions.',
+        'high' => '[Effort: High] Use deep architectural reasoning. Keep greetings instant with zero tools; for agent tasks, gather only relevant context (company profile, providers, active skills library, plus fleet/knowledge only if editing or RAG/circles apply) in one parallel step without duplicate reads, ask 1-2 clickable questions via ask_user_question only if essential, then craft comprehensive instructions and tight red lines.',
+        default => '[Effort: Medium] Use balanced depth and clarity. Keep greetings instant with zero tools; for agent tasks, read relevant context in parallel and use ask_user_question only for essential clarifying choices.',
     };
 }
 
 function af_tool_status_label(string $toolName): string
 {
     $clean = strtolower(trim($toolName));
-    $clean = (string)preg_replace('/^mcp__.+?__/', '', $clean);
+    $clean = (string)preg_replace('/^(?:mcp__[^_]+(?:_[^_]+)*__|mcp_agent_factory_|agent_factory[.:])/', '', $clean);
     return match ($clean) {
         '_thinking', 'thinking', 'reasoning' => 'Thinking',
+        'memory' => 'Checking memory',
+        'session_search' => 'Searching past chats',
+        'image_generate' => 'Generating image',
+        'clarify' => 'Preparing questions',
+        'todo' => 'Planning steps',
+        'skills_list', 'skill_view' => 'Checking skills',
         'list_agents' => 'Checking your agents',
         'get_agent' => 'Reading agent details',
         'get_agent_logs' => 'Reading agent logs',
@@ -317,7 +323,7 @@ function af_tool_status_label(string $toolName): string
 function af_sanitize_tool_id(string $toolName): string
 {
     $clean = strtolower(trim($toolName));
-    $clean = (string)preg_replace('/^mcp__.+?__/', '', $clean);
+    $clean = (string)preg_replace('/^(?:mcp__[^_]+(?:_[^_]+)*__|mcp_agent_factory_|agent_factory[.:])/', '', $clean);
     $clean = (string)preg_replace('/[^a-z0-9_-]/', '', $clean);
     return substr($clean, 0, 64);
 }
@@ -528,13 +534,21 @@ function send_hermes_chat_stream(
 
     $runStream = function (array $reqPayload) use ($attempt, $shouldAbort): array {
         $res = $attempt($reqPayload);
-        $errno = $res[4] ?? 0;
+        $code = $res[0] ?? 0;
         $state = $res[2];
-        // Self-heal once automatically if Hermes dropped cleanly before streaming any token.
-        if ($errno !== 0 && !$res[3] && $state['streamed'] === '' && $state['final'] === ''
-            && ($shouldAbort === null || !$shouldAbort())) {
-            usleep(400_000);
-            $res = $attempt($reqPayload);
+        $errno = $res[4] ?? 0;
+        $errLower = strtolower((string)($state['error'] ?? '') . ' ' . (string)($res[1] ?? ''));
+        $transientUpstream = !$res[3] && $state['streamed'] === '' && $state['final'] === ''
+            && ($errno !== 0
+                || in_array($code, [429, 502, 503, 529], true)
+                || ($state['error'] !== '' && preg_match('/rate.?limit|overloaded|429|529|temporar|timeout|connection/', $errLower)));
+        // Self-heal once automatically on transient pre-token drops or upstream rate-limit/overload blips.
+        if ($transientUpstream && ($shouldAbort === null || !$shouldAbort())) {
+            $waitMs = (in_array($code, [429, 529], true) || str_contains($errLower, 'rate') || str_contains($errLower, 'overloaded')) ? 2000 : 450;
+            usleep($waitMs * 1000);
+            if ($shouldAbort === null || !$shouldAbort()) {
+                $res = $attempt($reqPayload);
+            }
         }
         return $res;
     };
@@ -2074,7 +2088,7 @@ function af_mcp_tools(): array
         ],
         [
             'name' => 'ask_user_question',
-            'description' => 'Show 1-2 (max 3) crisp, domain-specific clarification questions with short clickable options (best Recommended choice first) in the UI dock above the input. Write question, label, and description strictly in the user\'s exact language, dialect, and register. Keep labels 2-5 words and descriptions a single short line (<= 12 words). Skip questioning and call propose_* directly when the request is already clear.',
+            'description' => 'MANDATORY UI QUESTION TOOL whenever you need clarification before creating/editing an agent: shows 1-3 crisp questions with clickable options in the UI dock above the input. NEVER write numbered questions, plain-text option lists, or "(recommended)" text bullets in chat prose instead of calling this tool. Keep labels 2-5 words and descriptions <= 12 words in the user\'s exact language/dialect, with the best recommended choice first. Skip questioning and call propose_* directly when the request is already clear.',
             'inputSchema' => [
                 'type' => 'object',
                 'properties' => [
@@ -2283,8 +2297,12 @@ function mcp_create_proposal(array $ctx, ?string $agentId, string $actionType, s
 
 function validate_pending_questions(mixed $raw): array
 {
-    if (!is_array($raw) || count($raw) < 1 || count($raw) > 3) {
+    if (!is_array($raw) || count($raw) < 1) {
         api_fail(422, 'questions must be a list of 1 to 3 questions.');
+    }
+    // Clamp minor overflow cleanly instead of rejecting and falling back to plain-text chat questions.
+    if (count($raw) > 3) {
+        $raw = array_slice(array_values($raw), 0, 3);
     }
     $clean = [];
     foreach ($raw as $item) {
@@ -2296,13 +2314,18 @@ function validate_pending_questions(mixed $raw): array
             api_fail(422, 'Question text must be 2-400 characters.');
         }
         $opts = $item['options'] ?? null;
-        if (!is_array($opts) || count($opts) < 2 || count($opts) > 5) {
+        if (!is_array($opts) || count($opts) < 2) {
             api_fail(422, 'Each question must have 2 to 5 options.');
+        }
+        if (count($opts) > 5) {
+            $opts = array_slice(array_values($opts), 0, 5);
         }
         $cleanOpts = [];
         $hasRec = false;
         foreach ($opts as $opt) {
-            if (!is_array($opt)) {
+            if (is_string($opt)) {
+                $opt = ['label' => $opt, 'description' => '', 'recommended' => false];
+            } elseif (!is_array($opt)) {
                 api_fail(422, 'Each option must be an object.');
             }
             $label = trim(redact((string)($opt['label'] ?? '')));
@@ -2335,6 +2358,56 @@ function validate_pending_questions(mixed $raw): array
     return ['id' => uuid4(), 'questions' => $clean];
 }
 
+/** Resolves connected model providers lazily (only for MCP tools that inspect or validate models/skills). */
+function af_enabled_providers(): array
+{
+    $existing = $GLOBALS['af_enabled_providers'] ?? null;
+    if (is_array($existing)) {
+        return $existing;
+    }
+    if (!function_exists('enabled_providers')) {
+        return [];
+    }
+    $resolved = enabled_providers();
+    $GLOBALS['af_enabled_providers'] = $resolved;
+    return $resolved;
+}
+
+/** Normalizes `skills` arguments in propose_create_agent / propose_edit_agent (supports catalog_id, id, string slugs, or full custom objects). */
+function af_normalize_mcp_skills(mixed $rawSkills, string $tenantId): array
+{
+    if (!is_array($rawSkills)) {
+        api_fail(422, 'skills must be an array.');
+    }
+    $skills = [];
+    foreach ($rawSkills as $skItem) {
+        if (is_string($skItem)) {
+            $cid = trim($skItem);
+            if ($cid !== '') {
+                $skills = apply_skill_operation($skills, 'add', ['catalog_id' => $cid], $tenantId);
+            }
+            continue;
+        }
+        if (!is_array($skItem)) {
+            api_fail(422, 'Each skill must be an object.');
+        }
+        if (!empty($skItem['catalog_id']) && empty($skItem['instructions'])) {
+            $skills = apply_skill_operation($skills, 'add', [
+                'catalog_id' => (string)$skItem['catalog_id'],
+                'enabled' => $skItem['enabled'] ?? true,
+            ], $tenantId);
+        } elseif (empty($skItem['catalog_id']) && empty($skItem['instructions']) && !empty($skItem['id'])) {
+            $skills = apply_skill_operation($skills, 'add', [
+                'catalog_id' => (string)$skItem['id'],
+                'enabled' => $skItem['enabled'] ?? true,
+            ], $tenantId);
+        } else {
+            $skills = apply_skill_operation($skills, 'add', $skItem, $tenantId);
+        }
+    }
+    return $skills;
+}
+
 /** The turn in progress of the account whose Agent Father is calling (from its MCP token). */
 function mcp_active_context(?string $tenantId = null): array
 {
@@ -2356,7 +2429,6 @@ function mcp_call_tool(string $name, array $args, ?array $ctxOverride = null): a
 {
     $ctx = $ctxOverride ?? mcp_active_context();
     $u = ['id' => $ctx['user_id'], 'tenant_id' => $ctx['tenant_id']] + (isset($ctx['role']) ? ['role' => $ctx['role']] : []);
-    $enabledProviders = $GLOBALS['af_enabled_providers'] ?? [];
 
     switch ($name) {
         case 'list_team':
@@ -2369,7 +2441,12 @@ function mcp_call_tool(string $name, array $args, ?array $ctxOverride = null): a
             $membersOf = agent_member_ids($u['tenant_id'], array_column($rows, 'id'));
             $waNumber = $rows ? platform_whatsapp_number() : null;
             return array_map(fn($a) => public_agent($a, active_job($a['id'], $u['tenant_id'])) + [
-                'skills' => decode_agent_skills($a),
+                // Keep list_agents compact (omit multi-KB skill instructions; get_agent returns full details).
+                'skills' => array_map(fn($sk) => [
+                    'id' => (string)($sk['id'] ?? ''),
+                    'name' => (string)($sk['name'] ?? ''),
+                    'enabled' => (bool)($sk['enabled'] ?? true),
+                ], decode_agent_skills($a)),
                 'whatsapp' => wa_agent_access($a, $waNumber),
                 'rag' => function_exists('agent_rag_summary') ? agent_rag_summary($u['tenant_id'], (string)$a['id']) : ['active' => false],
                 'assigned_to' => array_values(array_filter(array_map(fn($id) => $owners[$id] ?? null, $membersOf[$a['id']] ?? []))),
@@ -2397,6 +2474,7 @@ function mcp_call_tool(string $name, array $args, ?array $ctxOverride = null): a
                 ?? 'Not set yet: ask the user to fill in their company profile (Company in the dashboard).'];
 
         case 'list_connected_providers':
+            $enabledProviders = af_enabled_providers();
             $models = [];
             foreach (AF_MODELS as $label => $id) {
                 $prov = AF_MODEL_PROVIDER[$id];
@@ -2409,6 +2487,7 @@ function mcp_call_tool(string $name, array $args, ?array $ctxOverride = null): a
             ];
 
         case 'list_skill_catalog':
+            $enabledProviders = af_enabled_providers();
             $includeInactive = ($args['include_inactive'] ?? false) === true;
             $lib = account_skill_library($u['tenant_id'], $enabledProviders);
             if ($includeInactive) {
@@ -2485,6 +2564,7 @@ function mcp_call_tool(string $name, array $args, ?array $ctxOverride = null): a
             ];
 
         case 'propose_create_agent':
+            $enabledProviders = af_enabled_providers();
             $requestedRuntime = strtolower(trim((string)($args['runtime'] ?? 'hermes')));
             if ($requestedRuntime === '') {
                 $requestedRuntime = 'hermes';
@@ -2509,12 +2589,7 @@ function mcp_call_tool(string $name, array $args, ?array $ctxOverride = null): a
             if (!in_array(AF_MODEL_PROVIDER[$validCfg['model']], $enabledProviders, true)) {
                 api_fail(422, "Model '{$validCfg['model']}' requires a connected provider (" . AF_MODEL_PROVIDER[$validCfg['model']] . ').');
             }
-            $skills = [];
-            foreach ((array)($args['skills'] ?? []) as $skItem) {
-                if (is_array($skItem)) {
-                    $skills = apply_skill_operation($skills, 'add', $skItem, $u['tenant_id']);
-                }
-            }
+            $skills = af_normalize_mcp_skills($args['skills'] ?? [], $u['tenant_id']);
             [$cleanFeatures, $ftErr] = validate_features($args['features'] ?? []);
             if ($cleanFeatures === null) {
                 api_fail(422, $ftErr ?? 'Invalid features');
@@ -2534,6 +2609,7 @@ function mcp_call_tool(string $name, array $args, ?array $ctxOverride = null): a
             ]);
 
         case 'propose_clone_agent':
+            $enabledProviders = af_enabled_providers();
             $src = mcp_resolve_agent((string)($args['agent'] ?? ''), $u);
             $newName = trim((string)($args['name'] ?? ''));
             $cloneModel = trim((string)($args['model'] ?? $src['model']));
@@ -2596,21 +2672,7 @@ function mcp_call_tool(string $name, array $args, ?array $ctxOverride = null): a
                 $forEmails = array_values($forEmails);
             }
             if (array_key_exists('skills', $args)) {
-                if (!is_array($args['skills'])) {
-                    api_fail(422, 'skills must be an array.');
-                }
-                $nextSkills = [];
-                foreach ($args['skills'] as $skItem) {
-                    if (!is_array($skItem)) {
-                        api_fail(422, 'Each skill must be an object.');
-                    }
-                    if (!empty($skItem['catalog_id']) && empty($skItem['instructions'])) {
-                        $nextSkills = apply_skill_operation($nextSkills, 'add', ['catalog_id' => (string)$skItem['catalog_id'], 'enabled' => $skItem['enabled'] ?? true], $u['tenant_id']);
-                    } else {
-                        $nextSkills = apply_skill_operation($nextSkills, 'add', ['skill' => $skItem], $u['tenant_id']);
-                    }
-                }
-                $patch['skills'] = $nextSkills;
+                $patch['skills'] = af_normalize_mcp_skills($args['skills'], $u['tenant_id']);
             }
             if (array_key_exists('features', $args)) {
                 if (!is_array($args['features'])) {
@@ -2653,7 +2715,7 @@ function mcp_call_tool(string $name, array $args, ?array $ctxOverride = null): a
                 if (!$validCfg) {
                     api_fail(422, $cfgErr ?? 'Invalid agent configuration');
                 }
-                if (array_key_exists('model', $patch) && !in_array(AF_MODEL_PROVIDER[$validCfg['model']], $enabledProviders, true)) {
+                if (array_key_exists('model', $patch) && !in_array(AF_MODEL_PROVIDER[$validCfg['model']], af_enabled_providers(), true)) {
                     api_fail(422, "Model '{$validCfg['model']}' requires a connected provider.");
                 }
             }
