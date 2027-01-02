@@ -1485,7 +1485,7 @@ let csrfToken = '';
 
 function isTransientNetworkError(e: unknown): boolean {
   const msg = e instanceof Error ? e.message : String(e ?? '');
-  return /failed to fetch|networkerror|load failed|network request failed|connection was interrupted|connection reset|502|503|504/i.test(msg);
+  return /failed to fetch|network\s*error|load failed|network request failed|connection was interrupted|connection reset|err_http2|http2|body stream|stream error|terminated|econnreset|socket hang up|aborted|502|503|504/i.test(msg);
 }
 
 async function api<T>(path: string, opts: {method?: string; body?: unknown; signal?: AbortSignal} = {}): Promise<T> {
@@ -2426,17 +2426,36 @@ const AF_UI_COPY: Record<AfUiLang, AfUiCopy> = {
       Working: 'En cours',
       Thinking: 'Réflexion',
       'Checking your agents': 'Vérification de vos agents',
-      'Reading agent details': 'Lecture des détails',
+      'Reading agent details': 'Lecture des détails de l’agent',
+      'Checking team members': 'Vérification des membres de l’équipe',
       'Checking providers': 'Vérification des fournisseurs',
       'Checking skills': 'Vérification des compétences',
+      'Checking knowledge circles': 'Vérification des cercles de connaissances',
       'Reading company profile': 'Lecture du profil entreprise',
       'Drafting new agent': 'Préparation du nouvel agent',
+      'Cloning agent draft': 'Duplication de l’agent',
       'Drafting agent updates': 'Préparation des modifications',
       'Preparing skills update': 'Préparation des compétences',
       'Preparing feature changes': 'Préparation des options',
-      'Preparing status change': 'Préparation du changement',
+      'Preparing status change': 'Préparation du changement de statut',
       'Preparing redeploy': 'Préparation du redéploiement',
       'Preparing removal': 'Préparation de la suppression',
+      'Drafting company update': 'Préparation de la mise à jour entreprise',
+      'Preparing team assignment': 'Préparation de l’attribution d’équipe',
+      'Drafting custom skill': 'Rédaction de la compétence personnalisée',
+      'Preparing skill deletion': 'Préparation de la suppression de la compétence',
+      'Preparing library toggle': 'Préparation de la mise à jour de la bibliothèque',
+      'Drafting knowledge circle': 'Préparation du cercle de connaissances',
+      'Preparing circle removal': 'Préparation de la suppression du cercle',
+      'Drafting knowledge note': 'Préparation de la note de connaissances',
+      'Preparing doc removal': 'Préparation de la suppression du document',
+      'Drafting shared memory': 'Préparation de la mémoire partagée',
+      'Preparing memory removal': 'Préparation de la suppression de la mémoire',
+      'Preparing knowledge sync': 'Préparation de la synchronisation des connaissances',
+      'Drafting RAG note': 'Préparation de la note RAG',
+      'Preparing RAG training': 'Préparation de l’entraînement RAG',
+      'Drafting RAG check': 'Préparation du contrôle RAG',
+      'Preparing RAG unpublish': 'Préparation de la dépublication RAG',
       'Drafting email': 'Rédaction de l’e-mail',
       'Preparing questions': 'Préparation des questions',
       'Naming conversation': 'Titre de la conversation',
@@ -2714,7 +2733,7 @@ function detectAfTextLang(text: string): AfUiLang | null {
   if (!s) return null;
   if (/[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]/.test(s)) return 'ar';
   const low = s.toLowerCase();
-  if (/(?:\b(?:bonjour|salut|bonsoir|coucou|merci|créer|créez|modifie|modifier|agent\s+pour|je\s+veux|j['’]aimerais|peux-tu|pouvez-vous|s['’]il\s+(?:vous|te)\s+pla[îi]t|pour\s+notre|comment|avec|nous|vous|est-ce|oui|non|présenter)\b|[àâçéèêëîïôùûüœ«»])/i.test(low)) {
+  if (/(?:\b(?:bonjour|salut|bonsoir|coucou|merci|créer|créez|modifie|modifier|fais|faire|montre|montrer|donne|donner|liste|lister|ajoute|ajouter|supprime|supprimer|affiche|afficher|explique|expliquer|traduis|traduire|nouvel\s+agent|nouveau|nouvelle|cette|cet|ces|dans|sans|mes|tes|ses|notre|votre|leur|leurs|une|des|aux|avec|pourquoi|quand|quel|quelle|quels|quelles|combien|qui|quoi|je\s+veux|j['’]aimerais|j['’]ai|c['’]est|qu['’]est|n['’]est|d['’]un|d['’]une|d['’]accord|l['’]agent|m['’]aider|peux-tu|pouvez-vous|tu\s+peux|vous\s+pouvez|s['’]il\s+(?:vous|te)\s+pla[îi]t|au\s+revoir|pour\s+notre|comment|nous|vous|est-ce|oui|non|présenter|compétences?|mémoire|entreprise|équipe|réservations?|outils|qui\s+me)\b|\banalyse\s+(?:cette|ce|cet|mon|ma|mes|le|la|les|un|une)\b|[àâçéèêëîïôùûüœ«»])/i.test(low)) {
     return 'fr';
   }
   if (/(?:\b(?:hola|buenas|buenos\s+d[íi]as|gracias|por\s+favor|quiero|puedes|podr[íi]as|crear\s+un|para\s+nuestr[oa]|como|cómo|qué|sobre|ayuda|necesito)\b|[¿¡ñáíóú])/i.test(low)) {
@@ -2757,7 +2776,8 @@ function afLocalizeProposalTitle(p: AfProposal, c: AfUiCopy): string {
   const pay = p.payload ?? {};
   const cfg = (pay.config ?? {}) as Partial<AgentConfig>;
   const name = String(cfg.name ?? pay.agent_name ?? '').trim();
-  if (activeAfLang() === 'en') return p.title;
+  const lang = activeAfLang();
+  if (lang === 'en') return p.title;
   switch (p.action_type) {
     case 'create': return name ? c.titleCreate(name) : p.title;
     case 'edit': return name ? c.titleEdit(name) : p.title;
@@ -2767,12 +2787,76 @@ function afLocalizeProposalTitle(p: AfProposal, c: AfUiCopy): string {
     case 'redeploy': return name ? c.titleRedeploy(name) : p.title;
     case 'delete': return name ? c.titleDelete(name) : p.title;
     case 'email_send': return pay.to ? c.titleEmail(String(pay.to)) : p.title;
+    case 'company': {
+      const compName = String(((pay.company ?? {}) as Record<string, unknown>).name ?? '').trim();
+      if (lang === 'ar') return compName ? `تحديث الشركة: ${compName}` : 'تحديث ملف الشركة';
+      if (lang === 'fr') return compName ? `Mettre à jour l’entreprise : ${compName}` : 'Mettre à jour l’entreprise';
+      return p.title;
+    }
+    case 'members':
+      if (lang === 'ar') return name ? `تعيين أعضاء الفريق: ${name}` : p.title;
+      if (lang === 'fr') return name ? `Attribuer des membres : ${name}` : p.title;
+      return p.title;
+    case 'skill_library': {
+      const item = String(((pay.skill ?? {}) as Record<string, unknown>).name ?? pay.item_name ?? '').trim();
+      if (lang === 'fr') {
+        if (pay.op === 'delete_custom') return item ? `Supprimer la compétence : ${item}` : 'Supprimer une compétence';
+        if (pay.op === 'toggle_item') return item ? `${pay.active ? 'Activer' : 'Désactiver'} : ${item}` : p.title;
+        return item ? `Enregistrer la compétence : ${item}` : 'Enregistrer une compétence';
+      }
+      if (lang === 'ar') {
+        if (pay.op === 'delete_custom') return item ? `حذف مهارة مخصصة: ${item}` : 'حذف مهارة مخصصة';
+        if (pay.op === 'toggle_item') return item ? `${pay.active ? 'تفعيل' : 'إيقاف'}: ${item}` : p.title;
+        return item ? `حفظ مهارة مخصصة: ${item}` : 'حفظ مهارة مخصصة';
+      }
+      return p.title;
+    }
+    case 'circle': {
+      const cName = String(pay.name ?? pay.circle_name ?? '').trim();
+      if (lang === 'fr') return pay.op === 'delete' ? `Supprimer le cercle : ${cName}` : `Cercle de connaissances : ${cName}`;
+      if (lang === 'ar') return pay.op === 'delete' ? `حذف الدائرة: ${cName}` : `دائرة معرفة: ${cName}`;
+      return p.title;
+    }
+    case 'knowledge': {
+      const docTitle = String(pay.title ?? pay.doc_title ?? '').trim();
+      if (lang === 'fr') {
+        if (pay.op === 'delete_doc') return docTitle ? `Retirer le document : ${docTitle}` : 'Retirer le document';
+        return docTitle ? `Ajouter aux connaissances : ${docTitle}` : 'Ajouter aux connaissances';
+      }
+      if (lang === 'ar') {
+        if (pay.op === 'delete_doc') return docTitle ? `حذف مستند: ${docTitle}` : 'حذف مستند';
+        return docTitle ? `إضافة معرفة: ${docTitle}` : 'إضافة معرفة';
+      }
+      return p.title;
+    }
+    case 'memory': {
+      const cName = String(pay.circle_name ?? '').trim();
+      if (lang === 'fr') return pay.op === 'forget' ? `Oublier une mémoire : ${cName}` : `Mémoire partagée : ${cName}`;
+      if (lang === 'ar') return pay.op === 'forget' ? `حذف من الذاكرة: ${cName}` : `ذاكرة مشتركة: ${cName}`;
+      return p.title;
+    }
+    case 'rag': {
+      if (lang === 'fr') {
+        if (pay.op === 'unpublish') return name ? `Dépublier le RAG : ${name}` : 'Dépublier le RAG';
+        if (pay.op === 'add_check') return 'Ajouter un contrôle RAG';
+        if (pay.op === 'add_note') return 'Ajouter une note RAG';
+        return name ? `Entraîner / appliquer le RAG : ${name}` : 'Entraîner / appliquer le RAG';
+      }
+      if (lang === 'ar') {
+        if (pay.op === 'unpublish') return name ? `إلغاء نشر RAG: ${name}` : 'إلغاء نشر RAG';
+        if (pay.op === 'add_check') return 'إضافة فحص RAG';
+        if (pay.op === 'add_note') return 'إضافة ملاحظة RAG';
+        return name ? `تدريب / تطبيق RAG: ${name}` : 'تدريب / تطبيق RAG';
+      }
+      return p.title;
+    }
     default: return p.title;
   }
 }
 
 function afLocalizeProposalSummary(p: AfProposal, c: AfUiCopy): string {
-  if (activeAfLang() === 'en') return p.summary;
+  const lang = activeAfLang();
+  if (lang === 'en') return p.summary;
   const pay = p.payload ?? {};
   const cfg = (pay.config ?? {}) as Partial<AgentConfig>;
   const name = String(cfg.name ?? pay.agent_name ?? '').trim();
@@ -2797,6 +2881,65 @@ function afLocalizeProposalSummary(p: AfProposal, c: AfUiCopy): string {
       return name ? c.summaryRedeploy(name) : p.summary;
     case 'delete':
       return name ? c.summaryDelete(name) : p.summary;
+    case 'company': {
+      const compName = String(((pay.company ?? {}) as Record<string, unknown>).name ?? '').trim();
+      if (lang === 'fr') return compName ? `Mettre à jour le profil de « ${compName} »${pay.apply_to_agents ? ' et redéployer les agents.' : '.'}` : p.summary;
+      if (lang === 'ar') return compName ? `تحديث بيانات الشركة «${compName}»${pay.apply_to_agents ? ' وإعادة نشر الوكلاء.' : '.'}` : p.summary;
+      return p.summary;
+    }
+    case 'members': {
+      const count = Array.isArray(pay.member_emails) ? pay.member_emails.length : 0;
+      if (lang === 'fr') return name ? `Attribuer ${count} membre(s) à ${name}.` : p.summary;
+      if (lang === 'ar') return name ? `تعيين ${count} عضو لـ ${name}.` : p.summary;
+      return p.summary;
+    }
+    case 'skill_library': {
+      const item = String(((pay.skill ?? {}) as Record<string, unknown>).name ?? pay.item_name ?? '').trim();
+      if (lang === 'fr') {
+        if (pay.op === 'delete_custom') return item ? `Supprimer la compétence « ${item} » de la bibliothèque.` : p.summary;
+        if (pay.op === 'toggle_item') return item ? `${pay.active ? 'Activer' : 'Désactiver'} « ${item} » dans la bibliothèque.` : p.summary;
+        return item ? `Enregistrer la compétence réutilisable « ${item} » dans la bibliothèque.` : p.summary;
+      }
+      if (lang === 'ar') {
+        if (pay.op === 'delete_custom') return item ? `حذف المهارة «${item}» من المكتبة.` : p.summary;
+        if (pay.op === 'toggle_item') return item ? `${pay.active ? 'تفعيل' : 'إيقاف'} «${item}» في المكتبة.` : p.summary;
+        return item ? `حفظ المهارة المخصصة «${item}» في المكتبة.` : p.summary;
+      }
+      return p.summary;
+    }
+    case 'circle': {
+      const cName = String(pay.name ?? pay.circle_name ?? '').trim();
+      if (lang === 'fr') return pay.op === 'delete' ? `Supprimer le cercle « ${cName} » et ses documents.` : `Créer ou mettre à jour le cercle « ${cName} ».`;
+      if (lang === 'ar') return pay.op === 'delete' ? `حذف الدائرة «${cName}» وملفاتها.` : `إنشاء أو تحديث دائرة المعرفة «${cName}».`;
+      return p.summary;
+    }
+    case 'knowledge': {
+      const docTitle = String(pay.title ?? pay.doc_title ?? '').trim();
+      if (lang === 'fr') return pay.op === 'delete_doc' ? `Supprimer « ${docTitle} » du stockage de connaissances.` : `Ajouter la note « ${docTitle} » aux connaissances.`;
+      if (lang === 'ar') return pay.op === 'delete_doc' ? `حذف المستند «${docTitle}» من المعرفة.` : `إضافة الملاحظة «${docTitle}» إلى المعرفة.`;
+      return p.summary;
+    }
+    case 'memory': {
+      const cName = String(pay.circle_name ?? '').trim();
+      if (lang === 'fr') return pay.op === 'forget' ? `Supprimer cette information de « ${cName} ».` : `Enregistrer cette information dans « ${cName} ».`;
+      if (lang === 'ar') return pay.op === 'forget' ? `حذف هذه المعلومة من «${cName}».` : `حفظ هذه المعلومة في «${cName}».`;
+      return p.summary;
+    }
+    case 'rag': {
+      if (lang === 'fr') {
+        if (pay.op === 'unpublish') return name ? `Retirer le corpus RAG actif de ${name} (historique conservé).` : p.summary;
+        if (pay.op === 'add_check') return 'Ajouter un test de vérification Q/R au RAG.';
+        if (pay.op === 'add_note') return 'Ajouter une note Markdown au brouillon RAG.';
+        return name ? `Lancer ou appliquer le corpus RAG pour ${name}.` : p.summary;
+      }
+      if (lang === 'ar') {
+        if (pay.op === 'unpublish') return name ? `إلغاء نشر RAG النشط عن ${name} مع الاحتفاظ بالسجل.` : p.summary;
+        if (pay.op === 'add_check') return 'إضافة فحص سؤال وجواب إلى RAG.';
+        if (pay.op === 'add_note') return 'إضافة ملاحظة Markdown إلى مسودة RAG.';
+        return name ? `تشغيل أو تطبيق RAG للوكيل ${name}.` : p.summary;
+      }
+      return p.summary;
+    }
     default:
       return p.summary;
   }
@@ -2804,7 +2947,8 @@ function afLocalizeProposalSummary(p: AfProposal, c: AfUiCopy): string {
 
 function afLocalizeResultNote(p: AfProposal, c: AfUiCopy): string {
   const note = p.result_note ?? '';
-  if (!note || activeAfLang() === 'en') return note;
+  const lang = activeAfLang();
+  if (!note || lang === 'en') return note;
   let m: RegExpMatchArray | null;
   if ((m = /^Created agent (.+?) \(([^)]+)\)\. Deployment started\.$/.exec(note))) return c.noteCreated(m[1], m[2]);
   if ((m = /^Updated skills for (.+)\.$/.exec(note))) return c.noteSkills(m[1]);
@@ -2815,6 +2959,14 @@ function afLocalizeResultNote(p: AfProposal, c: AfUiCopy): string {
   if ((m = /^Redeploy queued for (.+)\.$/.exec(note))) return c.noteRedeploy(m[1]);
   if ((m = /^Deletion queued for (.+)\.$/.exec(note))) return c.noteDeleted(m[1]);
   if ((m = /^Email sent to (.+?) from (.+)\.$/.exec(note))) return c.noteEmail(m[1], m[2]);
+  if ((m = /^Unpublished active RAG corpus from (.+)\.$/.exec(note))) {
+    if (lang === 'fr') return `Corpus RAG actif retiré de ${m[1]}.`;
+    if (lang === 'ar') return `تم إلغاء نشر RAG النشط عن ${m[1]}.`;
+  }
+  if (note === 'Dismissed by owner') {
+    if (lang === 'fr') return 'Ignoré par le propriétaire';
+    if (lang === 'ar') return 'تم التجاهل من قِبل المالك';
+  }
   return note;
 }
 
@@ -3681,6 +3833,7 @@ function stopActiveAfTurn(): void {
     void api(`/agent-father/chats/${activeChatId}/stop`, {method: 'POST'}).catch(() => undefined);
   }
   stopAfReveal();
+  settleAfComputerTrace('done', true);
   afBusy = false;
   afChatNotice = afCopy().stopped;
   renderAfChat();
@@ -4035,6 +4188,7 @@ function renderAfChat(): void {
     renderAfQuestionDock();
     syncTopAfControls();
     syncComposerState();
+    if (afComputerOpen) renderAfComputerBody();
     if (afRevealKey === null && (nearBottom || afBusy)) {
       threadWrap.scrollTop = threadWrap.scrollHeight;
     }
@@ -4355,6 +4509,76 @@ async function pollAfComputerData(): Promise<void> {
   }
 }
 
+const AF_COMPUTER_COPY: Record<'en' | 'ar' | 'fr', {
+  tabLive: string; tabFleet: string; tabQueue: string;
+  standby: string; executing: string; monitor: string; effort: string; redacted: string;
+  inspectedAgent: string; model: string; channel: string; live: string; idle: string; completed: string;
+  edit: string; clear: string; focus: string; stagedPreview: string; pending: string;
+  openQueue: (n: number) => string; traceTitle: string; traceIdle: string;
+  noAgents: string; noProposals: string; approveApply: string; applying: string; dismiss: string;
+  done: string; running: string; error: string;
+}> = {
+  en: {
+    tabLive: 'Live ', tabFleet: 'Fleet ', tabQueue: 'Queue ',
+    standby: 'Standby', executing: 'Executing', monitor: 'Hermes Monitor', effort: 'Effort', redacted: 'Redacted',
+    inspectedAgent: 'Inspected Agent', model: 'Model', channel: 'Channel', live: 'Live', idle: 'Idle', completed: 'Completed',
+    edit: 'Edit', clear: 'Clear', focus: 'Focus', stagedPreview: 'Staged Action Preview', pending: 'Pending',
+    openQueue: (n) => `Open Queue (${n})`,
+    traceTitle: 'Live Tool Execution Trace',
+    traceIdle: 'Idle. Whenever Agent Father inspects your fleet, checks RAG, or drafts a change, live execution telemetry appears here automatically.',
+    noAgents: 'No agents deployed yet.',
+    noProposals: 'No staged proposals in this conversation yet. Ask Agent Father to create or update an agent, skill, knowledge circle, or RAG corpus.',
+    approveApply: 'Approve & Apply', applying: 'Applying…', dismiss: 'Dismiss',
+    done: 'done', running: 'running', error: 'error',
+  },
+  ar: {
+    tabLive: 'مباشر ', tabFleet: 'الوكلاء ', tabQueue: 'الطلبات ',
+    standby: 'جاهز', executing: 'جارٍ التنفيذ', monitor: 'مراقبة Hermes', effort: 'المستوى', redacted: 'محجوب الأسرار',
+    inspectedAgent: 'الوكيل المحدد', model: 'الموديل', channel: 'القناة', live: 'الحالة', idle: 'خامل', completed: 'المكتملة',
+    edit: 'تعديل', clear: 'مسح', focus: 'تركيز', stagedPreview: 'معاينة الإجراء المقترح', pending: 'قيد الانتظار',
+    openQueue: (n) => `فتح الطلبات (${n})`,
+    traceTitle: 'سجل التنفيذ المباشر للأدوات',
+    traceIdle: 'خامل. عندما يفحص Agent Father وكلاءك أو يراجع RAG أو يجهّز تعديلاً، سيظهر السجل المباشر هنا تلقائياً.',
+    noAgents: 'لا يوجد وكلاء منشورون بعد.',
+    noProposals: 'لا توجد مقترحات في هذه المحادثة بعد. اطلب من Agent Father إنشاء أو تعديل وكيل أو مهارة أو معرفة أو RAG.',
+    approveApply: 'موافقة وتطبيق', applying: 'جارٍ التطبيق…', dismiss: 'تجاهل',
+    done: 'تم', running: 'جارٍ', error: 'خطأ',
+  },
+  fr: {
+    tabLive: 'Direct ', tabFleet: 'Flotte ', tabQueue: 'File ',
+    standby: 'En veille', executing: 'Exécution', monitor: 'Moniteur Hermes', effort: 'Effort', redacted: 'Masqué',
+    inspectedAgent: 'Agent inspecté', model: 'Modèle', channel: 'Canal', live: 'État', idle: 'Inactif', completed: 'Terminés',
+    edit: 'Modifier', clear: 'Effacer', focus: 'Suivre', stagedPreview: 'Aperçu de l’action proposée', pending: 'En attente',
+    openQueue: (n) => `Ouvrir la file (${n})`,
+    traceTitle: 'Trace d’exécution en direct',
+    traceIdle: 'Inactif. Dès qu’Agent Father inspecte votre flotte, vérifie le RAG ou prépare un changement, la télémétrie en direct apparaît ici automatiquement.',
+    noAgents: 'Aucun agent déployé pour le moment.',
+    noProposals: 'Aucune proposition dans cette conversation. Demandez à Agent Father de créer ou modifier un agent, une compétence, un cercle ou un corpus RAG.',
+    approveApply: 'Approuver et appliquer', applying: 'Application…', dismiss: 'Ignorer',
+    done: 'terminé', running: 'en cours', error: 'erreur',
+  },
+};
+
+function afcCopy() {
+  const l = activeAfLang();
+  return AF_COMPUTER_COPY[l === 'ar' || l === 'fr' ? l : 'en'];
+}
+
+function settleAfComputerTrace(finalStatus: 'done' | 'error' = 'done', includeTools = false): void {
+  let changed = false;
+  for (const entry of afComputerTrace) {
+    if (entry.status !== 'running') continue;
+    if (entry.tool === null || includeTools) {
+      entry.status = finalStatus;
+      changed = true;
+    }
+  }
+  if (changed) {
+    renderAfComputerBadges();
+    if (afComputerOpen && afComputerTab === 'live') renderAfComputerBody();
+  }
+}
+
 function recordAfComputerEvent(label: string, tool: string | null, done = false, failed = false): void {
   const ts = afComputerNowStamp();
   if (done && tool) {
@@ -4366,12 +4590,16 @@ function recordAfComputerEvent(label: string, tool: string | null, done = false,
       afComputerTrace.push({ts, tool, label: label || tool, status: failed ? 'error' : 'done'});
     }
   } else if (tool) {
+    settleAfComputerTrace('done', false);
     afComputerTrace.push({ts, tool, label: label || tool, status: 'running'});
     if (afComputerAutoOpen && !afComputerDismissedThisTurn && window.innerWidth > 900 && !afComputerOpen) {
       afComputerTab = 'live';
       setAfComputerOpen(true, false);
     }
-  } else if (label && label !== 'Thinking' && label !== 'Working') {
+  } else if (label === 'Working' || label === 'Thinking') {
+    settleAfComputerTrace('done', false);
+  } else if (label) {
+    settleAfComputerTrace('done', false);
     const last = afComputerTrace[afComputerTrace.length - 1];
     if (!last || last.label !== label) {
       afComputerTrace.push({ts, tool: null, label, status: 'running'});
@@ -4391,23 +4619,30 @@ function renderAfComputerBody(): void {
   const screenLabel = document.getElementById('afc-screen-label');
   const footMeta = document.getElementById('afc-foot-meta');
   if (!body) return;
+  const cc = afcCopy();
+  const c = afCopy();
 
   document.querySelectorAll<HTMLButtonElement>('[data-afc-tab]').forEach((b) => {
-    const on = b.dataset.afcTab === afComputerTab;
+    const k = b.dataset.afcTab;
+    const on = k === afComputerTab;
     b.classList.toggle('is-active', on);
     b.setAttribute('aria-selected', on ? 'true' : 'false');
+    if (b.firstChild && b.firstChild.nodeType === Node.TEXT_NODE) {
+      b.firstChild.textContent = k === 'fleet' ? cc.tabFleet : k === 'queue' ? cc.tabQueue : cc.tabLive;
+    }
   });
 
   const liveActive = afBusy || afComputerTrace.some((t) => t.status === 'running');
-  const afStatus = afComputerOfficeSnap?.agent_father?.status_detail || (afBusy ? afThinkingText : 'Standby');
-  if (statusLine) statusLine.textContent = liveActive ? afThinkingText : afStatus;
+  const localizedThink = afThinkingText === AF_DEFAULT_THINKING ? cc.executing : afLocalizeStatusLabel(afThinkingText);
+  const afStatus = afComputerOfficeSnap?.agent_father?.status_detail || (afBusy ? localizedThink : cc.standby);
+  if (statusLine) statusLine.textContent = liveActive ? localizedThink : afStatus;
   if (screenState) screenState.classList.toggle('is-live', liveActive);
   if (screenLabel) {
-    screenLabel.textContent = liveActive ? `Executing · ${afThinkingText}` : `Hermes Monitor · ${afStatus}`;
+    screenLabel.textContent = liveActive ? `${cc.executing} · ${localizedThink}` : `${cc.monitor} · ${afStatus}`;
   }
   if (footMeta) {
     const eff = AF_EFFORT_LABELS[afEffort];
-    footMeta.textContent = `Hermes · Effort: ${eff} · Redacted`;
+    footMeta.textContent = `Hermes · ${cc.effort}: ${eff} · ${cc.redacted}`;
   }
 
   if (afComputerTab === 'live') {
@@ -4417,7 +4652,7 @@ function renderAfComputerBody(): void {
     if (focused) {
       const snapAgent = afComputerOfficeSnap?.agents.find((x) => x.id === focused.id);
       parts.push(`
-        <div class="afc-section-lbl">Inspected Agent</div>
+        <div class="afc-section-lbl">${esc(cc.inspectedAgent)}</div>
         <div class="afc-card">
           <div class="afc-card-head">
             <span class="afc-card-title">${esc(focused.name)}</span>
@@ -4425,13 +4660,13 @@ function renderAfComputerBody(): void {
           </div>
           <p class="afc-card-text">${esc(focused.job)}</p>
           <dl class="afc-kv">
-            <dt>Model</dt><dd>${esc(MODEL_LABEL[focused.model] ?? focused.model)}</dd>
-            <dt>Channel</dt><dd>${esc(focused.channel_account || focused.channel_type)}</dd>
-            <dt>Live</dt><dd>${esc(snapAgent?.status_detail || 'Idle')}</dd>
+            <dt>${esc(cc.model)}</dt><dd>${esc(MODEL_LABEL[focused.model] ?? focused.model)}</dd>
+            <dt>${esc(cc.channel)}</dt><dd>${esc(focused.channel_account || focused.channel_type)}</dd>
+            <dt>${esc(cc.live)}</dt><dd>${esc(snapAgent?.status_detail || cc.idle)}</dd>
           </dl>
           <div class="af-tray-row-actions">
-            <button type="button" class="btn small" data-afc-edit-agent="${esc(focused.id)}">Edit</button>
-            <button type="button" class="btn small" data-afc-clear-focus>Clear</button>
+            <button type="button" class="btn small" data-afc-edit-agent="${esc(focused.id)}">${esc(cc.edit)}</button>
+            <button type="button" class="btn small" data-afc-clear-focus>${esc(cc.clear)}</button>
           </div>
         </div>`);
     }
@@ -4439,25 +4674,29 @@ function renderAfComputerBody(): void {
     if (pendingProps.length) {
       const top = pendingProps[0];
       parts.push(`
-        <div class="afc-section-lbl">Staged Action Preview</div>
+        <div class="afc-section-lbl">${esc(cc.stagedPreview)}</div>
         <div class="afc-card">
           <div class="afc-card-head">
-            <span class="afc-card-title">${esc(top.title)}</span>
-            <span class="badge unhealthy">Pending</span>
+            <span class="afc-card-title">${esc(afLocalizeProposalTitle(top, c))}</span>
+            <span class="badge unhealthy">${esc(cc.pending)}</span>
           </div>
-          <p class="afc-card-text">${esc(top.summary)}</p>
+          <p class="afc-card-text">${esc(afLocalizeProposalSummary(top, c))}</p>
           <div class="af-tray-row-actions">
-            <button type="button" class="btn small primary" data-afc-open-queue>Open Queue (${pendingProps.length})</button>
+            <button type="button" class="btn small primary" data-afc-open-queue>${esc(cc.openQueue(pendingProps.length))}</button>
           </div>
         </div>`);
     }
 
-    const traceRows = afComputerTrace.slice(-16).reverse().map((t) => `
+    const traceRows = afComputerTrace.slice(-16).reverse().map((t) => {
+      const stLabel = t.status === 'running' ? cc.running : t.status === 'error' ? cc.error : cc.done;
+      const lbl = afLocalizeStatusLabel(t.label);
+      return `
       <div class="afc-trace-row${t.status === 'running' ? ' is-running' : ''}">
         <span class="afc-trace-time">${esc(t.ts)}</span>
-        <span class="afc-trace-msg" title="${esc(t.tool ? `${t.tool}: ${t.label}` : t.label)}">${esc(t.label)}</span>
-        <span class="afc-trace-state">${esc(t.status)}</span>
-      </div>`).join('');
+        <span class="afc-trace-msg" title="${esc(t.tool ? `${t.tool}: ${lbl}` : lbl)}">${esc(lbl)}</span>
+        <span class="afc-trace-state">${esc(stLabel)}</span>
+      </div>`;
+    }).join('');
 
     const histRows = !traceRows && afComputerHistory.length
       ? afComputerHistory.slice(-12).reverse().map((ev) => `
@@ -4468,11 +4707,11 @@ function renderAfComputerBody(): void {
         </div>`).join('')
       : '';
 
-    parts.push(`<div class="afc-section-lbl">Live Tool Execution Trace</div>`);
+    parts.push(`<div class="afc-section-lbl">${esc(cc.traceTitle)}</div>`);
     if (traceRows || histRows) {
       parts.push(`<div class="afc-trace">${traceRows || histRows}</div>`);
     } else {
-      parts.push(`<div class="afc-empty">Idle. Whenever Agent Father inspects your fleet, checks RAG, or drafts a change, live execution telemetry appears here automatically.</div>`);
+      parts.push(`<div class="afc-empty">${esc(cc.traceIdle)}</div>`);
     }
     body.innerHTML = parts.join('');
     return;
@@ -4481,7 +4720,7 @@ function renderAfComputerBody(): void {
   if (afComputerTab === 'fleet') {
     const snapMap = new Map((afComputerOfficeSnap?.agents ?? []).map((a) => [a.id, a]));
     if (!agents.length) {
-      body.innerHTML = `<div class="afc-empty">No agents deployed yet.</div>`;
+      body.innerHTML = `<div class="afc-empty">${esc(cc.noAgents)}</div>`;
       return;
     }
     body.innerHTML = agents.map((a) => {
@@ -4493,14 +4732,14 @@ function renderAfComputerBody(): void {
         </div>
         <p class="afc-card-text">${esc(snap?.status_detail || a.job)}</p>
         <dl class="afc-kv">
-          <dt>Model</dt><dd>${esc(MODEL_LABEL[a.model] ?? a.model)}</dd>
-          <dt>Channel</dt><dd>${esc(a.channel_account || a.channel_type)}</dd>
-          ${snap?.completed_count != null ? `<dt>Completed</dt><dd>${snap.completed_count}</dd>` : ''}
+          <dt>${esc(cc.model)}</dt><dd>${esc(MODEL_LABEL[a.model] ?? a.model)}</dd>
+          <dt>${esc(cc.channel)}</dt><dd>${esc(a.channel_account || a.channel_type)}</dd>
+          ${snap?.completed_count != null ? `<dt>${esc(cc.completed)}</dt><dd>${snap.completed_count}</dd>` : ''}
         </dl>
         <div class="af-tray-row-actions">
           <button type="button" class="switch" role="switch" aria-checked="${a.enabled}" aria-label="Switch ${esc(a.name)}" data-afc-switch="${esc(a.id)}" ${a.busy ? 'disabled' : ''}></button>
-          <button type="button" class="btn small" data-afc-edit-agent="${esc(a.id)}">Edit</button>
-          <button type="button" class="btn small" data-afc-inspect-agent="${esc(a.id)}">Focus</button>
+          <button type="button" class="btn small" data-afc-edit-agent="${esc(a.id)}">${esc(cc.edit)}</button>
+          <button type="button" class="btn small" data-afc-inspect-agent="${esc(a.id)}">${esc(cc.focus)}</button>
         </div>
       </div>`;
     }).join('');
@@ -4510,24 +4749,25 @@ function renderAfComputerBody(): void {
   // 'queue' tab -> staged proposals from active chat
   const proposals = afChat?.proposals ?? [];
   if (!proposals.length) {
-    body.innerHTML = `<div class="afc-empty">No staged proposals in this conversation yet. Ask Agent Father to create or update an agent, skill, knowledge circle, or RAG corpus.</div>`;
+    body.innerHTML = `<div class="afc-empty">${esc(cc.noProposals)}</div>`;
     return;
   }
   const ordered = [...proposals].sort((a, b) => (a.status === 'pending' ? -1 : 1) - (b.status === 'pending' ? -1 : 1));
   body.innerHTML = ordered.map((p) => {
     const applying = afApplyingProposal.has(p.id);
     const err = afProposalErrors.get(p.id);
+    const stText = p.status === 'applied' ? c.applied : p.status === 'pending' ? cc.pending : c.dismissed;
     return `<div class="afc-card">
       <div class="afc-card-head">
-        <span class="afc-card-title">${esc(p.title)}</span>
-        <span class="badge ${p.status === 'applied' ? 'active' : p.status === 'pending' ? 'unhealthy' : 'inactive'}">${esc(p.status)}</span>
+        <span class="afc-card-title">${esc(afLocalizeProposalTitle(p, c))}</span>
+        <span class="badge ${p.status === 'applied' ? 'active' : p.status === 'pending' ? 'unhealthy' : 'inactive'}">${esc(stText)}</span>
       </div>
-      <p class="afc-card-text">${esc(p.summary)}</p>
+      <p class="afc-card-text">${esc(afLocalizeProposalSummary(p, c))}</p>
       ${err ? `<p class="af-prop-error">${esc(err)}</p>` : ''}
       ${p.status === 'pending' ? `<div class="af-tray-row-actions">
-        <button type="button" class="btn small" data-afc-reject="${esc(p.id)}" ${applying ? 'disabled' : ''}>Dismiss</button>
-        <button type="button" class="btn small primary" data-afc-apply="${esc(p.id)}" ${applying ? 'disabled' : ''}>${applying ? 'Applying…' : 'Approve & Apply'}</button>
-      </div>` : (p.result_note ? `<p class="muted small" style="margin:0">${esc(p.result_note)}</p>` : '')}
+        <button type="button" class="btn small" data-afc-reject="${esc(p.id)}" ${applying ? 'disabled' : ''}>${esc(cc.dismiss)}</button>
+        <button type="button" class="btn small primary" data-afc-apply="${esc(p.id)}" ${applying ? 'disabled' : ''}>${applying ? esc(cc.applying) : esc(cc.approveApply)}</button>
+      </div>` : (p.result_note ? `<p class="muted small" style="margin:0">${esc(afLocalizeResultNote(p, c))}</p>` : '')}
     </div>`;
   }).join('');
 }
@@ -4912,6 +5152,7 @@ let voicePcmQueue: Int16Array[] = [];
 let voiceStreamSessionId: string | null = null;
 let voiceUploadChain: Promise<void> = Promise.resolve();
 let voiceDraftPrefix = '';
+let voiceDraftGen = 0;
 let voiceActive = false;
 let voiceBusy = false;
 let voiceLangCode = loadVoiceLang();
@@ -4992,14 +5233,18 @@ function concatInt16(chunks: Int16Array[]): Int16Array {
   return out;
 }
 
-function applyLiveTranscript(spoken: string): void {
+function applyLiveTranscript(spoken: string, expectedGen?: number, prefixOverride?: string): string {
   const clean = spoken.trim();
-  const base = voiceDraftPrefix.trimEnd();
+  const base = (prefixOverride ?? voiceDraftPrefix).trimEnd();
   const combined = base && clean ? `${base} ${clean}` : (clean || base);
+  if (expectedGen !== undefined && expectedGen !== voiceDraftGen) {
+    return combined;
+  }
   const inp = $<HTMLTextAreaElement>('#af-input');
   inp.value = combined;
   syncComposerState();
   inp.scrollTop = inp.scrollHeight;
+  return combined;
 }
 
 function updateMiniWave(rms: number): void {
@@ -5061,12 +5306,13 @@ function voiceHeaders(contentType?: string): Record<string, string> {
 function flushVoicePcmChunk(): void {
   if (!voiceActive || !voiceStreamSessionId || voicePcmQueue.length === 0) return;
   const sid = voiceStreamSessionId;
+  const gen = voiceDraftGen;
   const pcm = concatInt16(voicePcmQueue);
   voicePcmQueue = [];
   if (pcm.length === 0) return;
   const copy = pcm.slice();
   voiceUploadChain = voiceUploadChain.then(async () => {
-    if (!voiceActive || voiceStreamSessionId !== sid) return;
+    if (!voiceActive || voiceStreamSessionId !== sid || gen !== voiceDraftGen) return;
     try {
       const r = await fetch(`/api/voice/stream/chunk?session_id=${encodeURIComponent(sid)}&format=s16le`, {
         method: 'POST',
@@ -5075,8 +5321,8 @@ function flushVoicePcmChunk(): void {
       });
       if (!r.ok) return;
       const data = (await r.json()) as {text?: string; language?: string};
-      if (voiceActive && voiceStreamSessionId === sid && typeof data.text === 'string' && data.text.trim() !== '') {
-        applyLiveTranscript(data.text);
+      if (voiceActive && voiceStreamSessionId === sid && gen === voiceDraftGen && typeof data.text === 'string' && data.text.trim() !== '') {
+        applyLiveTranscript(data.text, gen);
         const pill = document.querySelector<HTMLButtonElement>('#af-voice-lang');
         if (pill && voiceLangCode === 'auto' && data.language && data.language !== 'detecting') {
           pill.textContent = data.language === 'ar-EG' ? 'AR-EG' : data.language.toUpperCase();
@@ -5186,9 +5432,11 @@ async function startVoiceRecording(): Promise<void> {
   }
 }
 
-async function stopAndTranscribeVoice(): Promise<void> {
-  if (!voiceActive && !voiceStreamSessionId) return;
+async function stopAndTranscribeVoice(writeToInput = true, prefixOverride?: string): Promise<string> {
+  if (!voiceActive && !voiceStreamSessionId) return '';
   const sid = voiceStreamSessionId;
+  const gen = voiceDraftGen;
+  const prefix = prefixOverride ?? voiceDraftPrefix;
   flushVoicePcmChunk();
   voiceActive = false;
   voiceBusy = true;
@@ -5199,25 +5447,33 @@ async function stopAndTranscribeVoice(): Promise<void> {
   $<HTMLButtonElement>('#af-voice-stop').disabled = true;
   $<HTMLButtonElement>('#af-voice-cancel').disabled = true;
 
+  let finalized = prefix.trimEnd();
   try {
     await voiceUploadChain;
-    if (!sid) return;
+    if (!sid) return finalized;
     const r = await fetch(`/api/voice/stream/finish?session_id=${encodeURIComponent(sid)}`, {
       method: 'POST',
       headers: voiceHeaders(),
     });
     if (r.status === 401) {
       location.href = '/login';
-      return;
+      return finalized;
     }
     const raw = await r.text();
     const data = raw.trim() ? (JSON.parse(raw) as {text?: string; detail?: string}) : {};
     if (!r.ok) throw new Error(data.detail || `Dictation failed (${r.status})`);
     if (typeof data.text === 'string' && data.text.trim() !== '') {
-      applyLiveTranscript(data.text);
+      const clean = data.text.trim();
+      const base = prefix.trimEnd();
+      finalized = base && clean ? `${base} ${clean}` : (clean || base);
+      if (writeToInput && gen === voiceDraftGen) {
+        applyLiveTranscript(data.text, gen, prefix);
+      }
     }
     afChatError = null;
-    $<HTMLTextAreaElement>('#af-input').focus();
+    if (writeToInput && gen === voiceDraftGen) {
+      $<HTMLTextAreaElement>('#af-input').focus();
+    }
   } catch (err) {
     afChatError = (err as Error).message;
     renderAfChat();
@@ -5225,19 +5481,26 @@ async function stopAndTranscribeVoice(): Promise<void> {
     voiceBusy = false;
     voiceStreamSessionId = null;
     voicePcmQueue = [];
+    if (writeToInput && gen === voiceDraftGen) {
+      voiceDraftPrefix = '';
+    }
     resetVoiceInlineUi();
   }
+  return finalized;
 }
 
 async function cancelVoiceRecording(restoreDraft = true): Promise<void> {
   const sid = voiceStreamSessionId;
+  const savedPrefix = voiceDraftPrefix;
+  voiceDraftGen += 1;
   voiceActive = false;
   voiceStreamSessionId = null;
   voicePcmQueue = [];
+  voiceDraftPrefix = '';
   cleanupVoiceAudio();
   resetVoiceInlineUi();
   if (restoreDraft) {
-    $<HTMLTextAreaElement>('#af-input').value = voiceDraftPrefix;
+    $<HTMLTextAreaElement>('#af-input').value = savedPrefix;
     syncComposerState();
   }
   if (sid) {
@@ -5351,10 +5614,21 @@ async function deleteAfChatById(targetId: string): Promise<void> {
   renderAfChat();
 }
 
-async function sendAfMessage(text: string, images: Array<{name: string; mime_type: string; data_base64: string}> = [], retry = false): Promise<void> {
-  if (voiceActive) {
-    await stopAndTranscribeVoice();
-    text = $<HTMLTextAreaElement>('#af-input').value;
+async function sendAfMessage(
+  text: string,
+  images: Array<{name: string; mime_type: string; data_base64: string}> = [],
+  retry = false,
+  finalizeVoice = false,
+  voicePrefixOverride?: string,
+  rawAttachments: AfAttachment[] = []
+): Promise<void> {
+  if (finalizeVoice && (voiceActive || voiceStreamSessionId)) {
+    const spoken = await stopAndTranscribeVoice(false, voicePrefixOverride);
+    if (spoken.trim()) {
+      const rebuilt = buildAfOutgoingMessage(spoken.trim(), rawAttachments);
+      text = rebuilt.text;
+      images = rebuilt.images;
+    }
   }
   if (!afChat || afBusy || (!retry && !text.trim() && images.length === 0)) return;
   stopAfReveal();
@@ -5557,15 +5831,18 @@ async function sendAfMessage(text: string, images: Array<{name: string; mime_typ
 
       if (afTurnCancelled || streamCancelled) {
         stopAfReveal();
+        settleAfComputerTrace('done', true);
         return;
       }
       if (streamError) {
         stopAfReveal();
+        settleAfComputerTrace('error', true);
         throw new Error(streamError);
       }
       if (!finalChat) {
         throw new Error('Failed to fetch');
       }
+      settleAfComputerTrace('done', true);
       const doneChat: AfChat = finalChat;
       const newPending = doneChat.proposals.filter((p) => p.status === 'pending').length;
       if (newPending > (afChat?.proposals.filter((p) => p.status === 'pending').length ?? 0)
@@ -5607,6 +5884,7 @@ async function sendAfMessage(text: string, images: Array<{name: string; mime_typ
             newReplyToReveal = {index: lastAssistantIdx, content: vis[lastAssistantIdx].content};
             afChatError = null;
             recovered = true;
+            settleAfComputerTrace('done', true);
             break;
           }
           if (!polled.turn_active) {
@@ -5620,6 +5898,7 @@ async function sendAfMessage(text: string, images: Array<{name: string; mime_typ
     }
     if (!recovered && !afTurnCancelled) {
       stopAfReveal();
+      settleAfComputerTrace('error', true);
       afChatError = recoverReply
         ? afCopy().netInterrupted
         : (e as Error).message;
@@ -7090,13 +7369,19 @@ $('#af-form').addEventListener('submit', (e) => {
   }
   const inp = $<HTMLTextAreaElement>('#af-input');
   const typed = inp.value.trim();
-  if ((!typed && afAttachments.length === 0) || afAttachingCount > 0) return;
+  const hadVoice = voiceActive;
+  if ((!typed && afAttachments.length === 0 && !hadVoice) || afAttachingCount > 0) return;
+  const voicePrefixSnapshot = voiceDraftPrefix;
+  const sentAttachments = [...afAttachments];
   const outgoing = buildAfOutgoingMessage(typed, afAttachments);
+  // Invalidate any in-flight voice chunk/finish callbacks so the sent prompt never reappears in the composer.
+  voiceDraftGen += 1;
+  voiceDraftPrefix = '';
   inp.value = '';
   afAttachments = [];
   renderAfAttachTray();
   syncComposerState();
-  void sendAfMessage(outgoing.text, outgoing.images);
+  void sendAfMessage(outgoing.text, outgoing.images, false, hadVoice, voicePrefixSnapshot, sentAttachments);
 });
 $('#af-input').addEventListener('paste', (e) => {
   const cd = e.clipboardData;

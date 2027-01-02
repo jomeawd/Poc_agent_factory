@@ -142,8 +142,13 @@ function doc2md_detect_language(string $text): string
         return 'ar';
     }
     if ($latin / $total > 0.65) {
-        $fr = preg_match_all('/\b(le|la|les|des|est|pour|dans|avec|vous|nous|une)\b/i', $sample);
-        return $fr >= 5 ? 'fr' : 'en';
+        $fr = preg_match_all('/\b(le|la|les|du|des|un|une|est|sont|pour|dans|avec|sans|sur|par|pas|plus|vous|nous|cette|notre|votre|être|très|mais|qui|que|quoi|aux|chez|donc)\b/iu', $sample);
+        $en = preg_match_all('/\b(the|and|is|are|was|were|of|to|for|with|in|on|that|this|your|our|from|have|has|will|can|not)\b/iu', $sample);
+        $hasFrAccent = preg_match('/[àâçéèêëîïôùûüœ]/iu', $sample) === 1;
+        if (($fr >= 3 && $fr > $en) || ($hasFrAccent && $fr >= 2 && $fr >= $en)) {
+            return 'fr';
+        }
+        return 'en';
     }
     return 'mixed';
 }

@@ -510,6 +510,9 @@ function send_hermes_chat_stream(
         if ($ok === false && $statusCode === 0) {
             throw new StepError('Agent Father runtime is unreachable', 502);
         }
+        if ($ok === false && $errno !== 0 && $state['final'] === '') {
+            throw new StepError('Agent Father stream was interrupted', 502);
+        }
         return [$statusCode, $errBody, $state, false];
     };
 
@@ -636,7 +639,7 @@ function af_is_placeholder_chat_title(string $title): bool
         return true;
     }
     return (bool)preg_match(
-        '/^(hi|hello|hey|yo|sup|good morning|good afternoon|good evening|hola|buenas|buenos d[ií]as|buenas tardes|buenas noches|salut|bonjour|bonsoir|coucou|hallo|guten tag|guten morgen|guten abend|ciao|buongiorno|buonasera|ol[aá]|oi|merhaba|selam|привет|مرحبا|مرحباً|اهلا|أهلا|أهلاً|هلا|يا هلا|هلو|سلام|السلام عليكم|ازيك|إزيك|عامل ايه|عامل إيه|اخبارك|أخبارك|صباح الخير|مساء الخير|شلونك|كيفك|كيف حالك)[!.؟?,\s]*$/u',
+        "/^(hi|hello|hey|yo|sup|good morning|good afternoon|good evening|hola|buenas|buenos d[ií]as|buenas tardes|buenas noches|salut|bonjour|bonsoir|coucou|merci(?: beaucoup)?|au revoir|bonne journ[eé]e|bonne soir[eé]e|bonne nuit|[çc]a va|d['’]accord|hallo|guten tag|guten morgen|guten abend|ciao|buongiorno|buonasera|ol[aá]|oi|merhaba|selam|привет|مرحبا|مرحباً|اهلا|أهلا|أهلاً|هلا|يا هلا|هلو|سلام|السلام عليكم|ازيك|إزيك|عامل ايه|عامل إيه|اخبارك|أخبارك|صباح الخير|مساء الخير|شلونك|كيفك|كيف حالك)[!.؟?,\\s]*$/u",
         $norm
     );
 }
@@ -654,7 +657,7 @@ function af_chat_title_from_text(string $text): string
     // Strip attachment markers and verbose polite openers while keeping the user's own language and dialect intact.
     $clean = preg_replace('/\[(?:Attached file|Pasted text|Attached image)s?:[^\]]*\]/iu', '', $line) ?? $line;
     $clean = preg_replace(
-        "/^(?:please\\s+|can you\\s+|could you\\s+|i want you to\\s+|help me\\s+|s['’]il vous pla[iî]t\\s*,?\\s*|s['’]il te pla[iî]t\\s*,?\\s*|peux[- ]tu\\s+|pouvez[- ]vous\\s+|j['’]aimerais\\s+|je veux\\s+|aide[- ]moi [àa]\\s+|por favor\\s*,?\\s*|puedes\\s+|podr[ií]as\\s+|quiero\\s+|bitte\\s*,?\\s*|kannst du\\s+|k[öo]nnten sie\\s+|من فضلك\\s+|لو سمحت\\s+|ممكن\\s+|عاوزك\\s+|عايزك\\s+|أريد\\s+|اريد\\s+)/iu",
+        "/^(?:please\\s+|can you\\s+|could you\\s+|i want you to\\s+|help me\\s+|s['’]il vous pla[iî]t\\s*,?\\s*|s['’]il te pla[iî]t\\s*,?\\s*|est[- ]ce que (?:tu peux|vous pouvez)\\s+|tu peux\\s+|vous pouvez\\s+|peux[- ]tu\\s+|pouvez[- ]vous\\s+|dis[- ]moi\\s+|montre[- ]moi\\s+|fais[- ]moi\\s+|donne[- ]moi\\s+|merci de\\s+|j['’]aimerais\\s+|je veux\\s+|aide[- ]moi [àa]\\s+|por favor\\s*,?\\s*|puedes\\s+|podr[ií]as\\s+|quiero\\s+|bitte\\s*,?\\s*|kannst du\\s+|k[öo]nnten sie\\s+|من فضلك\\s+|لو سمحت\\s+|ممكن\\s+|عاوزك\\s+|عايزك\\s+|أريد\\s+|اريد\\s+)/iu",
         '',
         trim($clean)
     ) ?? $clean;
@@ -1049,7 +1052,6 @@ function af_chat_stream_message(string $chatId, array $u, string $rawText, array
         header('Content-Type: text/event-stream; charset=utf-8');
         header('Cache-Control: no-cache, no-transform');
         header('X-Accel-Buffering: no');
-        header('Connection: keep-alive');
     }
 
     $emit = function (string $event, array $data) use ($emitFn): void {

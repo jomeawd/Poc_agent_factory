@@ -4048,12 +4048,14 @@ test('Agent Father smart chat titles: sanitization, greeting guards, and set_cha
     assert_true(str_contains(af_soul_md(), 'Language, Dialect & Tone Mirroring'), 'SOUL.md mirrors any user language, dialect, and tone');
 
     // Multilingual greetings & polite openers across Arabic dialects, French, Spanish, German, Turkish.
-    foreach (['Bonsoir', 'Coucou', 'Hola !', 'Buenas', 'Hallo', 'Merhaba', 'ازيك', 'عامل ايه', 'شلونك', 'كيف حالك'] as $greet) {
+    foreach (['Bonsoir', 'Coucou', 'Merci beaucoup', 'Au revoir', 'Bonne journée', 'Ça va', "D'accord", 'Hola !', 'Buenas', 'Hallo', 'Merhaba', 'ازيك', 'عامل ايه', 'شلونك', 'كيف حالك'] as $greet) {
         assert_true(af_is_placeholder_chat_title($greet), "greeting recognized as placeholder: $greet");
         assert_eq('New chat', af_chat_title_from_text($greet), "greeting yields placeholder title: $greet");
     }
     assert_eq('créez un agent parisien', af_chat_title_from_text('S’il vous plaît, créez un agent parisien'));
     assert_eq('te présenter', af_chat_title_from_text('Peux-tu te présenter ?'));
+    assert_eq('mes agents', af_chat_title_from_text('Montre-moi mes agents'));
+    assert_eq('un agent support', af_chat_title_from_text('Est-ce que tu peux un agent support ?'));
     assert_eq('un agente de reservas', af_chat_title_from_text('Por favor, un agente de reservas'));
     assert_eq('einen Support-Agenten', af_chat_title_from_text('Bitte einen Support-Agenten'));
     foreach (['Créer un agent à Paris', 'Équipe créative — œuvre d’art', 'Español ¿cómo estás?', 'Überblick für Kunden'] as $ml) {
@@ -4534,9 +4536,22 @@ test('WhatsApp latency optimizations and warm Hermes RAG isolation stay safe', f
     assert_true(fine_tune_is_trivial_message('شكراً'));
     assert_true(fine_tune_is_trivial_message('bonjour'));
     assert_true(fine_tune_is_trivial_message('merci!'));
+    assert_true(fine_tune_is_trivial_message('merci beaucoup'));
+    assert_true(fine_tune_is_trivial_message('bonne journée'));
+    assert_true(fine_tune_is_trivial_message('ça va'));
+    assert_true(fine_tune_is_trivial_message("d'accord"));
     assert_true(!fine_tune_is_trivial_message('بكام حجز فندق في القاهرة؟'));
     assert_true(!fine_tune_is_trivial_message('What is the refund policy?'));
     assert_true(!fine_tune_is_trivial_message('Quel est le prix du billet?'));
+
+    // French RAG normalization, stopword removal, doc language detection & plugin parity
+    assert_eq('hotel reservation', fine_tune_normalize('Hôtel réservation'));
+    assert_eq(['prix', 'billet'], fine_tune_tokenize('Quel est le prix du billet ?'));
+    assert_eq('fr', doc2md_detect_language('Guide de réservation pour notre hôtel à Paris avec les tarifs et conditions.'));
+    assert_eq('fr', doc2md_detect_language('La politique de retour et de remboursement pour les clients.'));
+    assert_eq('en', doc2md_detect_language('Complete refund and booking policy for our hotel guests and partners.'));
+    $srcHermes = (string)file_get_contents(__DIR__ . '/../api/src/agentfather_hermes.php');
+    assert_true(!str_contains($srcHermes, "header('Connection: keep-alive');"), 'SSE stream avoids forbidden HTTP/2 Connection: keep-alive header');
 
     // Warm helper script refuses to spawn inside Telegram containers and isolates per-session RAG
     assert_true(str_contains(HERMES_WA_WARM_PY, 'TELEGRAM_BOT_TOKEN'));
@@ -4548,6 +4563,8 @@ test('WhatsApp latency optimizations and warm Hermes RAG isolation stay safe', f
     $plugin = hermes_fine_tune_plugin_files()['plugins/' . HERMES_FINE_TUNE_PLUGIN . '/__init__.py'];
     assert_true(str_contains($plugin, '/tmp/af-turn-rag'));
     assert_true(str_contains($plugin, 'AF_TURN_RAG_CONTEXT'));
+    assert_true(str_contains($plugin, '_FRENCH_STOP'));
+    assert_true(str_contains($plugin, '"resume"'));
     assert_true(str_contains($plugin, 'def _turn_rag_override(kwargs=None):'));
 
     // broker voice_transcribe accepts tinyasr explicitly and preserves groq/gemini validation

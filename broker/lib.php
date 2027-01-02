@@ -766,10 +766,27 @@ _ARABIC_STOP = set(
     "اي أي هو هي هم هن انا أنا نحن انت أنت كما بين عند حتى إذا لكن بعد قبل فوق تحت خلال حول لدى حيث كذلك ايضا أيضا "
     "هناك بها به له لها لهم منه منها عليه عليها اليه إليه اليها إليها وهو وهي هل كيف متى اين أين حسب وفق".split()
 )
+_FRENCH_STOP = {
+    "le", "la", "les", "un", "une", "des", "du", "de", "au", "aux", "et", "ou", "mais", "donc", "car", "ni",
+    "que", "qui", "quoi", "dont", "si", "quand", "comme", "comment", "pourquoi", "combien",
+    "quel", "quelle", "quels", "quelles", "ce", "cet", "cette", "ces", "ca", "cela", "celui", "celle",
+    "ceux", "celles", "je", "tu", "il", "elle", "on", "nous", "vous", "ils", "elles", "me", "te", "se",
+    "lui", "leur", "leurs", "mon", "ton", "son", "ma", "ta", "sa", "mes", "tes", "ses", "notre", "votre",
+    "nos", "vos", "dans", "sur", "sous", "par", "pour", "avec", "sans", "chez", "entre", "vers", "depuis",
+    "pendant", "avant", "apres", "plus", "moins", "tres", "bien", "aussi", "tout", "tous", "toute", "toutes",
+    "autre", "autres", "meme", "ne", "pas", "point", "jamais", "rien", "est", "sont", "suis", "es", "sommes",
+    "etes", "etre", "etait", "ete", "sera", "seront", "ai", "as", "avons", "avez", "ont", "avoir", "avait",
+    "eu", "aura", "fait", "faire", "peut", "peuvent", "pouvoir", "faut", "doit", "doivent", "selon", "merci",
+    "svp", "oui", "non",
+}
+_STOP = _STOP | _FRENCH_STOP
 _OVERVIEW_TERMS = {
     "summary", "summarize", "overview", "contents", "content", "list", "files", "file", "document", "documents",
     "data", "info", "information", "rag", "everything", "all", "topics", "uploaded", "trained", "knowledge",
     "corpus", "explain",
+    "resume", "resumer", "apercu", "contenu", "contenus", "liste", "fichiers", "fichier", "donnees",
+    "informations", "infos", "sujets", "tout", "explique", "expliquer", "montre", "connaissance",
+    "connaissances", "entrainement", "formation",
     "ملخص", "لخص", "محتوي", "محتويات", "بيانات", "معلومات", "ملف", "ملفات", "فايل", "فايلات",
     "مستند", "مستندات", "داتا", "معرفه", "نولج", "كل", "ايه", "ماذا", "موجود", "تدريب",
     "متدرب", "قولي", "اخبرني", "اعرض", "قائمه", "تفاصيل", "عندك", "تعرف", "اشرح", "شرح",
@@ -777,6 +794,9 @@ _OVERVIEW_TERMS = {
 _TRANS = str.maketrans({
     "\u0623": "\u0627", "\u0625": "\u0627", "\u0622": "\u0627", "\u0671": "\u0627",
     "\u0649": "\u064a", "\u0626": "\u064a", "\u0624": "\u0648", "\u0629": "\u0647",
+    "à": "a", "â": "a", "ä": "a", "é": "e", "è": "e", "ê": "e", "ë": "e",
+    "î": "i", "ï": "i", "ô": "o", "ö": "o", "ù": "u", "û": "u", "ü": "u",
+    "ç": "c", "œ": "oe", "æ": "ae",
     "\u0660": "0", "\u0661": "1", "\u0662": "2", "\u0663": "3", "\u0664": "4",
     "\u0665": "5", "\u0666": "6", "\u0667": "7", "\u0668": "8", "\u0669": "9",
     "\u06f0": "0", "\u06f1": "1", "\u06f2": "2", "\u06f3": "3", "\u06f4": "4",

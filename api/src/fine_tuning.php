@@ -52,7 +52,7 @@ const FINE_TUNE_RRF_K = 60;
 
 // ---------------------------------------------------------------- pure: normalization & tokens
 
-/** Lowercased, diacritic-free text with common Arabic letter variants & Arabic-Indic digits unified. */
+/** Lowercased, diacritic-free text with common Arabic & French letter variants and Arabic-Indic digits unified. */
 function fine_tune_normalize(string $s): string
 {
     $s = mb_strtolower($s, 'UTF-8');
@@ -60,6 +60,9 @@ function fine_tune_normalize(string $s): string
     return strtr($s, [
         'أ' => 'ا', 'إ' => 'ا', 'آ' => 'ا', 'ٱ' => 'ا',
         'ى' => 'ي', 'ئ' => 'ي', 'ؤ' => 'و', 'ة' => 'ه',
+        'à' => 'a', 'â' => 'a', 'ä' => 'a', 'é' => 'e', 'è' => 'e', 'ê' => 'e', 'ë' => 'e',
+        'î' => 'i', 'ï' => 'i', 'ô' => 'o', 'ö' => 'o', 'ù' => 'u', 'û' => 'u', 'ü' => 'u',
+        'ç' => 'c', 'œ' => 'oe', 'æ' => 'ae',
         '٠' => '0', '١' => '1', '٢' => '2', '٣' => '3', '٤' => '4',
         '٥' => '5', '٦' => '6', '٧' => '7', '٨' => '8', '٩' => '9',
         '۰' => '0', '۱' => '1', '۲' => '2', '۳' => '3', '۴' => '4',
@@ -84,6 +87,18 @@ function fine_tune_stopwords(): array
             'know', 'knows', 'known', 'say', 'says', 'said', 'mention', 'mentions', 'mentioned', 'according',
             'material', 'training', 'document', 'documents', 'file', 'files', 'source', 'sources', 'complete',
             'statement', 'much', 'many', 'please',
+            // French function words, prepositions and question words
+            'le', 'la', 'les', 'un', 'une', 'des', 'du', 'de', 'au', 'aux', 'et', 'ou', 'mais', 'donc', 'car', 'ni',
+            'que', 'qui', 'quoi', 'dont', 'si', 'quand', 'comme', 'comment', 'pourquoi', 'combien',
+            'quel', 'quelle', 'quels', 'quelles', 'ce', 'cet', 'cette', 'ces', 'ca', 'cela', 'celui', 'celle',
+            'ceux', 'celles', 'je', 'tu', 'il', 'elle', 'on', 'nous', 'vous', 'ils', 'elles', 'me', 'te', 'se',
+            'lui', 'leur', 'leurs', 'mon', 'ton', 'son', 'ma', 'ta', 'sa', 'mes', 'tes', 'ses', 'notre', 'votre',
+            'nos', 'vos', 'dans', 'sur', 'sous', 'par', 'pour', 'avec', 'sans', 'chez', 'entre', 'vers', 'depuis',
+            'pendant', 'avant', 'apres', 'plus', 'moins', 'tres', 'bien', 'aussi', 'tout', 'tous', 'toute', 'toutes',
+            'autre', 'autres', 'meme', 'ne', 'pas', 'point', 'jamais', 'rien', 'est', 'sont', 'suis', 'es', 'sommes',
+            'etes', 'etre', 'etait', 'ete', 'sera', 'seront', 'ai', 'as', 'avons', 'avez', 'ont', 'avoir', 'avait',
+            'eu', 'aura', 'fait', 'faire', 'peut', 'peuvent', 'pouvoir', 'faut', 'doit', 'doivent', 'selon', 'merci',
+            'svp', 'oui', 'non',
             // Arabic function words, prepositions and question words
             'في', 'من', 'على', 'الى', 'إلى', 'عن', 'مع', 'هذا', 'هذه', 'ذلك', 'تلك', 'و', 'او', 'أو', 'ثم', 'ان', 'أن',
             'إن', 'كان', 'كانت', 'يكون', 'التي', 'الذي', 'الذين', 'ما', 'ماذا', 'لا', 'لم', 'لن', 'قد', 'كل', 'بعض',
@@ -2370,7 +2385,9 @@ function fine_tune_is_trivial_message(string $query): bool
     static $trivial = [
         'hi', 'hey', 'hello', 'yo', 'sup', 'ok', 'okay', 'k', 'yes', 'no', 'yep', 'nope',
         'thanks', 'thank you', 'thx', 'ty', 'bye', 'goodbye', 'good morning', 'good evening', 'good night',
-        'bonjour', 'salut', 'bonsoir', 'merci', 'oui', 'non', 'daccord', 'au revoir', 'coucou',
+        'bonjour', 'salut', 'bonsoir', 'merci', 'merci beaucoup', 'oui', 'non', 'daccord', 'd accord',
+        'au revoir', 'a bientot', 'coucou', 'ca va', 'comment ca va', 'tres bien', 'parfait', 'super',
+        'ok merci', 'bonne journee', 'bonne soiree', 'bonne nuit',
         'سلام', 'سلام عليكم', 'السلام عليكم', 'اهلا', 'اهلا بيك', 'مرحبا', 'ازيك', 'عامل ايه', 'اخبارك ايه',
         'شكرا', 'شكراً', 'تمام', 'ماشي', 'اوكي', 'طيب', 'حاضر', 'صباح الخير', 'مساء الخير', 'تصبح علي خير',
         'يعطيك العافيه', 'مع السلامه', 'باي', 'ايوه', 'لا', 'نعم', 'اوك',
